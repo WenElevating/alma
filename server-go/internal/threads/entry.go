@@ -387,6 +387,14 @@ func (s *Service) entryClaimWhy(msg []byte, cl claimRef, plugins *bool, idle boo
 				if errors.Is(err, sql.ErrNoRows) {
 					return "", false, nil
 				}
+				// A live managed ACP session must be configured and prompted by the same owner.
+				if err == nil && typ == "acp" {
+					var managed int
+					err = db.QueryRowContext(ctx, `SELECT CASE WHEN json_extract(metadata,'$.agentContextMode') IN ('native','alma') THEN 1 ELSE 0 END FROM chat_threads WHERE id=?`, cl.ThreadID).Scan(&managed)
+					if err == nil && managed == 1 {
+						return "", false, nil
+					}
+				}
 				return typ, err == nil, err
 			}
 		}

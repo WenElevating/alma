@@ -420,6 +420,14 @@ func (r *Responder) openHTTPRequestLocked(req *jsonx.Object) func() {
 		var resBody io.ReadCloser
 		pathOnly, _, _ := strings.Cut(path, "?")
 		switch {
+		case method == "GET" && strings.HasPrefix(pathOnly, "/__alma_apk__/"):
+			var payload []byte
+			status, payload = mobileAPK(path)
+			resHeaders = jsonHeaders()
+			if strings.HasSuffix(pathOnly, ".apk") {
+				resHeaders.Set("content-type", "application/octet-stream")
+			}
+			resBody = io.NopCloser(bytes.NewReader(payload))
 		case method == "GET" && pathOnly == lanInfoPath:
 			text := "null"
 			if r.cfg.Host != nil {

@@ -55,6 +55,9 @@ var lanPingInterval = 20 * time.Second
 // lanListen binds the listener (tests swap it): both IPv4 and IPv6, so a
 // phone away from home can reach the Mac's public IPv6 address.
 var lanListen = func(port int) (net.Listener, error) {
+	if os.Getenv("ALMA_LAB_LOOPBACK") == "1" {
+		return net.Listen("tcp4", "127.0.0.1:0")
+	}
 	return net.Listen("tcp", ":"+strconv.Itoa(port))
 }
 
@@ -545,6 +548,10 @@ func (l *LanDirect) Start() error {
 	port := l.port
 	l.mu.Unlock()
 	go func() { _ = srv.Serve(ln) }()
+	if ln.Addr().(*net.TCPAddr).IP.IsLoopback() && os.Getenv("ALMA_LAB_LOOPBACK") == "1" {
+		log.Printf("[AlmaLab] encrypted loopback port=%d", port)
+		return nil
+	}
 	adapters := lanAdapters()
 	hosts := lanHostsOf(lanHostname(), adapters)
 	hosts = append(hosts, farHostsOf(adapters, hosts)...)

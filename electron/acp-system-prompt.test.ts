@@ -7,7 +7,10 @@
  * every session by (X: @yuhaijun). These run the real acp-ai-provider model
  * against a fake agent process that records what it was sent.
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { once } from 'node:events';
+import type { ChildProcess } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -81,7 +84,7 @@ type Sent = { method: string; params: Record<string, unknown> };
 let dir: string;
 let logPath: string;
 let agentPath: string;
-const models: Array<{ forceCleanup?: () => void }> = [];
+const models: Array<{ forceCleanup?: () => void; agentProcess?: ChildProcess }> = [];
 
 beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'alma-agy-sysprompt-'));
@@ -91,9 +94,15 @@ beforeEach(() => {
     writeFileSync(logPath, '');
 });
 
-afterEach(() => {
-    for (const m of models.splice(0)) m.forceCleanup?.();
-    rmSync(dir, { recursive: true, force: true });
+afterEach(async () => {
+    // Windows holds the working directory open until the child exits.
+    for (const model of models.splice(0)) {
+        const proc = model.agentProcess;
+        const exited = proc && proc.exitCode === null && proc.signalCode === null ? once(proc, 'exit') : undefined;
+        model.forceCleanup?.();
+        await exited;
+    }
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 75 });
 });
 
 function sent(method?: string): Sent[] {

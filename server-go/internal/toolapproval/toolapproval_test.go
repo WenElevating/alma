@@ -458,6 +458,21 @@ func TestTimeoutAbortNoWindow(t *testing.T) {
 	}
 }
 
+func TestDshSandboxException(t *testing.T) {
+	d := &Dispatcher{}
+	in := InputFrom(obj(t, `{"source":"acp","metadata":{"dshSandboxException":true,"isSubagent":true}}`))
+	for _, policy := range []string{"auto", "ask"} {
+		t.Setenv("ALMA_TOOL_APPROVAL", policy)
+		if _, decided := d.Decide(in); decided {
+			t.Errorf("%s bypassed DSH approval", policy)
+		}
+	}
+	t.Setenv("ALMA_TOOL_APPROVAL", "deny")
+	if decision, decided := d.Decide(in); !decided || decision.Approved {
+		t.Error("explicit denial ignored")
+	}
+}
+
 func TestHeadlessPolicy(t *testing.T) {
 	d := &Dispatcher{}
 	listen(d)

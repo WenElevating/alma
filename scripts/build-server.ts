@@ -133,6 +133,11 @@ if (result.errors.length > 0) {
     process.exit(1);
 }
 
+// The DSH CLI loads these files relative to the packaged server entry.
+for (const asset of ['dsh-acp-control.mjs', 'dsh-acp.patch.yml', 'dsh-review.patch.yml']) {
+    await fs.copyFile(path.join(root, 'electron', asset), path.join(root, 'bin', asset));
+}
+
 // Pure ASCII keeps V8's copy of the source one byte a character.
 const outfile = path.join(root, 'bin/server.mjs');
 await fs.writeFile(outfile, asciiBundle(await fs.readFile(outfile, 'utf8'), outfile));

@@ -441,7 +441,7 @@ func (m *Manager) permission(ctx context.Context, s *Session, h UpdateHooks, par
 		// filter(Boolean) drops the '' separator.
 		lines = append(lines, "Input:", raw)
 	}
-	md := metadata("providerId", s.ProviderID, "toolCallId", toolCallID, "toolName", toolName, "kind", tc["kind"], "isSubagent", subagent, "source", source)
+	md := metadata("providerId", s.ProviderID, "toolCallId", toolCallID, "toolName", toolName, "kind", tc["kind"], "isSubagent", subagent, "source", source, "supportsAllowOnce", findOption(options, "allow_once") != nil)
 	if h.RequestApproval == nil {
 		return cancelled(), nil
 	}

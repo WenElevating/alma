@@ -14,6 +14,7 @@ import WebSocket from 'ws';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import { constants as zlibConstants, gzip } from 'node:zlib';
+import { mobileApk } from './mobile-apk';
 import { ResponseWindow } from './relay-response-window';
 import { relayErrorMessage } from './relay-error-chain';
 import { relayLog } from './mobile-relay-log';
@@ -494,8 +495,7 @@ export class RelayE2EResponder {
                 if (typeof value === 'string') headers[k] = value;
             }
             const ifNoneMatch = headers['if-none-match'];
-            const wantsETag =
-                process.env.ALMA_NO_RELAY_ETAG !== '1' && (method === 'GET' || method === 'HEAD') && (wantsETagHeader || Boolean(ifNoneMatch));
+            const wantsETag = process.env.ALMA_NO_RELAY_ETAG !== '1' && (method === 'GET' || method === 'HEAD') && (wantsETagHeader || Boolean(ifNoneMatch));
             headers['accept-encoding'] = 'identity';
             // A conditional GET must reach the server as sent. Node's fetch,
             // like a browser's, turns a request that carries If-None-Match
@@ -519,6 +519,7 @@ export class RelayE2EResponder {
 
             const isLanQuery = method === 'GET' && (req.path || '').split('?')[0] === LAN_INFO_PATH;
             const response =
+                (method === 'GET' && req.path.startsWith('/__alma_apk__/') ? await mobileApk(req.path) : undefined) ??
                 (isLanQuery ? new Response(JSON.stringify(this.lan?.() ?? null), { headers: { 'content-type': 'application/json' } }) : undefined) ??
                 (inProcess ? (handleHandoffApprovalRequest(req.path, method, whole) ?? handleHandoffQuestionRequest(req.path, method, whole)) : undefined) ??
                 (await fetch(`${owner ?? `http://127.0.0.1:${this.localPort}`}${req.path}`, {

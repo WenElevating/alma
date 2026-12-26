@@ -553,6 +553,8 @@ export function approvalWithoutAsking(input: ToolApprovalRequestInput): ToolAppr
     // 'deny' refuses, and 'ask' falls through to the normal flow, which asks
     // the paired phone and denies when no client is connected to answer.
     const headlessPolicy = process.env.ALMA_HEADLESS === '1' ? process.env.ALMA_TOOL_APPROVAL || 'auto' : null;
+    // A global grant must not silently widen the sandbox selected on this DSH conversation.
+    if (headlessPolicy !== 'deny' && input.source === 'acp' && input.metadata?.dshSandboxException === true) return null;
     if (headlessPolicy !== null && headlessPolicy !== 'ask') {
         const approved = headlessPolicy !== 'deny';
         return {

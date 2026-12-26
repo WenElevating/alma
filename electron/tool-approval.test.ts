@@ -109,6 +109,17 @@ describe('approvalWithoutAsking', () => {
     it('is null when someone would be asked', () => {
         expect(approvalWithoutAsking(input)).toBeNull();
     });
+    it('requires a fresh decision for a DSH sandbox exception, even with global approval', () => {
+        const escalation = { ...input, source: 'acp' as const, metadata: { dshSandboxException: true } };
+        vi.stubEnv('ALMA_HEADLESS', '1');
+        mocks.settings.mockReturnValue({ settingsData: JSON.stringify({ security: { autoApproveToolRequests: true } }) });
+        for (const policy of ['auto', 'ask']) {
+            vi.stubEnv('ALMA_TOOL_APPROVAL', policy);
+            expect(approvalWithoutAsking(escalation)).toBeNull();
+        }
+        vi.stubEnv('ALMA_TOOL_APPROVAL', 'deny');
+        expect(approvalWithoutAsking(escalation)).toMatchObject({ approved: false });
+    });
     it('follows the headless policy', () => {
         vi.stubEnv('ALMA_HEADLESS', '1');
         vi.stubEnv('ALMA_TOOL_APPROVAL', 'auto');

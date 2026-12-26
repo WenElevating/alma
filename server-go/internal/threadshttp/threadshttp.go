@@ -954,6 +954,9 @@ func (s *Service) update(w http.ResponseWriter, r *http.Request, body []byte, ov
 	if !ok {
 		return httpx.ErrDefer
 	}
+	if meta, ok := jsonx.AsObject(in.Val("metadata")); ok && (meta.Has("agentContextMode") || meta.Has("agentBinding") || meta.Has("agentPermission") || meta.Has("agentEffort") || meta.Has("agentEfforts") || meta.Has("agentOptions")) {
+		return httpx.ErrDefer
+	}
 	db, err := s.writeDB()
 	if err != nil {
 		return err
@@ -1277,6 +1280,10 @@ func newChatReasoningEffort(tx dbtx) (string, error) {
 
 func (s *Service) create(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
 	in, ok := jsonBody(r, body, over)
+	// Managed ACP sessions use Node's shared live-session owner for both clients.
+	if ok && in.Has("agentContextMode") {
+		return httpx.ErrDefer
+	}
 	if !ok {
 		return httpx.ErrDefer
 	}
@@ -1399,12 +1406,23 @@ func (s *Service) create(w http.ResponseWriter, r *http.Request, body []byte, ov
 		if row == nil {
 			return errDefer
 		}
-		if headless || threadGroup != nil || sideChat != nil || (fromLeadID != "" && fromLeadID != id) {
+		// Legacy threads, jobs and lead children retain their original prompt policy.
+		native := false
+		if provider, _, ok := strings.Cut(model, ":"); ok && !headless && threadGroup == nil && sideChat == nil && fromLeadID == "" {
+			var kind string
+			if err := tx.QueryRow("SELECT type FROM providers WHERE id = ? AND enabled = 1", provider).Scan(&kind); err == nil {
+				native = kind == "acp"
+			}
+		}
+		if native || headless || threadGroup != nil || sideChat != nil || (fromLeadID != "" && fromLeadID != id) {
 			// G230: `alma run` asks for a headless thread; grouped thread
 			// creation writes metadata.threadGroup on the same row; threads
 			// created inside an active Lead stamp metadata.leadParentId.
 			u := jsonx.NewObject()
 			meta := jsonx.NewObject()
+			if native {
+				meta.Set("agentContextMode", "native")
+			}
 			if headless {
 				meta.Set("headless", true)
 			}

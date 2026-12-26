@@ -1,0 +1,4 @@
+# Only loaded by an explicitly enabled deployment with the DSH reviewer installed.
+- insert:
+    - id: alma-dsh-auto-review
+      name: '@deepseek-ai/dsh-experimental-auto-review'

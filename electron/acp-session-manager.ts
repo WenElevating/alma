@@ -19,6 +19,7 @@ import { acpAgentPid, disposeAcpProvider } from './acp-dispose';
 import { acpThreadEnv, acpTurnFilePath, removeAcpTurnFile, turnStateFor, writeAcpTurnState } from './acp-thread-env';
 import { withReadableToolError } from './acp-tool-error';
 import { agentTree, backgroundProcesses, formatBackgroundProcesses, killTurnCommands, listProcessesDetailed, turnCommands } from './acp-turn-processes';
+import { installAgentSession, protectNativeInput, type AgentMode } from './agent-context';
 import { installAcpSystemPrompt } from './acp-system-prompt';
 import { acpCompactCommand, acpCompactDue, acpCompactWindowFor, acpCompactWindowOf, acpUsedOf } from './acp-compact-guard';
 import { guardAcpModel, noteAcpSessionUpdate, softCancelAcpPrompt } from './acp-turn-guard';
@@ -30,7 +31,7 @@ import {
     type AskUserQuestionParsed,
 } from './acp-ask-user-question';
 import { AgySubagentFolder } from './acp-agy-subagents';
-import { buildAcpEnv, codexAcpAuthMethodId, isAgyCommand } from './acp-launch';
+import { buildAcpEnv, codexAcpAuthMethodId, isAgyCommand, isDshCommand } from './acp-launch';
 import { pinAgentSpawnCwd, remoteAcpAgentScript, remoteAcpExitHint, remoteAcpSshCommand } from './acp-remote-launch';
 import { AcpAgentExitedError, AcpAgentSpawnError, acpStartupFailureText, watchAcpAgentExit } from './acp-startup-error';
 import { buildSshArgs, getRemoteHost, resolveHostIdForPath, sshBin } from './remote/remoteHostService';
@@ -177,6 +178,8 @@ function sameDirs(a: string[] | undefined, b: string[] | undefined): boolean {
 }
 
 export interface ACPSessionConfig {
+    agentContextMode?: AgentMode;
+    savedAgentSession?: string;
     command: string;
     args: string[];
     cwd: string;
@@ -905,6 +908,11 @@ class ACPSessionManager {
                                 kind: params.toolCall.kind,
                                 isSubagent: isSubagentExecution,
                                 source: hooksContext?.source,
+                                // A DSH exception asks to exceed this conversation's sandbox for one operation.
+                                ...(session.config.agentContextMode && isDshCommand(session.config.agent?.command ?? session.config.command)
+                                    ? { dshSandboxException: true }
+                                    : {}),
+                                supportsAllowOnce: params.options.some(o => o.kind === 'allow_once'),
                             },
                         });
 
@@ -1154,7 +1162,7 @@ class ACPSessionManager {
                 acpCompactDue(existingSession.contextUsed, acpCompactWindowFor(config));
             // Alma compacted the thread since the agent started.
             const compacted = (existingSession.compactionMark ?? '') !== (compactionMark ?? '');
-            if (cwdChanged || envChanged || secretsChanged || overWindow || compacted) {
+            if (cwdChanged || envChanged || secretsChanged || overWindow || compacted || existingSession.config.agentContextMode !== config.agentContextMode) {
                 if (compacted) {
                     console.log(`[ACP] Alma compacted the thread; starting a fresh session with the compacted history`);
                 }
@@ -1281,12 +1289,16 @@ class ACPSessionManager {
             compactionMark,
         };
 
+        if (config.agentContextMode) {
+            installAgentSession(provider.languageModel(), config.savedAgentSession, config.agentContextMode === 'native');
+            if (config.agentContextMode === 'native') protectNativeInput(provider.languageModel(), threadId);
+        }
         this.sessions.set(sessionKey, session);
         this.guardSession(sessionKey, session);
         // An agent that takes a system prompt gets Alma's as its own append, not as
         // "System:" user text it would file the session under (acp-system-prompt.ts).
         try {
-            installAcpSystemPrompt(provider.languageModel(), { log: msg => console.log(`${msg} (${sessionKey})`) });
+            if (config.agentContextMode !== 'native') installAcpSystemPrompt(provider.languageModel(), { log: msg => console.log(`${msg} (${sessionKey})`) });
         } catch {
             /* the provider's inline system prompt still works */
         }
@@ -1354,7 +1366,7 @@ class ACPSessionManager {
             // Claude Code before 2.1.304 ignores the window, and other agents
             // are never told it (acp-compact-guard.ts).
             compactFirst: () =>
-                acpCompactDue(session.contextUsed, acpCompactWindowFor(session.config))
+                session.config.agentContextMode !== 'native' && acpCompactDue(session.contextUsed, acpCompactWindowFor(session.config))
                     ? acpCompactCommand(this.isClaudeCodeSession(session), session.availableCommands)
                     : undefined,
             onCancelIgnored: () => {

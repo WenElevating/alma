@@ -26,6 +26,9 @@ import (
 // Group is the route group's kill-switch name.
 const Group = "health"
 
+// Process identity is independent of the persistent device and build identities.
+var instanceID = rand.Text()
+
 const maxDeviceNameLength = 60
 
 // GoReady reports whether readiness is Go's (G18): /api/health answers ok
@@ -86,6 +89,7 @@ func (s *Service) Get(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) 
 	}
 	o := jsonx.NewObject()
 	o.Set("status", "ok")
+	o.Set("instanceId", instanceID)
 	o.Set("timestamp", time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
 	o.Set("name", s.name(r.Context()))
 	if id := s.DeviceID(); id != "" {

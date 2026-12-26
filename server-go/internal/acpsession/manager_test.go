@@ -317,6 +317,9 @@ func TestManagerSpawnEnvAndTurnFile(t *testing.T) {
 
 func TestManagerStopKillsTurnCommands(t *testing.T) {
 	r := newRig(t)
+	// This fixture models POSIX process groups. TestManagerReapWindowsDefersAndFormatsLogs
+	// separately verifies that the Windows implementation leaves them alone.
+	r.m.d.Host.GOOS = "linux"
 	r.table = before
 	s := r.session("t1")
 	ctx, cancel := context.WithCancel(context.Background())

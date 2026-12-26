@@ -1,0 +1,7 @@
+# Retain the original entry's configuration. Only the decorated ACP owns stdin/stdout.
+- id: acp
+  disabled: true
+- insert:
+    - id: alma-acp-control
+      name: ./dsh-acp-control.mjs
+      inject: [acpAppStartup]

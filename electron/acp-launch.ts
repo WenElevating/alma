@@ -497,6 +497,18 @@ export function acpAgentKeyEnv(acpCommand: string | undefined, apiKey: string | 
  * `.cmd` (including `npx.cmd`) is routed via `cmd.exe /c` without a shell.
  */
 export function resolveAcpLaunch(command: string, args: string[] = []): ResolvedAcpLaunch {
+    // ZCode ACP bridge: the script ships inside Alma's mobile-host bundle (or
+    // Alma’s gateway build in development) and runs under the same
+    // Node as this server. No PATH entry or npx fetch is involved.
+    if (command === 'zcode-acp') {
+        const script = resolveZcodeAcpScript();
+        if (script === null && process.env.ALMA_NATIVE_BUNDLE === '1') {
+            throw new Error('Bundled ZCode ACP bridge is missing');
+        }
+        if (script !== null) {
+            return { ...resolveSpawnableCommand(process.execPath, [script, ...args]), launcher: 'local', source: 'zcode-acp' };
+        }
+    }
     const agent = BUILTIN_ACP_AGENTS[command];
     const finalArgs = args.length > 0 ? args : (agent?.defaultArgs ?? []);
 
@@ -652,6 +664,31 @@ export function buildAcpEnv(resolvedCommand: string, apiProviderEnv?: Record<str
  * Delegates to {@link resolveAcpLaunch} so every caller transparently gains the
  * npx auto-fetch fallback + Windows spawn normalisation.
  */
+
+/**
+ * Locate the bundled/development zcode-acp.js bridge script.
+ *
+ * Precedence: ALMA_ZCODE_ACP; the packaged mobile-host bundle next to the
+ * running Node; Alma's local gateway build. Returns
+ * null when none exists, so a custom provider without the bridge still
+ * surfaces a clear spawn error.
+ */
+export function resolveZcodeAcpScript(): string | null {
+    const bundled = path.resolve(path.dirname(process.execPath), '..', 'mobile-host', 'lib', 'zcode-acp.js');
+    if (process.env.ALMA_NATIVE_BUNDLE === '1') return existsSync(bundled) ? bundled : null;
+    const candidates: string[] = [];
+    const env = process.env.ALMA_ZCODE_ACP?.trim();
+    if (env) candidates.push(env);
+    candidates.push(bundled);
+    for (const root of [process.cwd(), path.dirname(process.cwd())]) {
+        candidates.push(path.join(root, 'mobile-gateway', 'dist', 'lib', 'zcode-acp.js'));
+    }
+    for (const candidate of candidates) {
+        if (existsSync(candidate)) return candidate;
+    }
+    return null;
+}
+
 export function resolveAcpSpawn(command: string, args: string[] = []): SpawnableCommand {
     const launch = resolveAcpLaunch(command, args);
     return { command: launch.command, args: launch.args };

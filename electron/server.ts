@@ -63,7 +63,7 @@ import os from 'os';
 import path from 'path';
 import { webWasmHandler } from './web-wasm';
 import crypto from 'crypto';
-import { autoDeviceName, macDisplayName, mobilePairingKey, setCustomDeviceName, stableDeviceId } from './mobile-identity';
+import { serverInstanceId, autoDeviceName, macDisplayName, mobilePairingKey, setCustomDeviceName, stableDeviceId } from './mobile-identity';
 import imageSize from 'image-size';
 import JSZip from 'jszip';
 import { Readable } from 'stream';
@@ -385,6 +385,8 @@ import {
 import { isCodexAcpCommand, readCodexCatalog, withCodexCatalog } from './codex-model-catalog';
 import { acpMappedModelIds, resolveAcpProxyModel } from './acp-proxy-model';
 import { acpReplayBudgetBytes, acpReplayBudgetTokens, boundAcpReplayMessages } from './acp-replay-budget';
+import { agentMode, runNativeTurn, setPermission, permissionState, type AgentBinding } from './agent-context';
+import { findThoughtLevelConfigOption, resolveAcpEffortValue } from './acp-session-model';
 import { extractTrailingAcpNotices, setAcpPendingNotices } from './acp-system-prompt';
 import type { LanguageModelV3 } from '@ai-sdk/provider';
 import { acpSummaryLanguageModelV3 } from './acp-summary-model';
@@ -6233,6 +6235,9 @@ export class APIServer {
         this.app.get('/api/threads/:id/scheduled-send', this.getScheduledSendApi.bind(this));
         this.app.put('/api/threads/:id/scheduled-send', this.setScheduledSendApi.bind(this));
         this.app.delete('/api/threads/:id/scheduled-send', this.clearScheduledSendApi.bind(this));
+        this.app.get('/api/agent-catalog', (_req, res) => res.json({ version: 1, agents: this.agentCatalog() }));
+        this.app.get('/api/threads/:id/agent-settings', this.agentSettings.bind(this));
+        this.app.put('/api/threads/:id/agent-settings', this.agentSettings.bind(this));
         this.app.post('/api/threads', this.createThread.bind(this));
         this.app.post('/api/tool-group-summary', this.handleToolGroupSummary.bind(this));
         this.app.post('/api/tool-group-summary/batch', this.handleToolGroupSummaryBatch.bind(this));
@@ -7651,6 +7656,7 @@ export class APIServer {
                 status: 'ok',
                 timestamp: new Date().toISOString(),
                 name: macDisplayName(),
+                instanceId: serverInstanceId,
                 ...(deviceId ? { deviceId } : {}),
                 ...(uid !== undefined ? { uid } : {}),
                 ...(this.isDaemon ? { daemon: true, ...(dataDir ? { dataDir } : {}) } : {}),
@@ -13770,7 +13776,13 @@ Write it in the same language as the user's message (or the agent's reply if the
     }
 
     /** getAIModel's ACP session config: the spawn, MCP servers and linked-provider env for one turn. */
-    private async buildAcpSessionConfig(row: Provider, modelId: string, workspacePath?: string, threadId?: string): Promise<ACPSessionConfig> {
+    private async buildAcpSessionConfig(
+        row: Provider,
+        modelId: string,
+        workspacePath?: string,
+        threadId?: string,
+        requestedMode?: 'native' | 'alma'
+    ): Promise<ACPSessionConfig> {
         // A window set for this chat is the agent's, before the one set on the model.
         const provider = threadId ? providerForChat(row, databaseService.getThreadById(threadId)?.metadata, row.id, modelId) : row;
         if (!provider.acpCommand) {
@@ -13962,14 +13974,29 @@ Write it in the same language as the user's message (or the agent's reply if the
             }
         }
 
-        const resolvedSpawn = resolveAcpSpawn(provider.acpCommand, provider.acpArgs || []);
+        const metadata = threadId ? databaseService.getThreadById(threadId)?.metadata : undefined;
+        const mode = requestedMode ?? agentMode(metadata);
+        const binding = (metadata as { agentBinding?: AgentBinding } | undefined)?.agentBinding;
+        const args = [...(provider.acpArgs || [])];
+        if (mode && isDshCommand(provider.acpCommand)) {
+            if (!args.length) args.push('--profile', 'acp');
+            const dir = path.dirname(process.argv[1]);
+            args.push('--patch', path.join(dir, 'dsh-acp.patch.yml'));
+            if (process.env.ALMA_DSH_REVIEW === '1') args.push('--patch', path.join(dir, 'dsh-review.patch.yml'));
+        }
+        const resolvedSpawn = resolveAcpSpawn(provider.acpCommand, args);
         return {
             command: resolvedSpawn.command,
             args: resolvedSpawn.args,
+            agentContextMode: mode,
+            savedAgentSession:
+                mode && binding?.providerId === row.id && binding.cwd === workspacePath && binding.command === provider.acpCommand
+                    ? binding.sessionId
+                    : undefined,
             cwd: workspacePath || process.cwd(),
             agent: { command: provider.acpCommand, args: provider.acpArgs || [] },
             additionalDirectories: workspacePath ? additionalPathsForWorkspacePath(workspacePath) : undefined,
-            mcpServers,
+            mcpServers: mode === 'native' ? [] : mcpServers,
             // Zed's auth ids → the adapter's own (@agentclientprotocol/codex-acp).
             authMethodId: codexAcpAuthMethodId(authMethodId, resolvedSpawn.command, resolvedSpawn.args),
             apiProviderEnv,
@@ -14476,6 +14503,9 @@ Write it in the same language as the user's message (or the agent's reply if the
                     throw new Error('Thread ID is required for ACP provider');
                 }
                 const acpConfig = await this.buildAcpSessionConfig(provider, modelId, options.workspacePath, options.threadId);
+                const agentMeta = databaseService.getThreadById(options.threadId)?.metadata as Record<string, unknown> | undefined;
+                if (acpConfig.agentContextMode && agentMeta?.agentBinding && !acpConfig.savedAgentSession)
+                    throw new Error('Agent binding changed, create a new conversation');
 
                 const acpProvider = await acpSessionManager.getOrCreateSession(options.threadId, provider.id, acpConfig);
                 // Key the agent's reported context window (usage_update.size) to the model the
@@ -14494,7 +14524,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                     await acpSessionManager.startSession(options.threadId, provider.id);
                 } catch (initError) {
                     // An agent that could not start: the turn says so (Discord: tovelo).
-                    if (initError instanceof AcpAgentStartError) throw initError;
+                    if (acpConfig.agentContextMode || initError instanceof AcpAgentStartError) throw initError;
                     console.error('[ACP] Error initializing session:', initError);
                     // Continue anyway - the session might still work
                 }
@@ -14567,6 +14597,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                             `[ACP] Session model: requested "${normalizedModelId}" via ${method}; agent reports "${getAcpCurrentModel(rawModel) ?? 'unknown'}"`
                         );
                     } catch (setModelError) {
+                        if (acpConfig.agentContextMode) throw setModelError;
                         console.warn(`[ACP] Could not set session model "${normalizedModelId}":`, setModelError);
                     }
                 }
@@ -14578,7 +14609,10 @@ Write it in the same language as the user's message (or the agent's reply if the
                 {
                     const rawModel = acpModel as unknown as AcpLanguageModelLike;
                     try {
-                        const applied = await syncAcpSessionEffort(rawModel, options.reasoningEffort);
+                        // DSH rebuilds the effort selector after model changes. Prefer the live session's confirmed level over a stale provider catalog.
+                        const requestedEffort =
+                            acpConfig.agentContextMode && typeof agentMeta?.agentEffort === 'string' ? agentMeta.agentEffort : options.reasoningEffort;
+                        const applied = await syncAcpSessionEffort(rawModel, requestedEffort);
                         if (applied === 'config_option') console.log(`[ACP] Session effort: applied "${options.reasoningEffort}"`);
                     } catch (effortError) {
                         console.warn(`[ACP] Could not set session effort "${options.reasoningEffort}":`, effortError);
@@ -14599,6 +14633,22 @@ Write it in the same language as the user's message (or the agent's reply if the
                     }
                 }
 
+                if (acpConfig.agentContextMode) {
+                    if (!rawModel.sessionId || (modelId !== 'default' && getAcpCurrentModel(rawModel) !== normalizedModelId))
+                        throw new Error('Agent model not confirmed');
+                    if (acpConfig.savedAgentSession && acpConfig.savedAgentSession !== rawModel.sessionId) throw new Error('Agent could not resume');
+                    const state = permissionState(rawModel);
+                    if (agentMeta?.agentPermission && (state.current !== agentMeta.agentPermission || !state.options.includes(state.current)))
+                        throw new Error('Agent permissions changed');
+                    if (agentMeta?.agentEffort && findThoughtLevelConfigOption(rawModel.sessionResponse)?.currentValue !== agentMeta.agentEffort)
+                        throw new Error('Agent effort changed');
+                    if (!acpConfig.savedAgentSession)
+                        databaseService.updateThread(options.threadId, {
+                            metadata: {
+                                agentBinding: { providerId: provider.id, sessionId: rawModel.sessionId, cwd: acpConfig.cwd, command: provider.acpCommand },
+                            } as never,
+                        });
+                }
                 model = acpModel;
                 break;
             }
@@ -16673,6 +16723,146 @@ Write it in the same language as the user's message (or the agent's reply if the
         }
     }
 
+    /** Only expose public identifiers. Clients must never fetch provider credentials to select an agent. */
+    private agentCatalog() {
+        const providers = databaseService.getAllProviders().filter(p => p.enabled && p.type === 'acp' && p.acpCommand);
+        return providers
+            .flatMap(p =>
+                (p.models || [])
+                    .filter(id => typeof id === 'string' && id)
+                    .map(id => ({
+                        providerId: p.id,
+                        name: p.name,
+                        model: id,
+                        dsh: isDshCommand(p.acpCommand),
+                    }))
+            )
+            .sort((a, b) => Number(b.dsh) - Number(a.dsh));
+    }
+
+    private readonly configuringAgents = new Set<string>();
+
+    /** Bind the selected thread to its actual live Agent. No arbitrary commands or paths are accepted. */
+    private async agentSettings(req: express.Request, res: express.Response) {
+        const id = req.params.id;
+        const thread = databaseService.getThreadById(id);
+        if (!thread) return res.status(404).json({ error: 'THREAD_NOT_FOUND' });
+        const meta = (thread.metadata ?? {}) as Record<string, unknown>;
+        const mode = agentMode(meta);
+        if (!mode) return res.status(404).json({ error: 'LEGACY_THREAD' });
+        const current = () => databaseService.getThreadById(id);
+        const saved = meta.agentBinding as AgentBinding | undefined;
+        const selection = req.method === 'PUT' ? req.body : {};
+        const model = selection?.model ?? thread.model;
+        const candidate = this.agentCatalog().find(entry => entry.providerId + ':' + entry.model === model);
+        if (!candidate) return res.status(409).json({ error: 'AGENT_UNAVAILABLE' });
+        const provider = databaseService.getProviderByIdFromDatabaseOnly(candidate.providerId);
+        if (!provider || provider.type !== 'acp' || !provider.enabled) return res.status(409).json({ error: 'AGENT_UNAVAILABLE' });
+        const requestedMode = selection?.agentContextMode ?? mode;
+        if (requestedMode !== 'native' && requestedMode !== 'alma') return res.status(400).json({ error: 'INVALID_MODE' });
+        const effort = Object.hasOwn(selection, 'reasoningEffort') ? selection.reasoningEffort : model === thread.model ? meta.agentEffort : null;
+        if (effort != null && !['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort as string))
+            return res.status(400).json({ error: 'INVALID_EFFORT' });
+        const permission = selection?.permissionPreset;
+        if (permission !== undefined && typeof permission !== 'string') return res.status(400).json({ error: 'INVALID_PERMISSION' });
+        const changingAgent = !!saved && candidate.providerId !== saved.providerId;
+        const resetting = requestedMode !== mode || changingAgent;
+        const hasMessages = () => (databaseService.getThreadWithMessages(id, { tail: 1 })?.messagesTotal ?? 1) > 0;
+        if (resetting && hasMessages()) return res.status(409).json({ error: 'NEW_THREAD_REQUIRED' });
+        if (req.method === 'GET') {
+            return res.json({
+                id,
+                model: thread.model,
+                agentContextMode: mode,
+                reasoningEffort: meta.agentEffort ?? null,
+                permissionPreset: meta.agentPermission ?? null,
+                options: meta.agentOptions ?? [],
+                efforts: meta.agentEfforts ?? [],
+            });
+        }
+        if (thread.isGenerating || this.activeGenerations.has(id) || this.configuringAgents.has(id)) return res.status(409).json({ error: 'BUSY' });
+        this.configuringAgents.add(id);
+        const started = Date.now();
+        const trace = req.get('x-alma-trace-id');
+        const traceId = trace && /^[a-zA-Z0-9_-]{1,72}$/.test(trace) ? trace : undefined;
+        try {
+            let workspace = thread.workspaceId ? databaseService.getWorkspaceById(thread.workspaceId) : undefined;
+            if (!workspace) {
+                if (thread.workspaceId || saved) return res.status(409).json({ error: 'WORKSPACE_MISSING' });
+                workspace = databaseService.createSessionWorkspace('Agent');
+                databaseService.updateThread(id, { workspaceId: workspace.id });
+                this.broadcastThreadSync('workspace_created', workspace);
+                this.broadcastThreadSync('thread_workspace_set', { id, workspaceId: workspace.id, workspacePath: workspace.path });
+            }
+            if (!workspace.path) throw new Error('Workspace missing');
+            if (resetting) {
+                await acpSessionManager.cleanupLocalSessions(id);
+                // Only a still-empty conversation can acquire a fresh execution context.
+                if (hasMessages()) return res.status(409).json({ error: 'NEW_THREAD_REQUIRED' });
+            }
+            const config = await this.buildAcpSessionConfig(provider, candidate.model, workspace.path, id, requestedMode);
+            config.agentContextMode = requestedMode;
+            if (resetting) config.savedAgentSession = undefined;
+            const agent = await acpSessionManager.getOrCreateSession(id, provider.id, config);
+            await acpSessionManager.startSession(id, provider.id);
+            acpSessionManager.setupSessionUpdateHandler(id, provider.id);
+            const raw = agent.languageModel() as unknown as AcpLanguageModelLike;
+            await syncAcpSessionModel(raw, candidate.model);
+            const actual = getAcpCurrentModel(raw);
+            if (!raw.sessionId || (candidate.model !== 'default' && actual !== candidate.model)) throw new Error('Model mismatch');
+            if (typeof effort === 'string') {
+                const applied = await syncAcpSessionEffort(raw, effort);
+                if (
+                    applied === 'unsupported' ||
+                    findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue !== resolveAcpEffortValue(effort, getAcpEffortValues(raw.sessionResponse))
+                )
+                    throw new Error('Effort mismatch');
+            }
+            const targetPermission = permission ?? (resetting && !changingAgent ? meta.agentPermission : undefined);
+            const state = typeof targetPermission === 'string' ? await setPermission(raw, targetPermission) : permissionState(raw);
+            const required = changingAgent ? undefined : meta.agentPermission;
+            if (permission === undefined && required && required !== state.current) throw new Error('Permission changed');
+            const before = current();
+            if (!before || before.workspaceId !== workspace.id || before.model !== thread.model || before.isGenerating || this.activeGenerations.has(id))
+                throw new Error('Stale configuration');
+            const binding: AgentBinding = { providerId: provider.id, sessionId: raw.sessionId, cwd: config.cwd, command: provider.acpCommand! };
+            const efforts = getAcpEffortValues(raw.sessionResponse).filter(Boolean);
+            const effectiveEffort = findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue;
+            const confirmed = typeof effectiveEffort === 'string' && effectiveEffort ? effectiveEffort : null;
+            const updated = databaseService.updateThread(id, {
+                model,
+                ...(confirmed ? { reasoningEffort: confirmed as ReasoningEffort } : {}),
+                metadata: {
+                    agentContextMode: requestedMode,
+                    agentBinding: binding,
+                    agentPermission: state.current,
+                    agentOptions: state.options,
+                    agentEfforts: efforts,
+                    agentEffort: confirmed,
+                } as never,
+            });
+            if (!updated) throw new Error('Thread unavailable');
+            this.broadcastThreadSync('thread_updated', updated);
+            console.log('[AgentSettings]', JSON.stringify({ traceId, mode: requestedMode, ms: Date.now() - started, result: 'confirmed' }));
+            return res.json({
+                id,
+                model,
+                agentContextMode: requestedMode,
+                reasoningEffort: confirmed,
+                efforts,
+                permissionPreset: state.current,
+                options: state.options,
+            });
+        } catch {
+            // A partial write must not be reused as a successfully configured session.
+            await acpSessionManager.cleanupSessionForProvider(id, provider.id);
+            console.warn('[AgentSettings]', JSON.stringify({ traceId, ms: Date.now() - started, result: 'unconfirmed' }));
+            return res.status(409).json({ error: 'CONFIG_NOT_CONFIRMED' });
+        } finally {
+            this.configuringAgents.delete(id);
+        }
+    }
+
     private createThread(req: express.Request, res: express.Response) {
         try {
             const { title, model, workspaceId, enableArtifacts, reasoningEffort, noProject, headless, threadGroup, fromThreadId } = req.body;
@@ -16680,6 +16870,10 @@ Write it in the same language as the user's message (or the agent's reply if the
                 return res.status(400).json({ error: 'Title is required' });
             }
 
+            const requestedMode = req.body.agentContextMode;
+            if (requestedMode !== undefined && (!agentMode(req.body) || !this.agentCatalog().some(a => a.providerId + ':' + a.model === model))) {
+                return res.status(400).json({ error: 'INVALID_AGENT' });
+            }
             // Use provided workspaceId, or check for default workspace, or create a temporary workspace.
             // A workspace the renderer remembers may have been deleted since; inserting
             // its id fails the FOREIGN KEY and no new chat can start at all
@@ -16743,6 +16937,16 @@ Write it in the same language as the user's message (or the agent's reply if the
             // Optional threadGroup { id, name } attaches the new thread to a sidebar group.
             const initMeta: Record<string, unknown> = {};
             if (headless === true) initMeta.headless = true;
+            if (requestedMode) initMeta.agentContextMode = requestedMode;
+            else if (
+                !headless &&
+                !threadGroup &&
+                !fromThreadId &&
+                thread.model &&
+                this.agentCatalog().some(a => a.providerId + ':' + a.model === thread.model)
+            ) {
+                initMeta.agentContextMode = 'native';
+            }
             const callerLeadId =
                 typeof fromThreadId === 'string' && fromThreadId.trim() && this.isActiveLeadThread(fromThreadId.trim()) ? fromThreadId.trim() : null;
             if (callerLeadId && callerLeadId !== thread.id) {
@@ -16852,6 +17056,13 @@ Write it in the same language as the user's message (or the agent's reply if the
             const { skipUpdatedAt, ...updates } = req.body;
             // Sidebar pin replacement has a dedicated transactional endpoint.
             delete updates.sidebarPinSlot;
+            if (
+                updates.metadata &&
+                Object.keys(updates.metadata).some(k =>
+                    ['agentBinding', 'agentContextMode', 'agentPermission', 'agentEffort', 'agentEfforts', 'agentOptions'].includes(k)
+                )
+            )
+                return res.status(400).json({ error: 'USE_AGENT_SETTINGS' });
             const before = databaseService.getThreadById(id);
             const prevStatus = normalizedGtdStatus((before?.metadata ?? {}) as Record<string, unknown>);
             // A title set here is the person's (rename, `alma thread rename`):
@@ -22784,7 +22995,12 @@ Write it in the same language as the user's message (or the agent's reply if the
                 // bridge socket may stream in Go (ALMA_GO_TURNS=1). begin() runs
                 // prepareTurn here; `go` hands the stream to Go as turn_run, `node`
                 // (not adopted) falls through to the normal turn.
-                if (this.goTurnBridge && process.env.ALMA_GO_TURNS === '1' && this.goBridgeSockets.has(sourceClient)) {
+                if (
+                    this.goTurnBridge &&
+                    !agentMode(databaseService.getThreadById(threadId)?.metadata) &&
+                    process.env.ALMA_GO_TURNS === '1' &&
+                    this.goBridgeSockets.has(sourceClient)
+                ) {
                     const sendToGo = (msg: Record<string, unknown>) => {
                         if (sourceClient.readyState !== WebSocket.OPEN) return;
                         // B28: turn_run moves Go's registry (the owner): numbered.
@@ -22827,7 +23043,18 @@ Write it in the same language as the user's message (or the agent's reply if the
                     console.log(`[GoTurn] thread ${threadId}: turn stays in Node (${body.reason}${body.adopted ? ', adopted' : ''})`);
                     if (body.adopted) return;
                 }
-                await this.generateChatResponse(threadId, model, userMessage, turnOpts);
+                const trace = payload.data?.traceId;
+                if (typeof trace === 'string' && /^[a-zA-Z0-9_-]{1,72}$/.test(trace) && agentMode(databaseService.getThreadById(threadId)?.metadata)) {
+                    const started = Date.now();
+                    console.log('[AgentTurn]', JSON.stringify({ trace, stage: 'accepted' }));
+                    try {
+                        await this.generateChatResponse(threadId, model, userMessage, turnOpts);
+                    } finally {
+                        console.log('[AgentTurn]', JSON.stringify({ trace, stage: 'settled', ms: Date.now() - started }));
+                    }
+                } else {
+                    await this.generateChatResponse(threadId, model, userMessage, turnOpts);
+                }
             } else if (payload.type === 'stop_generation') {
                 const { threadId, expectedCronGeneration } = payload.data;
                 if (expectedCronGeneration) {
@@ -28976,7 +29203,8 @@ ${memoryList}`;
         // message.txt, web/iOS data URLs) must not look like an empty
         // request to the tool/skill/memory analysis, and a huge inline paste
         // must not be shipped whole to the tool model.
-        const userTextForAnalysis = lastUserMessageForAnalysis ? buildAnalysisInputText(lastUserMessageForAnalysis) : '';
+        const nativeInput = agentMode(databaseService.getThreadById(threadId)?.metadata) === 'native';
+        const userTextForAnalysis = !nativeInput && lastUserMessageForAnalysis ? buildAnalysisInputText(lastUserMessageForAnalysis) : '';
 
         // Build context from up to 2 messages before the current user message (shared by tool and skill analysis)
         const contextMessagesForAnalysis: ContextMessage[] = [];
@@ -31728,7 +31956,8 @@ ${memoryList}`;
         else void contextUsage.then(cu => cu && emitContextUsage(cu)).catch(err => console.error('[ContextUsage] Failed to broadcast context usage:', err));
 
         // G5c-3: a Go turn runs it itself (server-go/internal/memories/extract.go).
-        if (!afterTurnInGo('memory')) this.runTurnMemory(threadId, postGenerationMessageId, buildEffectiveMessages(dbMessages), model, provider);
+        if (agentMode(databaseService.getThreadById(threadId)?.metadata) !== 'native' && !afterTurnInGo('memory'))
+            this.runTurnMemory(threadId, postGenerationMessageId, buildEffectiveMessages(dbMessages), model, provider);
 
         // === QUICK REPLY SUGGESTIONS: Analyze AI response using tool model ===
         // Uses the tool model (fast LLM) to intelligently detect choices and generate suggestions
@@ -32870,7 +33099,7 @@ ${memoryList}`;
                     turnMessages = replay.messages;
                 }
                 const acpSession = provider?.id ? acpSessionManager.getSession(threadId, provider.id) : undefined;
-                if (acpSession) {
+                if (acpSession && acpSession.config.agentContextMode !== 'native') {
                     setAcpPendingNotices(acpSession.provider.languageModel(), extractTrailingAcpNotices(turn.messages));
                 }
             }
@@ -34040,6 +34269,8 @@ ${memoryList}`;
             if (
                 isAcpProvider &&
                 this.acpPermissionDeniedThreads.has(threadId) &&
+                // Native agents have already received the decision. Do not fabricate another user turn.
+                agentMode(databaseService.getThreadById(threadId)?.metadata) !== 'native' &&
                 acpDenialContinuationCount < MAX_ACP_DENIAL_CONTINUATIONS &&
                 !turn.abortController.signal.aborted
             ) {
@@ -34439,7 +34670,22 @@ ${memoryList}`;
         adopted?: AdoptedTurn
     ) {
         // Every model call of the turn, and the work after it, names this chat (llm-session.ts).
-        return runInLlmSession(threadId, () => this.generateChatResponseInSession(threadId, model, userMessage, opts, adopted));
+        const execute = () => runInLlmSession(threadId, () => this.generateChatResponseInSession(threadId, model, userMessage, opts, adopted));
+        const thread = databaseService.getThreadById(threadId);
+        const mode = agentMode(thread?.metadata);
+        if (mode) {
+            if (
+                this.configuringAgents.has(threadId) ||
+                !model ||
+                model !== thread?.model ||
+                !this.agentCatalog().some(a => a.providerId + ':' + a.model === model)
+            ) {
+                this.broadcastThreadSync('generation_error', { threadId, error: '请确认当前会话的 Agent 设置' });
+                return;
+            }
+            if (mode === 'native') return runNativeTurn(threadId, userMessage, execute);
+        }
+        return execute();
     }
 
     private async generateChatResponseInSession(

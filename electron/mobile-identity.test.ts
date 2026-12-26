@@ -3,9 +3,22 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { describe, expect, it } from 'vitest';
-import { autoDeviceName, DEVICE_ID_FILE, macDisplayName, mobilePairingKey, resolveDeviceName, setCustomDeviceName, stableDeviceId } from './mobile-identity';
+import {
+    serverInstanceId,
+    autoDeviceName,
+    DEVICE_ID_FILE,
+    macDisplayName,
+    mobilePairingKey,
+    resolveDeviceName,
+    setCustomDeviceName,
+    stableDeviceId,
+} from './mobile-identity';
 
 describe('mobile identity', () => {
+    it('advertises a runtime identity independent from the installation', () => {
+        expect(serverInstanceId).toMatch(/^[0-9a-f-]{36}$/);
+        expect(serverInstanceId).not.toBe(stableDeviceId(fs.mkdtempSync(path.join(os.tmpdir(), 'alma-boot-'))));
+    });
     it('makes a device id once and keeps it (Discord: Been)', () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alma-devid-'));
         const id = stableDeviceId(dir);

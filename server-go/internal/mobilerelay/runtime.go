@@ -224,6 +224,8 @@ func (rt *Runtime) Close() {
 		rt.notifyTimer.Stop()
 	}
 	rt.notifyMu.Unlock()
+	// Release the file even if a late callback logs after shutdown.
+	rt.log.SetFile("")
 }
 
 // notify tells Node the status changed (coalesced).

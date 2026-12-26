@@ -1,0 +1,112 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { AcpLanguageModelLike, AcpSessionResponseLike } from './acp-session-model';
+
+export type AgentMode = 'native' | 'alma';
+export interface AgentBinding {
+    providerId: string;
+    sessionId: string;
+    cwd: string;
+    command: string;
+}
+
+/** Absence means an existing thread using Alma's original execution pipeline. */
+export function agentMode(metadata: unknown): AgentMode | undefined {
+    const mode = (metadata as { agentContextMode?: unknown } | undefined)?.agentContextMode;
+    return mode === 'native' || mode === 'alma' ? mode : undefined;
+}
+
+/** Build from the submitted input, before Alma enriches history, never by stripping text prefixes. */
+export function nativeTurn(input: { role: string; parts: readonly { type: string; text?: string }[] } | null) {
+    if (input?.role !== 'user' || !input.parts.length) throw new Error('Original user input required');
+    const content = input.parts.map(part => {
+        if (part.type !== 'text' || typeof part.text !== 'string') throw new Error('Unsupported native input');
+        return { type: 'text' as const, text: part.text };
+    });
+    return [{ role: 'user' as const, content }];
+}
+
+interface SessionModel {
+    connection?: {
+        unstable_resumeSession?: (params: object) => Promise<AcpSessionResponseLike>;
+        loadSession?: (params: object) => Promise<AcpSessionResponseLike>;
+    };
+    config: { session: { cwd: string; mcpServers: unknown[] } };
+    sessionId?: string | null;
+    sessionResponse?: AcpSessionResponseLike;
+    isFreshSession?: boolean;
+    startSession: (tools?: unknown[]) => Promise<void>;
+}
+
+/** The SDK defaults to session/new after reaping. Never turn an unavailable resume into a second conversation. */
+export function installAgentSession(raw: unknown, saved: string | undefined, native: boolean) {
+    const model = raw as SessionModel;
+    const start = model.startSession.bind(model);
+    let expected = saved;
+    model.startSession = async tools => {
+        if (model.sessionId) return;
+        if (!expected) {
+            await start(native ? undefined : tools);
+            if (!model.sessionId) throw new Error('Agent session unavailable');
+            expected = model.sessionId;
+            return;
+        }
+        const connection = model.connection;
+        const params = { ...model.config.session, sessionId: expected };
+        let result: AcpSessionResponseLike | undefined;
+        try {
+            result = await connection?.unstable_resumeSession?.(params);
+        } catch (error) {
+            if ((error as { code?: number }).code !== -32601) throw error;
+        }
+        if (!result) result = await connection?.loadSession?.(params);
+        if (!result || (result.sessionId && result.sessionId !== expected)) throw new Error('Agent cannot resume this conversation');
+        model.sessionId = expected;
+        model.sessionResponse = { ...result, sessionId: expected };
+        model.isFreshSession = false;
+    };
+}
+
+const known = ['read-only', 'workspace-write', 'danger-full-access', 'auto'];
+
+/** Only expose explicitly supported sandbox presets, never infer them from global approval. */
+export function permissionState(model: AcpLanguageModelLike) {
+    const select = model.sessionResponse?.configOptions?.find(item => item.id === 'permission_preset');
+    const options = known.filter(id => select?.options?.some(option => option.value === id));
+    return { options, current: typeof select?.currentValue === 'string' ? select.currentValue : null };
+}
+
+/** Confirm the effective state of this exact live session, including changes to the option catalog. */
+export async function setPermission(model: AcpLanguageModelLike, value: string) {
+    const { sessionId, connection } = model;
+    if (!sessionId || !connection?.setSessionConfigOption || !permissionState(model).options.includes(value)) {
+        throw new Error('Permission unavailable');
+    }
+    const response = (await connection.setSessionConfigOption({ sessionId, configId: 'permission_preset', value })) as AcpSessionResponseLike;
+    if (model.sessionId !== sessionId || !Array.isArray(response?.configOptions)) throw new Error('Permission not confirmed');
+    model.sessionResponse = { ...model.sessionResponse, configOptions: response.configOptions };
+    const state = permissionState(model);
+    if (state.current !== value || !state.options.includes(value)) throw new Error('Permission mismatch');
+    return state;
+}
+
+/** A send owns one immutable input. Retries after dispatch must reconcile instead of double-running tools. */
+const currentInput = new AsyncLocalStorage<{ thread: string; prompt: ReturnType<typeof nativeTurn>; sent: boolean }>();
+
+export function runNativeTurn<T>(thread: string, input: Parameters<typeof nativeTurn>[0], run: () => T): T {
+    return currentInput.run({ thread, prompt: nativeTurn(input), sent: false }, run);
+}
+
+/** Final SDK boundary. Never substitute a summary, reminder or previous history on a fresh session. */
+export function protectNativeInput(raw: unknown, thread: string) {
+    const model = raw as { doStream: (args: Record<string, unknown>) => Promise<unknown>; doGenerate: () => Promise<unknown> };
+    const stream = model.doStream.bind(model);
+    model.doStream = async args => {
+        const input = currentInput.getStore();
+        if (!input || input.thread !== thread || input.sent) throw new Error('Native agent input unavailable');
+        input.sent = true;
+        return stream({ ...args, prompt: input.prompt, tools: undefined, toolChoice: undefined });
+    };
+    model.doGenerate = async () => {
+        throw new Error('Native agent requires an explicit chat turn');
+    };
+}

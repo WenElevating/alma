@@ -17,6 +17,9 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+/** Rotates on restart, including a restart of the same packaged version. */
+export const serverInstanceId = crypto.randomUUID();
+
 export function mobilePairingKey(connectCode: string | null | undefined): string | null {
     const code = connectCode?.trim();
     if (!code) return null;

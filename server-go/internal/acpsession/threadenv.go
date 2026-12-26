@@ -45,6 +45,9 @@ func ThreadEnv(threadID, turnFile, apiPort string) map[string]string {
 
 // WriteTurnState is writeAcpTurnState: write + rename, best-effort.
 func WriteTurnState(file string, st TurnState) bool {
+	if file == "" {
+		return false
+	}
 	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 		return false
 	}
@@ -53,7 +56,11 @@ func WriteTurnState(file string, st TurnState) bool {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return false
 	}
-	return os.Rename(tmp, file) == nil
+	if err := os.Rename(tmp, file); err != nil {
+		_ = os.Remove(tmp)
+		return false
+	}
+	return true
 }
 
 // RemoveTurnFile is removeAcpTurnFile.

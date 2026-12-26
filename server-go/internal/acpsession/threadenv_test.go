@@ -117,3 +117,13 @@ func TestProxyModel(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyTurnFileNeverWritesInWorkingDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if WriteTurnState("", TurnState{}) {
+		t.Fatal("accepted empty path")
+	}
+	if files, err := os.ReadDir("."); err != nil || len(files) != 0 {
+		t.Fatalf("unexpected turn artifacts %v, %v", files, err)
+	}
+}

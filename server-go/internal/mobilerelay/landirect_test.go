@@ -314,6 +314,7 @@ func TestLanDirectTunnel(t *testing.T) {
 	logFile := filepath.Join(t.TempDir(), "mobile-relay.log")
 	lg := &Logger{}
 	lg.SetFile(logFile)
+	t.Cleanup(func() { lg.SetFile("") })
 	local := localServer(t)
 	l := NewLanDirect(LanDirectConfig{Code: "lan-code", LocalAddr: local, Host: &fakeHost{}, Log: lg})
 	if l.Candidates() != nil || l.CandidatesJSON() != "null" {

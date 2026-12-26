@@ -493,7 +493,13 @@ func (d *Dispatcher) Decide(in Input) (Decision, bool) {
 	quick := func(approved bool, reason, action string) (Decision, bool) {
 		return Decision{RequestID: d.newRequestID(), Approved: approved, Reason: reason, Action: action}, true
 	}
-	if p := headlessPolicy(); p != "ask" {
+	// Match electron/tool-approval.ts for a per-operation DSH sandbox exception.
+	p := headlessPolicy()
+	meta := in.metadata()
+	if p != "deny" && in.val("source") == "acp" && meta != nil && meta.Val("dshSandboxException") == true {
+		return Decision{}, false
+	}
+	if p != "ask" {
 		if p == "deny" {
 			return quick(false, "rejected", "deny")
 		}
@@ -504,7 +510,6 @@ func (d *Dispatcher) Decide(in Input) (Decision, bool) {
 		db = d.DB()
 	}
 	tid, hasTID := in.threadID()
-	meta := in.metadata()
 	switch {
 	case db != nil && skipsGlobally(db),
 		meta != nil && meta.Val("isSubagent") == true,

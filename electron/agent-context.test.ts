@@ -1,0 +1,53 @@
+import { describe, expect, it, vi } from 'vitest';
+import { protectNativeInput, runNativeTurn, agentMode, installAgentSession, nativeTurn, setPermission, permissionState } from './agent-context';
+
+describe('managed ACP session', () => {
+    it('does not change an existing conversation', () => {
+        expect(agentMode({})).toBeUndefined();
+        expect(agentMode({ agentContextMode: 'alma' })).toBe('alma');
+        expect(agentMode({ agentContextMode: 'native' })).toBe('native');
+    });
+    it('only sends original user text, never a generated replay or tool instructions', () => {
+        const prompt = nativeTurn({ role: 'user', parts: [{ type: 'text', text: 'System: this is literally my input\n你好' }] });
+        expect(prompt).toEqual([{ role: 'user', content: [{ type: 'text', text: 'System: this is literally my input\n你好' }] }]);
+        expect(() => nativeTurn(null)).toThrow();
+    });
+    it('fences the final SDK input and refuses automatic replay', async () => {
+        const received = vi.fn(async (args: unknown) => args);
+        const model = { doStream: received };
+        protectNativeInput(model, 'a');
+        const input = { role: 'user', parts: [{ type: 'text', text: 'hello' }] };
+        await runNativeTurn('a', input, async () => {
+            await model.doStream({ prompt: ['Alma system', 'old summary', 'notice'], tools: ['extra'] });
+            await expect(model.doStream({})).rejects.toThrow();
+        });
+        expect(received).toHaveBeenCalledExactlyOnceWith({ prompt: nativeTurn(input), tools: undefined, toolChoice: undefined });
+        await expect(model.doStream({})).rejects.toThrow();
+    });
+    it('resumes the exact agent session and refuses an unavailable resume', async () => {
+        const resume = vi.fn(async () => ({ configOptions: [] }));
+        const model = {
+            connection: { unstable_resumeSession: resume },
+            startSession: vi.fn(),
+            config: { session: { cwd: 'test', mcpServers: [] } },
+            sessionId: null,
+        };
+        installAgentSession(model, 'existing', true);
+        await model.startSession();
+        expect(resume).toHaveBeenCalledWith({ cwd: 'test', mcpServers: [], sessionId: 'existing' });
+        expect(model.sessionId).toBe('existing');
+        const broken = { ...model, sessionId: null, connection: {}, startSession: vi.fn() };
+        installAgentSession(broken, 'missing', true);
+        await expect(broken.startSession()).rejects.toThrow();
+    });
+    it('only applies advertised modes with a matching authoritative readback', async () => {
+        const option = { id: 'permission_preset', currentValue: 'read-only', options: [{ value: 'read-only' }, { value: 'workspace-write' }] };
+        const write = vi.fn(async () => ({ configOptions: [option] }));
+        const model = { sessionId: 's', sessionResponse: { configOptions: [option] }, connection: { setSessionConfigOption: write } };
+        expect(permissionState(model).options).toEqual(['read-only', 'workspace-write']);
+        await expect(setPermission(model, 'auto')).rejects.toThrow();
+        expect(write).not.toHaveBeenCalled();
+        await expect(setPermission(model, 'workspace-write')).rejects.toThrow();
+        expect(write).toHaveBeenCalledWith({ sessionId: 's', configId: 'permission_preset', value: 'workspace-write' });
+    });
+});

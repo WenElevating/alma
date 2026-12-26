@@ -145,7 +145,7 @@ func TestPermissionApproval(t *testing.T) {
 	if a.Message != wantMsg || a.Title != "Allow ACP Tool Permission?" || a.ThreadID != "req-th" || a.Source != "acp" {
 		t.Fatalf("request %+v", a)
 	}
-	if md := jsjson.MarshalString(a.Metadata); md != `{"providerId":"prov","toolCallId":"tc-1","toolName":"Bash","kind":"execute","isSubagent":false,"source":"chat"}` {
+	if md := jsjson.MarshalString(a.Metadata); md != `{"providerId":"prov","toolCallId":"tc-1","toolName":"Bash","kind":"execute","isSubagent":false,"source":"chat","supportsAllowOnce":true}` {
 		t.Fatalf("metadata %s", md)
 	}
 	if len(r.results) != 2 || r.results[0].Status != "permission-requested" || r.results[1].Status != "approval-responded" || r.results[1].ApprovalDecision.Action != "allow_always" {
@@ -160,6 +160,13 @@ func TestPermissionApproval(t *testing.T) {
 	}
 	if x := r.results[1]; x.Status != "permission-denied" || x.Output != "not now" || !x.IsError || x.ApprovalDecision.Reason != "not now" {
 		t.Fatalf("deny result %+v", x)
+	}
+
+	r = newUpdRig(t)
+	r.approval = Approval{Approved: true, Action: "allow_once"}
+	_, _ = r.m.permission(context.Background(), r.s, r.h, toPlain(jobj(t, `{"toolCall":{"toolCallId":"tc-always"},"options":[{"optionId":"always","kind":"allow_always"}]}`)))
+	if md := jsjson.MarshalString(r.approvals[0].Metadata); !strings.Contains(md, `"supportsAllowOnce":false`) {
+		t.Fatalf("a permanent grant must not be advertised as one-shot: %s", md)
 	}
 
 	r = newUpdRig(t)
