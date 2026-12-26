@@ -1,0 +1,406 @@
+{
+  "meta": {
+    "plugin": "dsh-remote",
+    "version": "0.1.7",
+    "wire": {
+      "major": 1,
+      "minor": 1
+    },
+    "frozen_at": "2026-11-07",
+    "source": "packages/dsh-remote 源码核实 + 2026-11-07 隔离 Host 实机冒烟；变更须先更新 docs/mobile-contract.md",
+    "args_convention": "有参方法的 payload.args 必须为 {request: 业务对象}"
+  },
+  "envelope": {
+    "request": {
+      "type": "client-request",
+      "rpcId": "rpc-1",
+      "method": "mobile.v1/hello",
+      "payload": {
+        "args": {
+          "request": {
+            "supported_protocols": [
+              {
+                "major": 1,
+                "minor": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    "success": {
+      "type": "server-response",
+      "rpcId": "rpc-1",
+      "result": {
+        "ok": true,
+        "value": {}
+      }
+    },
+    "business_error": {
+      "type": "server-response",
+      "rpcId": "rpc-1",
+      "result": {
+        "ok": false,
+        "error": {
+          "code": "INVALID_REQUEST",
+          "message": "…",
+          "details": {
+            "code": "INVALID_REQUEST"
+          }
+        }
+      }
+    },
+    "http_transport_errors": {
+      "bad_bearer": 401,
+      "trust_barrier": 403,
+      "non_post": 405,
+      "payload_too_large": 413,
+      "plugin_closed": 503
+    }
+  },
+  "pairing": {
+    "pair_request_args": {
+      "challenge": "c-123",
+      "name": "Pixel 测试机",
+      "fingerprint": "fp-abc",
+      "device_key": "0123456789abcdefghijkl",
+      "platform": "android 34"
+    },
+    "pair_request_value": {
+      "request_id": "req-1",
+      "claim_secret": "cs-1"
+    },
+    "pair_pending_error": {
+      "code": "PAIRING_PENDING",
+      "http": 409
+    },
+    "claim_value": {
+      "device_id": "dev-1",
+      "access_token": "tok-access",
+      "refresh_token": "tok-refresh",
+      "access_expires_at": 1730999999999
+    },
+    "claim_replay_error": {
+      "code": "PAIRING_INVALID"
+    },
+    "refresh_replay_error": {
+      "code": "CREDENTIAL_REPLAY",
+      "effect": "revoke device"
+    }
+  },
+  "hello": {
+    "negotiated_minor1": {
+      "major": 1,
+      "minor": 1,
+      "plugin": "dsh-remote",
+      "capabilities": [
+        "device-auth",
+        "session-control",
+        "session-settings",
+        "permission-presets",
+        "approval-conditional",
+        "follow-baseline",
+        "session-sync",
+        "cursor-ack"
+      ]
+    },
+    "negotiated_minor21": {
+      "major": 1,
+      "minor": 21,
+      "plugin": "dsh-remote",
+      "capabilities": [
+        "device-auth",
+        "session-control",
+        "session-settings",
+        "permission-presets",
+        "approval-conditional",
+        "follow-baseline",
+        "session-sync",
+        "cursor-ack",
+        "approval-count",
+        "diagnostic-logs",
+        "plan-mode",
+        "device-identity",
+        "endpoint-candidates",
+        "plan-mode-write",
+        "prompt-queue",
+        "prompt-attachments",
+        "session-blank",
+        "blank-session-reuse",
+        "session-stats",
+        "workspace-images",
+        "user-question-answer",
+        "session-compact",
+        "log-report",
+        "workspace-relative-images",
+        "session-directory-stream",
+        "session-turn-outcome",
+        "workspace-create",
+        "workspace-pick",
+        "workspace-browse",
+        "session-attachment-images"
+      ]
+    },
+    "negotiated_minor32": {
+      "major": 1,
+      "minor": 32,
+      "plugin": "dsh-remote",
+      "capabilities": [
+        "host-identity"
+      ],
+      "host": {
+        "id": "9f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f",
+        "name": "书房台式机",
+        "platform": "win32"
+      }
+    },
+    "negotiated_minor32_empty_name": {
+      "major": 1,
+      "minor": 32,
+      "plugin": "dsh-remote",
+      "capabilities": [
+        "host-identity"
+      ],
+      "host": {
+        "id": "9f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f",
+        "name": "",
+        "platform": "linux"
+      }
+    },
+    "negotiated_minor34": {
+      "major": 1,
+      "minor": 34,
+      "plugin": "dsh-remote",
+      "capabilities": [
+        "directory-page-size"
+      ],
+      "directory_page_size": 500
+    },
+    "negotiated_minor0_capabilities_count": 6,
+    "known_gaps": [
+      "no desktop_id",
+      "no device_id",
+      "no scopes",
+      "no workspace_ids"
+    ]
+  },
+  "session_summary": {
+    "session_id": "s-1",
+    "workspace_id": "w-1",
+    "title": "示例会话",
+    "updated_at": 1730999999999,
+    "address": {
+      "kind": "session",
+      "session_id": "s-1"
+    },
+    "run_state": "running"
+  },
+  "detail": {
+    "run_state": "running",
+    "run_token": "host-1:s-1:42"
+  },
+  "receipts": {
+    "create_applied": {
+      "command_id": "c-1",
+      "state": "applied",
+      "result": {
+        "session_id": "s-2"
+      },
+      "error": null
+    },
+    "prompt_accepted": {
+      "command_id": "c-2",
+      "state": "accepted",
+      "result": {
+        "accepted": true
+      },
+      "error": null
+    },
+    "states": [
+      "received",
+      "accepted",
+      "applied",
+      "rejected",
+      "outcome_unknown"
+    ],
+    "error_values": [
+      "HOST_RESTARTED",
+      "OUTCOME_UNKNOWN"
+    ],
+    "idempotency_conflict": "IDEMPOTENCY_CONFLICT",
+    "stale_run": "STALE_RUN"
+  },
+  "sync": {
+    "sync_started": {
+      "type": "session.sync_started",
+      "session_id": "s-1",
+      "subscription_id": "sub-1",
+      "log_generation": "a1b2c3",
+      "coverage_id": "cov-1",
+      "coverage_start_seq": 0,
+      "mode": "baseline",
+      "target_seq": 10
+    },
+    "baseline": {
+      "type": "session.baseline",
+      "session_id": "s-1",
+      "log_generation": "a1b2c3",
+      "cursor": 10,
+      "records": [],
+      "has_more": false
+    },
+    "caught_up": {
+      "type": "session.caught_up",
+      "session_id": "s-1",
+      "subscription_id": "sub-1",
+      "cursor": 10
+    },
+    "event": {
+      "type": "session.event",
+      "session_id": "s-1",
+      "log_generation": "a1b2c3",
+      "seq": 11,
+      "time": 1730999999999,
+      "event_type": "message",
+      "schema_state": "known",
+      "payload": {}
+    },
+    "assistant_stream": {
+      "type": "assistant.stream",
+      "session_id": "s-1",
+      "ephemeral": true,
+      "payload": {}
+    },
+    "reset_reasons": [
+      "host_restarted",
+      "generation_changed",
+      "cursor_out_of_range",
+      "history_unavailable",
+      "continuity_unproven",
+      "replay_limit"
+    ],
+    "empty_cursor_watermark": -1,
+    "history_response": {
+      "session_id": "s-1",
+      "log_generation": "a1b2c3",
+      "records": [],
+      "has_more": false,
+      "next_before_seq": null
+    }
+  },
+  "approval": {
+    "card": {
+      "approval_id": "ap-1",
+      "session_id": "s-1",
+      "tool_name": "write_file",
+      "call_id": "call-1",
+      "version": "uuid-1",
+      "action_hash": "d3adb33f",
+      "expires_at": 1730999999999,
+      "summary": "写入文件",
+      "can_allow": true
+    },
+    "hidden_action_card": {
+      "action_hash": null,
+      "can_allow": false,
+      "decisions_allowed": [
+        "deny"
+      ]
+    },
+    "decide_args": {
+      "command_id": "c-9",
+      "session_id": "s-1",
+      "approval_id": "ap-1",
+      "version": "uuid-1",
+      "action_hash": "d3adb33f",
+      "decision": "allow_once"
+    },
+    "decisions": [
+      "allow_once",
+      "deny"
+    ],
+    "already_decided_outcomes": [
+      "allowed-once",
+      "rejected",
+      "cancelled",
+      "unavailable"
+    ],
+    "errors": [
+      "APPROVAL_NOT_FOUND",
+      "SCOPE_MISMATCH",
+      "VERSION_MISMATCH",
+      "ACTION_MISMATCH",
+      "EXPIRED",
+      "UNBOUND_ACTION"
+    ]
+  },
+  "mux": {
+    "open": {
+      "type": "open",
+      "streamId": "st-1",
+      "endpoint": "mobile.v1/follow",
+      "payload": {
+        "args": {
+          "session_id": "s-1"
+        }
+      }
+    },
+    "cancel": {
+      "type": "cancel",
+      "streamId": "st-1"
+    },
+    "item": {
+      "type": "item",
+      "streamId": "st-1",
+      "value": {}
+    },
+    "end": {
+      "type": "end",
+      "streamId": "st-1"
+    },
+    "error": {
+      "type": "error",
+      "streamId": "st-1",
+      "error": {
+        "code": "SLOW_CONSUMER",
+        "message": "…"
+      }
+    },
+    "max_streams_per_socket": 16,
+    "follow_only": true
+  },
+  "error_codes": [
+    "UNAUTHORIZED",
+    "FORBIDDEN",
+    "INVALID_REQUEST",
+    "SESSION_NOT_FOUND",
+    "WORKSPACE_NOT_FOUND",
+    "UNSUPPORTED_OPERATION",
+    "UNSUPPORTED_PROTOCOL",
+    "STALE_RUN",
+    "IDEMPOTENCY_CONFLICT",
+    "MODEL_UNAVAILABLE",
+    "PERMISSION_UNAVAILABLE",
+    "PERMISSION_READBACK_MISMATCH",
+    "APPROVAL_NOT_FOUND",
+    "SCOPE_MISMATCH",
+    "VERSION_MISMATCH",
+    "ACTION_MISMATCH",
+    "EXPIRED",
+    "UNBOUND_ACTION",
+    "BASELINE_REQUIRED",
+    "FRAME_TOO_LARGE",
+    "SLOW_CONSUMER",
+    "SUBSCRIPTION_CLOSED",
+    "INVALID_EVENT_LIMIT",
+    "PAYLOAD_TOO_LARGE",
+    "UNAVAILABLE",
+    "INTERNAL_ERROR",
+    "RATE_LIMITED",
+    "PAIRING_PENDING",
+    "PAIRING_INVALID",
+    "CREDENTIAL_REPLAY",
+    "NOT_FOUND",
+    "METHOD_NOT_ALLOWED"
+  ]
+}

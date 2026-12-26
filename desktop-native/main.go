@@ -9,6 +9,7 @@ import (
 	"context"
 	"log"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -19,11 +20,14 @@ import (
 
 	"github.com/yetone/alma/desktop-native/internal/app"
 	"github.com/yetone/alma/desktop-native/internal/herdr"
+	"github.com/yetone/alma/desktop-native/internal/mobilehost"
 	"github.com/yetone/alma/desktop-native/internal/nupdate"
 	"github.com/yetone/alma/desktop-native/internal/sidecar"
 )
 
 func main() {
+	var mobileLock sync.Mutex
+	var quitting bool
 	app.LaunchMark("main")     // launch_trace.go: ALMA_LAUNCH_TRACE only
 	nupdate.KeepInheritedFDs() // nupdate/sl1_inherited_fds_linux.go: an AppImage runtime's keepalive pipe stays out of every child
 	if exe, err := os.Executable(); err == nil {
@@ -140,6 +144,11 @@ func main() {
 			server.Store(s)
 			a.Connect(s.BaseURL)
 			a.Gd1Launch()
+			mobileLock.Lock()
+			if !quitting {
+				startMobileHost(a, s.BaseURL)
+			}
+			mobileLock.Unlock()
 		}()
 	})
 	mygo.App.OnQuit(func() {
@@ -147,6 +156,10 @@ func main() {
 		app.Gb1Flush()   // gb1_posthog.go: send what is queued, ≤2s
 		a.Close()
 		app.LocalFlush() // and what closing changed
+		mobileLock.Lock()
+		quitting = true
+		a.StopMobileHost()
+		mobileLock.Unlock()
 		if s := server.Load(); s != nil && s.Owned {
 			s.Stop()
 		}
@@ -155,4 +168,72 @@ func main() {
 		log.Println(err)
 		os.Exit(1)
 	}
+}
+
+// startMobileHost launches the dsh-mobile (mobile.v1) host sidecar and
+// installs its status/control block for Settings → Mobile (dsh-mobile).
+func startMobileHost(a *app.App, baseURL string) {
+	exe, _ := os.Executable()
+	_, bundleErr := os.Stat(sidecar.BundleDir(exe))
+	mh := mobilehost.New(mobilehost.Options{
+		BaseURL:  baseURL,
+		Packaged: bundleErr == nil || !os.IsNotExist(bundleErr),
+		DataDir:  filepath.Join(sidecar.Gd1DataDir(), "mobile-host-v2"),
+		Output:   app.Fa6LogOutput(),
+	})
+	if err := mh.Restore(); err != nil {
+		log.Printf("mobile host: %v", err)
+	}
+	a.SetMobileHost(&app.MobileHostControl{
+		Status: func() app.MobileHostStatus {
+			st := mh.Status()
+			return app.MobileHostStatus{Enabled: st.Enabled, Version: st.Version, Upstream: st.Upstream, TLS: st.TLS, State: st.State, Port: st.Port, URL: st.URL, Error: st.Error}
+		},
+		PanelURL:   mh.PanelURL,
+		SetEnabled: mh.SetEnabled, Restart: mh.Restart, Control: mh.Control,
+		Stop: mh.Stop,
+		OpenPairing: func(ctx context.Context) (*app.MobilePairingInfo, error) {
+			d, err := mh.OpenPairing(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return &app.MobilePairingInfo{
+				URI:         d.URI(),
+				ExpiresAt:   d.ExpiresAt,
+				TTLMs:       d.TTLMs,
+				ManualCode:  d.ManualCode,
+				ConfirmCode: d.ConfirmCode,
+			}, nil
+		},
+		PendingPairings: func(ctx context.Context) ([]app.MobilePendingPairing, error) {
+			items, err := mh.PendingPairings(ctx)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]app.MobilePendingPairing, 0, len(items))
+			for _, item := range items {
+				out = append(out, app.MobilePendingPairing{
+					RequestID: item.RequestID, Name: item.Name, Fingerprint: item.Fingerprint, ExpiresAt: item.ExpiresAt,
+				})
+			}
+			return out, nil
+		},
+		ApprovePairing: mh.ApprovePairing,
+		RejectPairing:  mh.RejectPairing,
+		Devices: func(ctx context.Context) ([]app.MobilePairedDevice, error) {
+			items, err := mh.Devices(ctx)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]app.MobilePairedDevice, 0, len(items))
+			for _, item := range items {
+				out = append(out, app.MobilePairedDevice{
+					DeviceID: item.DeviceID, Name: item.Name, Scopes: item.Scopes, CreatedAt: item.CreatedAt,
+					WorkspaceIDs: item.WorkspaceIDs, WorkspaceScope: item.WorkspaceScope,
+				})
+			}
+			return out, nil
+		},
+		RevokeDevice: mh.RevokeDevice,
+	})
 }

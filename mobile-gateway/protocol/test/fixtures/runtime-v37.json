@@ -1,0 +1,56 @@
+{
+  "hello": {
+    "major": 1,
+    "minor": 37,
+    "plugin": "gateway",
+    "capabilities": [
+      "prompt-delivery-status",
+      "approval-policy-state",
+      "host-runtime-status"
+    ],
+    "host_runtime_status": "recovering"
+  },
+  "settings": {
+    "model": null,
+    "approval_policy": "never",
+    "approval_policy_state": {
+      "effective": "never",
+      "source": "default",
+      "can_change": true
+    }
+  },
+  "receipts": [
+    {
+      "command_id": "same-command",
+      "state": "accepted",
+      "result": {
+        "delivery": "queued"
+      },
+      "error": null
+    },
+    {
+      "command_id": "same-command",
+      "state": "accepted",
+      "result": {
+        "delivery": "confirmed"
+      },
+      "error": null
+    },
+    {
+      "command_id": "same-command",
+      "state": "accepted",
+      "result": {
+        "delivery": "outcome_unknown"
+      },
+      "error": null
+    },
+    {
+      "command_id": "same-command",
+      "state": "accepted",
+      "result": {
+        "delivery": "removed"
+      },
+      "error": null
+    }
+  ]
+}

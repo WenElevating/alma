@@ -82,7 +82,8 @@ type App struct {
 	postQuiet  func(func()) // tests: where updateIf sends it, not redrawing
 	qh         quitHold     // ux14_quithold.go
 	client     *api.Client
-	swarmBell  hdcBell // hdc_swarm.go: rung on swarm_changed
+	mobileHost atomic.Pointer[MobileHostControl] // dsh-mobile mobile.v1 host (mobile_host.go)
+	swarmBell  hdcBell                           // hdc_swarm.go: rung on swarm_changed
 	socket     *api.Socket
 	ctx        context.Context
 	cancel     context.CancelFunc

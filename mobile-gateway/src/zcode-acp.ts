@@ -1,0 +1,48 @@
+/**
+ * `zcode-acp` CLI 入口：以 ACP agent 身份运行在 Alma 的 ACP Provider 之下。
+ *
+ * 环境变量：`ZCODE_BIN`（必填，ZCode CLI 入口）；`ZCODE_WORKSPACE_ROOT`（可选，
+ * 默认 cwd）；`ZCODE_ACP_RUN=1` 或入口文件名为 `zcode-acp.js` 时启动。stdout 只
+ * 承载 ACP JSON-RPC 帧，诊断日志走 stderr。
+ *
+ * @module dsh-remote/zcode-acp
+ */
+import { ZcodeAcpServer } from './zcode-acp/server.ts';
+
+/**
+ * 启动 CLI 服务器。
+ */
+function main(): void {
+    const zcodeEntry = process.env.ZCODE_BIN ?? '';
+    if (zcodeEntry === '') {
+        console.error('ZCODE_BIN is required: path to ZCode CLI entry (zcode.cjs)');
+        process.exit(2);
+    }
+    const cwd = process.env.ZCODE_WORKSPACE_ROOT ?? process.cwd();
+    const server = new ZcodeAcpServer({
+        zcodeEntry,
+        cwd,
+        input: process.stdin,
+        output: process.stdout,
+        log: message => {
+            process.stderr.write(`[zcode-acp] ${message}\n`);
+        },
+    });
+    server.start();
+    let closing = false;
+    const shutdown = (): void => {
+        if (closing) return;
+        closing = true;
+        void server.close().finally(() => {
+            process.exit(0);
+        });
+    };
+    process.stdin.on('end', shutdown);
+    process.stdin.on('close', shutdown);
+    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', shutdown);
+}
+
+if (process.env.ZCODE_ACP_RUN === '1' || process.argv[1]?.replace(/\\/g, '/').endsWith('zcode-acp.js')) {
+    main();
+}

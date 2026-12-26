@@ -1,0 +1,411 @@
+/**
+ * ZCode ACP 桥单元/集成测试：内存管道 + 假 ZCode app-server，覆盖 initialize、
+ * session/new 模型/模式目录、prompt 事件投影、权限与提问往返、模型/模式切换与取消。
+ */
+import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+import { ZcodeAcpServer } from '../src/zcode-acp/server.ts';
+import { FakeZcodeHost, fakeSpawnFactory } from './zcode/fake-host.ts';
+
+function bridge(t: test.TestContext) {
+    const host = new FakeZcodeHost();
+    host.defaultResponses['session/send'] = {};
+    const client = new AcpTestClient();
+    const server = new ZcodeAcpServer({
+        zcodeEntry: 'fake.cjs',
+        cwd: '/tmp/demo',
+        input: client.input,
+        output: client.output,
+        spawnImpl: fakeSpawnFactory(host) as never,
+        log: () => {},
+        requestTimeoutMs: 80,
+        promptTimeoutMs: 160,
+        interactionTimeoutMs: 80,
+    });
+    server.start();
+    t.after(() => server.close());
+    return { host, client, server };
+}
+
+const prompt = { sessionId: 'new-1', prompt: [{ type: 'text', text: 'hello' }] };
+
+test('ACP refuses an unsubscribed new or resumed session and accepts a later successful load', async t => {
+    const { host, client } = bridge(t);
+    delete host.defaultResponses['session/subscribe'];
+    const created = client.request('session/new', {});
+    const subscribe = await host.waitFor(f => f.method === 'session/subscribe');
+    host.respondError(subscribe.id!, 'ZCODE_DENIED', 'subscription denied');
+    await assert.rejects(created, /subscription denied/);
+    await assert.rejects(client.request('session/prompt', prompt), /Unknown session/);
+    await assert.rejects(client.request('session/load', { sessionId: 'new-1' }), /session\/subscribe.*timed out/);
+    host.defaultResponses['session/subscribe'] = {};
+    await client.request('session/load', { sessionId: 'new-1' });
+    host.exit();
+    await assert.rejects(client.request('session/set_mode', { sessionId: 'new-1', modeId: 'plan' }), /Unknown session/);
+});
+
+test('ACP bounds start, send, turn and interaction waits and rejects stale prompt completions', async t => {
+    const { host, client } = bridge(t);
+    delete host.defaultResponses['session/list'];
+    await assert.rejects(client.request('session/new', {}), /session\/list.*timed out/);
+    host.defaultResponses['session/list'] = {};
+    await client.request('session/new', {});
+    delete host.defaultResponses['session/send'];
+    await assert.rejects(client.request('session/prompt', prompt), /session\/send.*timed out/);
+    host.defaultResponses['session/send'] = {};
+    await client.request('session/load', { sessionId: 'new-1' });
+    const request = host.serverRequest('interaction/requestPermission', { sessionId: 'new-1', requestId: 'r' });
+    assert.deepEqual((await host.waitFor(f => f.id === request, 500)).result, { action: 'decline' });
+    host.defaultResponses['session/stop'] = {};
+    await assert.rejects(client.request('session/prompt', prompt), /prompt.*timed out/);
+    assert.ok(host.received.some(f => f.method === 'session/stop'));
+    host.push('session/event', { seq: 1, sessionId: 'new-1', type: 'turn.completed', payload: { response: 'late' } });
+    assert.equal(client.notifications.length, 0);
+});
+
+test('ACP fails the pending turn immediately on exit and does not require a send reply to cancel', async t => {
+    const { host, client } = bridge(t);
+    await client.request('session/new', {});
+    const active = client.request('session/prompt', prompt);
+    await host.waitFor(f => f.method === 'session/send');
+    host.exit();
+    await assert.rejects(active, /app-server exited/);
+    await assert.rejects(client.request('session/prompt', prompt), /Unknown session/);
+});
+
+test('ACP cancellation is bounded and a failed stop cannot confirm cancellation', async t => {
+    const { host, client } = bridge(t);
+    await client.request('session/new', {});
+    delete host.defaultResponses['session/send'];
+    host.defaultResponses['session/stop'] = {};
+    const active = client.request('session/prompt', prompt);
+    const send = await host.waitFor(f => f.method === 'session/send');
+    client.notify('session/cancel', { sessionId: 'new-1' });
+    assert.deepEqual(await active, { stopReason: 'cancelled' });
+    delete host.defaultResponses['session/stop'];
+    host.defaultResponses['session/send'] = {};
+    const second = client.request('session/prompt', prompt);
+    host.respondError(send.id!, 'late', 'late send failure');
+    client.notify('session/cancel', { sessionId: 'new-1' });
+    await assert.rejects(second, /session\/stop.*timed out/);
+});
+
+test('ACP load restores model options and distinguishes failed results and replayed events', async t => {
+    const { host, client } = bridge(t);
+    host.defaultResponses['session/resume'] = {
+        session: { sessionId: 'new-1', mode: 'plan' },
+        settings: {
+            model: {
+                current: { providerId: 'p', modelId: 'm', options: { reasoningLevel: 'high' } },
+                available: [
+                    {
+                        ref: { providerId: 'p', modelId: 'm' },
+                        reasoning: {
+                            defaultLevel: 'low',
+                            levels: [{ value: 'low' }, { value: 'high' }],
+                        },
+                    },
+                ],
+            },
+        },
+    };
+    const loaded = (await client.request('session/load', { sessionId: 'new-1' })) as {
+        models: { currentModelId: string };
+        modes: { currentModeId: string };
+        configOptions: { currentValue: string }[];
+    };
+    assert.equal(loaded.models.currentModelId, 'p:m');
+    assert.equal(loaded.modes.currentModeId, 'plan');
+    assert.equal(loaded.configOptions.find(o => 'category' in o && o.category === 'thought_level')?.currentValue, 'high');
+    const set = (value: string) => client.request('session/set_config_option', { sessionId: 'new-1', configId: 'reasoning_effort', value });
+    await assert.rejects(set('unknown'), /reasoning/);
+    await set('low');
+    assert.deepEqual(host.lastRequest().params!.model, { providerId: 'p', modelId: 'm', options: { reasoningLevel: 'low' } });
+    const active = client.request('session/prompt', prompt);
+    await host.waitFor(f => f.method === 'session/send');
+    host.push('session/event', { seq: 10, sessionId: 'new-1', turnId: 'fresh', type: 'turn.started' });
+    host.push('session/event', { seq: 9, sessionId: 'new-1', turnId: 'old', type: 'turn.completed', payload: { response: 'replay' } });
+    host.push('session/event', {
+        seq: 11,
+        sessionId: 'new-1',
+        turnId: 'fresh',
+        type: 'turn.completed',
+        payload: { resultType: 'failed', error: { message: 'failed turn' } },
+    });
+    await assert.rejects(active, /failed turn/);
+    assert.equal(client.notifications.length, 0);
+});
+
+/** 测试用 ACP 客户端：通过内存流发请求/响应并收集通知与反向请求。 */
+class AcpTestClient {
+    /** 写入桥的流。 */
+    readonly input = new PassThrough();
+    /** 桥写入的流。 */
+    readonly output = new PassThrough();
+    /** 收到的通知。 */
+    readonly notifications: { method: string; params: Record<string, unknown> }[] = [];
+    /** 桥发来的反向请求。 */
+    readonly requests: { id: string; method: string; params: Record<string, unknown> }[] = [];
+    /** 未决请求。 */
+    readonly #pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+    /** 请求 id 计数。 */
+    #nextId = 0;
+
+    /** 开始读取桥输出。 */
+    constructor() {
+        const reader = createInterface({ input: this.output, crlfDelay: Infinity });
+        reader.on('line', line => {
+            const trimmed = line.trim();
+            if (trimmed === '') return;
+            const message = JSON.parse(trimmed) as Record<string, unknown>;
+            if (message.id !== undefined && typeof message.method === 'string') {
+                this.requests.push({ id: String(message.id), method: message.method, params: (message.params ?? {}) as Record<string, unknown> });
+                return;
+            }
+            if (message.id !== undefined) {
+                const pending = this.#pending.get(String(message.id));
+                if (pending === undefined) return;
+                this.#pending.delete(String(message.id));
+                if (message.error !== undefined) {
+                    const error = message.error as Record<string, unknown>;
+                    pending.reject(new Error(typeof error.message === 'string' ? error.message : 'error'));
+                } else {
+                    pending.resolve(message.result);
+                }
+                return;
+            }
+            if (typeof message.method === 'string') {
+                this.notifications.push({ method: message.method, params: (message.params ?? {}) as Record<string, unknown> });
+            }
+        });
+    }
+
+    /**
+     * 发送一次 ACP 请求。
+     *
+     * @param method - 方法名。
+     * @param params - 参数。
+     * @returns 对端 result。
+     */
+    request(method: string, params: unknown): Promise<unknown> {
+        const id = `c-${this.#nextId}`;
+        this.#nextId += 1;
+        return new Promise((resolve, reject) => {
+            this.#pending.set(id, { resolve, reject });
+            this.input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+        });
+    }
+
+    /**
+     * 发送一条通知。
+     *
+     * @param method - 方法名。
+     * @param params - 参数。
+     */
+    notify(method: string, params: unknown): void {
+        this.input.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+    }
+
+    /**
+     * 应答桥发来的反向请求。
+     *
+     * @param id - 请求 id。
+     * @param result - 结果。
+     */
+    respond(id: string, result: unknown): void {
+        this.input.write(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`);
+    }
+}
+
+/**
+ * 轮询直到条件成立。
+ *
+ * @param read - 条件读取器。
+ * @param timeoutMs - 超时。
+ * @returns 条件值。
+ */
+async function eventually<T>(read: () => T | null, timeoutMs = 2_000): Promise<T> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+        const value = read();
+        if (value !== null) return value;
+        if (Date.now() > deadline) throw new Error('condition timeout');
+        await new Promise(resolve => setTimeout(resolve, 10));
+    }
+}
+
+test('ZCode ACP 桥：initialize → session/new → prompt → 权限/提问 → 模型/取消', async () => {
+    const host = new FakeZcodeHost();
+    host.responder = frame => {
+        if (frame.method === 'session/create') {
+            return {
+                session: {
+                    sessionId: 'zs-1',
+                    status: 'idle',
+                    title: '新会话',
+                    createdAt: 1,
+                    updatedAt: 1,
+                    mode: 'build',
+                    workspace: { workspaceKey: '/tmp/demo', workspacePath: '/tmp/demo' },
+                },
+                settings: {
+                    model: {
+                        available: [
+                            {
+                                ref: { providerId: 'p1', modelId: 'm1' },
+                                label: 'Model One',
+                                providerLabel: 'Provider One',
+                                reasoning: { levels: [{ value: 'low', label: 'Low' }], defaultLevel: 'low' },
+                            },
+                        ],
+                        current: { providerId: 'p1', modelId: 'm1' },
+                    },
+                },
+            };
+        }
+        if (frame.method === 'session/send') return {};
+        if (
+            frame.method === 'session/setModel' ||
+            frame.method === 'session/setMode' ||
+            frame.method === 'session/subscribe' ||
+            frame.method === 'session/stop'
+        )
+            return {};
+        return undefined;
+    };
+    const client = new AcpTestClient();
+    const server = new ZcodeAcpServer({
+        zcodeEntry: 'fake.cjs',
+        cwd: '/tmp/demo',
+        input: client.input,
+        output: client.output,
+        spawnImpl: fakeSpawnFactory(host) as never,
+        log: () => {},
+    });
+    server.start();
+    try {
+        const init = (await client.request('initialize', { protocolVersion: 1, clientCapabilities: {} })) as Record<string, unknown>;
+        assert.equal(init.protocolVersion, 1);
+        assert.deepEqual(init.agentCapabilities, { loadSession: true });
+
+        const created = (await client.request('session/new', { cwd: '/tmp/demo', mcpServers: [] })) as Record<string, unknown>;
+        assert.equal(created.sessionId, 'zs-1');
+        assert.equal((created.models as { currentModelId: string }).currentModelId, 'p1:m1');
+        assert.equal((created.models as { availableModels: { modelId: string }[] }).availableModels[0]!.modelId, 'p1:m1');
+        const modes = created.modes as { currentModeId: string; availableModes: { id: string }[] };
+        assert.equal(modes.currentModeId, 'build');
+        assert.ok(modes.availableModes.some(mode => mode.id === 'plan'));
+        const createFrame = host.received.find(frame => frame.method === 'session/create')!;
+        assert.equal((createFrame.params!.workspace as { workspacePath: string }).workspacePath, '/tmp/demo');
+
+        const promptPromise = client.request('session/prompt', { sessionId: 'zs-1', prompt: [{ type: 'text', text: '你好' }] });
+        const sendFrame = await host.waitFor(frame => frame.method === 'session/send');
+        assert.equal(sendFrame.params!.content, '你好');
+        host.push('session/event', { seq: 1, sessionId: 'zs-1', turnId: 'turn-1', type: 'turn.started', timestamp: 1, payload: { input: '你好' } });
+        host.push('session/event', {
+            seq: 2,
+            sessionId: 'zs-1',
+            type: 'tool.updated',
+            timestamp: 2,
+            payload: { toolCallId: 'call-1', toolName: 'Bash', input: { command: 'ls' } },
+        });
+        host.push('session/event', { seq: 3, sessionId: 'zs-1', type: 'turn.completed', timestamp: 3, payload: { response: '完成' } });
+        const promptResult = (await promptPromise) as Record<string, unknown>;
+        assert.deepEqual(promptResult, { stopReason: 'end_turn' });
+        await eventually(() =>
+            client.notifications.some(
+                item => item.method === 'session/update' && (item.params.update as { sessionUpdate?: string }).sessionUpdate === 'agent_message_chunk'
+            )
+                ? true
+                : null
+        );
+        const updates = client.notifications.map(item => item.params.update as { sessionUpdate: string; toolCallId?: string; content?: { text: string } });
+        assert.ok(updates.some(update => update.sessionUpdate === 'tool_call' && update.toolCallId === 'call-1'));
+        const textUpdate = updates.find(update => update.sessionUpdate === 'agent_message_chunk');
+        assert.equal(textUpdate?.content?.text, '完成');
+
+        // 权限反向请求。
+        host.serverRequest('interaction/requestPermission', {
+            sessionId: 'zs-1',
+            requestId: 'r1',
+            toolCallId: 'call-2',
+            toolName: 'Bash',
+            input: { command: 'rm -rf build' },
+        });
+        const permissionRequest = await eventually(() => client.requests.find(item => item.method === 'session/request_permission') ?? null);
+        assert.equal((permissionRequest.params.toolCall as { title: string }).title, 'Bash');
+        client.respond(permissionRequest.id, { outcome: { outcome: 'selected', optionId: 'allow_once' } });
+        await eventually(() => (host.received.some(frame => (frame.result as { optionId?: string } | undefined)?.optionId === 'allowOnce') ? true : null));
+
+        // 提问反向请求（Claude _meta 形状）。
+        host.serverRequest('interaction/requestUserInput', {
+            sessionId: 'zs-1',
+            requestId: 'q1',
+            toolCallId: 'call-3',
+            toolName: 'AskUserQuestion',
+            questions: [{ question: '选哪个？', header: '选择', options: [{ label: 'A' }], multiSelect: false }],
+            schema: { interaction: 'question' },
+        });
+        const questionRequest = await eventually(
+            () =>
+                client.requests.find(item => item.method === 'session/request_permission' && JSON.stringify(item.params._meta ?? {}).includes('选哪个？')) ??
+                null
+        );
+        const meta = questionRequest.params._meta as { claudeCode: { askUserQuestion: { questions: { question: string }[] } } };
+        assert.equal(meta.claudeCode.askUserQuestion.questions[0]!.question, '选哪个？');
+        client.respond(questionRequest.id, {
+            outcome: {
+                outcome: 'selected',
+                optionId: 'allow_once',
+                _meta: { claudeCode: { askUserQuestion: { answers: { '选哪个？': 'A' } } } },
+            },
+        });
+        await eventually(() => (host.received.some(frame => JSON.stringify(frame.result ?? {}).includes('"answers":{"选哪个？":"A"}')) ? true : null));
+
+        // 模型与模式切换：ZCode 要求带推理档位的模型补上默认 reasoningLevel。
+        await client.request('session/set_model', { sessionId: 'zs-1', modelId: 'p1:m1' });
+        const setModel = host.received.find(frame => frame.method === 'session/setModel')!;
+        assert.deepEqual(setModel.params!.model, { providerId: 'p1', modelId: 'm1', options: { reasoningLevel: 'low' } });
+        await client.request('session/set_mode', { sessionId: 'zs-1', modeId: 'plan' });
+        const setMode = host.received.find(frame => frame.method === 'session/setMode')!;
+        assert.equal(setMode.params!.mode, 'plan');
+
+        // 取消进行中的 prompt。
+        const cancelPrompt = client.request('session/prompt', { sessionId: 'zs-1', prompt: [{ type: 'text', text: '长任务' }] });
+        await host.waitFor(frame => frame.method === 'session/send' && frame.params!.content === '长任务');
+        client.notify('session/cancel', { sessionId: 'zs-1' });
+        const cancelled = (await cancelPrompt) as Record<string, unknown>;
+        assert.deepEqual(cancelled, { stopReason: 'cancelled' });
+        assert.ok(host.received.some(frame => frame.method === 'session/stop'));
+
+        // 失败回合：turn.failed 拒绝进行中的 prompt，而不是一直挂着。
+        const failedPrompt = client.request('session/prompt', { sessionId: 'zs-1', prompt: [{ type: 'text', text: '会失败' }] });
+        await host.waitFor(frame => frame.method === 'session/send' && frame.params!.content === '会失败');
+        host.push('session/event', {
+            seq: 4,
+            sessionId: 'zs-1',
+            turnId: 'turn-2',
+            type: 'turn.failed',
+            timestamp: 4,
+            payload: { error: { type: 'billing_error', message: 'Insufficient Balance' }, turnPhase: 'streaming' },
+        });
+        await assert.rejects(failedPrompt, /Insufficient Balance/);
+
+        // turn.completed 的 resultType=cancelled 映射为 cancelled 停止原因。
+        const cancelledResultPrompt = client.request('session/prompt', { sessionId: 'zs-1', prompt: [{ type: 'text', text: '被取消' }] });
+        await host.waitFor(frame => frame.method === 'session/send' && frame.params!.content === '被取消');
+        host.push('session/event', {
+            seq: 5,
+            sessionId: 'zs-1',
+            turnId: 'turn-3',
+            type: 'turn.completed',
+            timestamp: 5,
+            payload: { response: '', resultType: 'cancelled' },
+        });
+        assert.deepEqual(await cancelledResultPrompt, { stopReason: 'cancelled' });
+    } finally {
+        await server.close();
+    }
+});

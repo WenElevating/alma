@@ -7,6 +7,10 @@ is configured, notarized when credentials are, plus an update zip and an
 electron-builder feed on Electron's own `latest` channel, so installed
 Electron apps update to it (see "Taking over Electron Alma").
 
+The [mobile.v1 gateway](../mobile-gateway/README.md) builds from this
+checkout and ships in `alma-server/mobile-host/`. Windows packaging uses
+Node 24.11.1. The gateway guide covers local checks, pins and rollback.
+
 ```sh
 cd desktop-native
 scripts/package.sh                       # = go run ./cmd/almapack

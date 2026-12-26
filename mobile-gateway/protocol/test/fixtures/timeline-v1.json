@@ -1,0 +1,711 @@
+{
+  "valid": [
+    {
+      "kind": "page",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "items": [
+          {
+            "row_id": "r:1",
+            "sort_seq": 1,
+            "part": 0,
+            "kind": "user",
+            "revision": "1",
+            "source_seqs": [
+              1
+            ],
+            "preview": "你好",
+            "body": {
+              "body_id": "body:1",
+              "revision": "1",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "byte_length": 6,
+              "inline_text": "你好"
+            },
+            "time": 1,
+            "images": [
+              {
+                "type": "image",
+                "event_seq": 1,
+                "attachment": {
+                  "attachment_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                  "media_type": "image/png",
+                  "bytes": 12,
+                  "width": 2,
+                  "height": 3
+                }
+              }
+            ]
+          }
+        ],
+        "ranges": [
+          {
+            "start_seq": 1,
+            "end_seq": 9
+          }
+        ],
+        "gaps": [],
+        "has_more_before": false,
+        "has_more_after": false
+      }
+    },
+    {
+      "kind": "body",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "body_id": "body:1",
+        "revision": "1",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "total_bytes": 6,
+        "offset": 0,
+        "data_base64": "5L2g5aW9",
+        "next_offset": 6,
+        "complete": true
+      }
+    },
+    {
+      "kind": "status",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "type": "timeline.status",
+        "heartbeat_ms": 5000
+      }
+    },
+    {
+      "kind": "page",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": -1,
+        "indexed_through": -1,
+        "build_state": "ready",
+        "items": [],
+        "ranges": [],
+        "gaps": [],
+        "has_more_before": false,
+        "has_more_after": false
+      }
+    },
+    {
+      "kind": "page",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "items": [
+          {
+            "row_id": "r:1",
+            "sort_seq": 1,
+            "part": 0,
+            "kind": "user",
+            "revision": "1",
+            "source_seqs": [
+              1
+            ],
+            "preview": "你好",
+            "time": 1,
+            "images": [
+              {
+                "type": "image",
+                "event_seq": 1,
+                "attachment": {
+                  "attachment_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                  "media_type": "image/png",
+                  "bytes": 12,
+                  "width": 2,
+                  "height": 3
+                }
+              }
+            ],
+            "body_omitted": "oversized"
+          }
+        ],
+        "ranges": [
+          {
+            "start_seq": 1,
+            "end_seq": 9
+          }
+        ],
+        "gaps": [],
+        "has_more_before": false,
+        "has_more_after": false
+      }
+    },
+    {
+      "kind": "page",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "items": [
+          {
+            "row_id": "r:1",
+            "sort_seq": 1,
+            "part": 0,
+            "kind": "user",
+            "revision": "1",
+            "source_seqs": [
+              1
+            ],
+            "preview": "你好",
+            "body": {
+              "body_id": "body:1",
+              "revision": "1",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "byte_length": 6,
+              "inline_text": "你好"
+            },
+            "time": 1,
+            "images": [
+              {
+                "type": "image",
+                "event_seq": 1,
+                "attachment": {
+                  "attachment_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                  "media_type": "image/png",
+                  "bytes": 12,
+                  "width": 2,
+                  "height": 3
+                }
+              }
+            ],
+            "process": {
+              "event_type": "tool/call",
+              "name": "shell",
+              "call_id": "call",
+              "category": "tool",
+              "detail": "Safe summary",
+              "state": "done",
+              "reasoning": "Safe thinking"
+            },
+            "subagent": {
+              "session_id": "child",
+              "summary": "Completed",
+              "stop_reason": "done"
+            }
+          }
+        ],
+        "ranges": [
+          {
+            "start_seq": 1,
+            "end_seq": 9
+          }
+        ],
+        "gaps": [],
+        "has_more_before": false,
+        "has_more_after": false
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "kind": "page",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 10,
+        "build_state": "ready",
+        "items": [
+          {
+            "row_id": "r:1",
+            "sort_seq": 1,
+            "part": 0,
+            "kind": "user",
+            "revision": "1",
+            "source_seqs": [
+              1
+            ],
+            "preview": "你好",
+            "body": {
+              "body_id": "body:1",
+              "revision": "1",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "byte_length": 6,
+              "inline_text": "你好"
+            },
+            "time": 1,
+            "images": [
+              {
+                "type": "image",
+                "event_seq": 1,
+                "attachment": {
+                  "attachment_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                  "media_type": "image/png",
+                  "bytes": 12,
+                  "width": 2,
+                  "height": 3
+                }
+              }
+            ]
+          }
+        ],
+        "ranges": [
+          {
+            "start_seq": 1,
+            "end_seq": 9
+          }
+        ],
+        "gaps": [],
+        "has_more_before": false,
+        "has_more_after": false
+      }
+    },
+    {
+      "kind": "page",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "items": [
+          {
+            "row_id": "r:1",
+            "sort_seq": 1,
+            "part": 0,
+            "kind": "user",
+            "revision": "1",
+            "source_seqs": [
+              1
+            ],
+            "preview": "你好",
+            "body": {
+              "body_id": "body:1",
+              "revision": "1",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "byte_length": 2,
+              "inline_text": "你好"
+            },
+            "time": 1,
+            "images": [
+              {
+                "type": "image",
+                "event_seq": 1,
+                "attachment": {
+                  "attachment_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                  "media_type": "image/png",
+                  "bytes": 12,
+                  "width": 2,
+                  "height": 3
+                }
+              }
+            ]
+          }
+        ],
+        "ranges": [
+          {
+            "start_seq": 1,
+            "end_seq": 9
+          }
+        ],
+        "gaps": [],
+        "has_more_before": false,
+        "has_more_after": false
+      }
+    },
+    {
+      "kind": "page",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "items": [
+          {
+            "row_id": "r:1",
+            "sort_seq": 1,
+            "part": 0,
+            "kind": "user",
+            "revision": "1",
+            "source_seqs": [
+              -1
+            ],
+            "preview": "你好",
+            "body": {
+              "body_id": "body:1",
+              "revision": "1",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "byte_length": 6,
+              "inline_text": "你好"
+            },
+            "time": 1,
+            "images": [
+              {
+                "type": "image",
+                "event_seq": 1,
+                "attachment": {
+                  "attachment_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                  "media_type": "image/png",
+                  "bytes": 12,
+                  "width": 2,
+                  "height": 3
+                }
+              }
+            ]
+          }
+        ],
+        "ranges": [
+          {
+            "start_seq": 1,
+            "end_seq": 9
+          }
+        ],
+        "gaps": [],
+        "has_more_before": false,
+        "has_more_after": false
+      }
+    },
+    {
+      "kind": "page",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "items": [
+          {
+            "row_id": "r:1",
+            "sort_seq": 1,
+            "part": 0,
+            "kind": "user",
+            "revision": "1",
+            "source_seqs": [
+              1
+            ],
+            "preview": "你好",
+            "body": {
+              "body_id": "body:1",
+              "revision": "1",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "byte_length": 6,
+              "inline_text": "你好"
+            },
+            "time": 1,
+            "images": [
+              {
+                "type": "image",
+                "event_seq": 1,
+                "attachment": {
+                  "attachment_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                  "media_type": "image/png",
+                  "bytes": 12,
+                  "width": 2,
+                  "height": 3
+                }
+              }
+            ]
+          }
+        ],
+        "ranges": [
+          {
+            "start_seq": 1,
+            "end_seq": 9
+          }
+        ],
+        "gaps": [],
+        "has_more_before": true,
+        "has_more_after": false
+      }
+    },
+    {
+      "kind": "page",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "items": [
+          {
+            "row_id": "r:1",
+            "sort_seq": 1,
+            "part": 0,
+            "kind": "user",
+            "revision": "1",
+            "source_seqs": [
+              1
+            ],
+            "preview": "你好",
+            "body": {
+              "body_id": "body:1",
+              "revision": "1",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "byte_length": 6,
+              "inline_text": "你好"
+            },
+            "time": 1,
+            "images": [
+              {
+                "type": "image",
+                "event_seq": 1,
+                "attachment": {
+                  "attachment_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                  "media_type": "image/png",
+                  "bytes": 12,
+                  "width": 2,
+                  "height": 3
+                }
+              }
+            ]
+          }
+        ],
+        "ranges": [
+          {
+            "start_seq": 9,
+            "end_seq": 1
+          }
+        ],
+        "gaps": [],
+        "has_more_before": false,
+        "has_more_after": false
+      }
+    },
+    {
+      "kind": "body",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "body_id": "body:1",
+        "revision": "1",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "total_bytes": 6,
+        "offset": 0,
+        "data_base64": "5L2g5aW9",
+        "next_offset": 5,
+        "complete": true
+      }
+    },
+    {
+      "kind": "body",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "body_id": "body:1",
+        "revision": "1",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "total_bytes": 6,
+        "offset": 0,
+        "data_base64": "!!",
+        "next_offset": 6,
+        "complete": true
+      }
+    },
+    {
+      "kind": "body",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "body_id": "body:1",
+        "revision": "1",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "total_bytes": 6,
+        "offset": 0,
+        "data_base64": "5L2g5aW9",
+        "next_offset": 6,
+        "complete": false
+      }
+    },
+    {
+      "kind": "status",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "type": "timeline.status",
+        "heartbeat_ms": 1000
+      }
+    },
+    {
+      "kind": "status",
+      "value": {
+        "session_id": "session",
+        "generation": "",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "type": "timeline.status",
+        "heartbeat_ms": 5000
+      }
+    },
+    {
+      "kind": "page",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "items": [
+          {
+            "row_id": "r:1",
+            "sort_seq": 1,
+            "part": 0,
+            "kind": "user",
+            "revision": "1",
+            "source_seqs": [
+              1
+            ],
+            "preview": "你好",
+            "body": null,
+            "time": 1,
+            "images": [
+              {
+                "type": "image",
+                "event_seq": 1,
+                "attachment": {
+                  "attachment_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                  "media_type": "image/png",
+                  "bytes": 12,
+                  "width": 2,
+                  "height": 3
+                }
+              }
+            ]
+          }
+        ],
+        "ranges": [
+          {
+            "start_seq": 1,
+            "end_seq": 9
+          }
+        ],
+        "gaps": [],
+        "has_more_before": false,
+        "has_more_after": false
+      }
+    },
+    {
+      "kind": "page",
+      "value": {
+        "session_id": "session",
+        "generation": "generation",
+        "history_epoch": "incarnation:1",
+        "view_id": "view",
+        "watermark": 9,
+        "indexed_through": 9,
+        "build_state": "ready",
+        "items": [
+          {
+            "row_id": "r:1",
+            "sort_seq": 1,
+            "part": 0,
+            "kind": "user",
+            "revision": "1",
+            "source_seqs": [
+              1
+            ],
+            "preview": "你好",
+            "body": {
+              "body_id": "body:1",
+              "revision": "1",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "byte_length": 6,
+              "inline_text": "你好"
+            },
+            "time": 1,
+            "images": [
+              {
+                "type": "image",
+                "event_seq": 1,
+                "attachment": {
+                  "attachment_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                  "media_type": "image/png",
+                  "bytes": 12,
+                  "width": 2,
+                  "height": 3
+                }
+              }
+            ],
+            "process": {
+              "event_type": "tool/call",
+              "name": "shell",
+              "call_id": "call",
+              "category": "tool",
+              "detail": "Safe summary",
+              "state": "mystery",
+              "reasoning": "Safe thinking"
+            },
+            "subagent": {
+              "session_id": "child",
+              "summary": "Completed",
+              "stop_reason": "done"
+            }
+          }
+        ],
+        "ranges": [
+          {
+            "start_seq": 1,
+            "end_seq": 9
+          }
+        ],
+        "gaps": [],
+        "has_more_before": false,
+        "has_more_after": false
+      }
+    }
+  ]
+}

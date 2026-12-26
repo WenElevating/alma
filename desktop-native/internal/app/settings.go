@@ -196,6 +196,7 @@ var settingsTabs = []settingsTab{
 	{"websearch", "settings.webSearch.title", "Web Search", snSearch},
 	{"chromeRelay", "settings.chromeRelay.title", "Browser Extension", snMonitorSmartphone},
 	{"mobileRelay", "settings.mobileRelay.title", "Remote Access", snSmartphone},
+	{"mobileV1", "settings.mobileV1.title", "Mobile (dsh-mobile)", snSmartphone},
 	{"team", "", "Team", snUsers},
 	{"ui", "settings.ui.title", "User Interface", snPalette},
 	{"themeConfig", "settings.themeConfig.title", "Color Scheme", snBrush},
@@ -226,6 +227,7 @@ var settingsSearchKeywords = map[string]string{
 	"agents":            "agent subagent profile crew 智能体 代理",
 	"channels":          "telegram discord feishu lark dingtalk weixin wechat raft bot channel 频道 飞书 钉钉 微信 external 外部对话 会话列表",
 	"projects":          "project workspace folder 项目 工作区",
+	"mobileV1":          "mobile dsh-mobile pair qr phone 手机 配对 移动端",
 	"git":               "git commit message language 提交 信息 语言",
 	"chat":              "auto compact context memory message stream 聊天 压缩 上下文 记忆",
 	"image-generation":  "image generation draw picture 图片 生图 画图",
@@ -476,7 +478,7 @@ var settingsDefaults = map[string]any{
 	"general.appIcon":      "default",
 	"general.windowsShell": "auto",
 
-	"general.herdrNewWorkspacesOnTui": false, // send-skill.ts newWorkspacesOnTui: Herdr Core first
+	"general.herdrNewWorkspacesOnTui": false,   // send-skill.ts newWorkspacesOnTui: Herdr Core first
 	hiddenFeaturesPath:                []any{}, // features_shown.go: everything shows
 
 	"general.chatNotifications":   true,   // d1_herdr_notify.go: default on (Discord: watsonldac)

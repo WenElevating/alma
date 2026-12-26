@@ -1,0 +1,10 @@
+{
+  "name": "alma-mobile-gateway",
+  "private": true,
+  "version": "0.28.4",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.9.0"
+  }
+}

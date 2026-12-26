@@ -1,0 +1,510 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:dsh-remote:mobile.v1",
+  "title": "DSH Remote mobile protocol 1.1",
+  "$defs": {
+    "promptDelivery": { "enum": ["queued", "confirmed", "outcome_unknown", "removed"] },
+    "hostRuntimeStatus": { "enum": ["connected", "recovering", "offline"] },
+    "approvalPolicyState": {
+      "type": "object",
+      "properties": {
+        "effective": { "enum": ["ask", "never"] },
+        "source": { "enum": ["default", "explicit", "no_grant", "owner_disabled"] },
+        "can_change": { "type": "boolean" }
+      },
+      "required": ["effective", "source", "can_change"]
+    },
+    "directoryIdentity": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "directoryText": { "type": "string", "maxLength": 400 },
+    "directoryWorkspace": {
+      "type": "object", "required": ["workspace_id", "title"],
+      "properties": { "workspace_id": { "$ref": "#/$defs/directoryIdentity" }, "title": { "$ref": "#/$defs/directoryText" }, "path": { "type": "string", "maxLength": 32768 } }
+    },
+    "directoryTurnOutcome": {
+      "type": "object", "required": ["seq", "kind", "at"],
+      "properties": {
+        "seq": { "$ref": "#/$defs/nonNegativeSeq" }, "at": { "$ref": "#/$defs/nonNegativeSeq" },
+        "kind": { "enum": ["completed", "failed", "aborted", "blocked", "max_tokens", "interrupted"] },
+        "code": { "type": "string", "maxLength": 80 }, "message": { "type": "string", "maxLength": 160 }
+      }
+    },
+    "directoryRow": {
+      "type": "object", "required": ["session_id", "workspace_id", "title", "updated_at", "run_state"],
+      "properties": {
+        "session_id": { "$ref": "#/$defs/directoryIdentity" }, "workspace_id": { "$ref": "#/$defs/directoryIdentity" },
+        "title": { "$ref": "#/$defs/directoryText" }, "updated_at": { "$ref": "#/$defs/nonNegativeSeq" },
+        "run_state": { "enum": ["idle", "running", "waiting_approval", "unknown"] },
+        "pending_approvals": { "$ref": "#/$defs/nonNegativeSeq" }, "blank": { "type": "boolean" }, "subagent": { "type": "boolean" },
+        "last_turn": { "$ref": "#/$defs/directoryTurnOutcome" }
+      }
+    },
+    "directorySnapshot": {
+      "type": "object", "required": ["type", "v", "host_instance_id", "seq", "workspaces", "sessions"],
+      "properties": {
+        "type": { "const": "directory.snapshot" }, "v": { "const": 1 }, "host_instance_id": { "$ref": "#/$defs/directoryIdentity" }, "seq": { "$ref": "#/$defs/nonNegativeSeq" },
+        "workspaces": { "type": "array", "items": { "$ref": "#/$defs/directoryWorkspace" } }, "sessions": { "type": "array", "items": { "$ref": "#/$defs/directoryRow" } }
+      }
+    },
+    "directorySnapshotBegin": {
+      "type": "object", "required": ["type", "v", "generation", "snapshot_id", "seq", "index", "workspaces", "sessions"],
+      "properties": {
+        "type": { "const": "directory.snapshot_begin" }, "v": { "const": 2 }, "generation": { "$ref": "#/$defs/directoryIdentity" }, "snapshot_id": { "$ref": "#/$defs/directoryIdentity" },
+        "seq": { "$ref": "#/$defs/nonNegativeSeq" }, "index": { "const": 0 }, "workspaces": { "type": "array", "maxItems": 0 }, "sessions": { "type": "array", "maxItems": 0 }
+      }
+    },
+    "directorySnapshotChunk": {
+      "type": "object", "required": ["type", "v", "generation", "snapshot_id", "seq", "index", "workspaces", "sessions"],
+      "properties": {
+        "type": { "const": "directory.snapshot_chunk" }, "v": { "const": 2 }, "generation": { "$ref": "#/$defs/directoryIdentity" }, "snapshot_id": { "$ref": "#/$defs/directoryIdentity" },
+        "seq": { "$ref": "#/$defs/nonNegativeSeq" }, "index": { "$ref": "#/$defs/nonNegativeSeq" },
+        "workspaces": { "type": "array", "items": { "$ref": "#/$defs/directoryWorkspace" } }, "sessions": { "type": "array", "items": { "$ref": "#/$defs/directoryRow" } }
+      }
+    },
+    "directorySnapshotEnd": {
+      "type": "object", "required": ["type", "v", "generation", "snapshot_id", "seq", "index", "workspaces", "sessions"],
+      "properties": {
+        "type": { "const": "directory.snapshot_end" }, "v": { "const": 2 }, "generation": { "$ref": "#/$defs/directoryIdentity" }, "snapshot_id": { "$ref": "#/$defs/directoryIdentity" },
+        "seq": { "$ref": "#/$defs/nonNegativeSeq" }, "index": { "$ref": "#/$defs/nonNegativeSeq" }, "workspaces": { "type": "array", "maxItems": 0 }, "sessions": { "type": "array", "maxItems": 0 }
+      }
+    },
+    "directoryDelta": {
+      "type": "object", "required": ["type", "v", "seq", "upsert", "remove"],
+      "properties": {
+        "type": { "const": "directory.delta" }, "v": { "const": 1 }, "generation": { "$ref": "#/$defs/directoryIdentity" }, "seq": { "$ref": "#/$defs/nonNegativeSeq" },
+        "upsert": { "type": "array", "items": { "$ref": "#/$defs/directoryRow" } }, "remove": { "type": "array", "items": { "$ref": "#/$defs/directoryIdentity" } }
+      }
+    },
+    "directoryCurrent": {
+      "type": "object", "required": ["type", "v", "generation", "seq"],
+      "properties": { "type": { "const": "directory.current" }, "v": { "const": 2 }, "generation": { "$ref": "#/$defs/directoryIdentity" }, "seq": { "$ref": "#/$defs/nonNegativeSeq" } }
+    },
+    "directoryHeartbeat": {
+      "type": "object", "required": ["type", "v", "seq", "at"],
+      "properties": { "type": { "const": "directory.heartbeat" }, "v": { "const": 1 }, "generation": { "$ref": "#/$defs/directoryIdentity" }, "seq": { "$ref": "#/$defs/nonNegativeSeq" }, "at": { "$ref": "#/$defs/nonNegativeSeq" } }
+    },
+    "directoryResync": {
+      "type": "object", "required": ["type", "v", "reason"],
+      "properties": { "type": { "const": "directory.resync" }, "v": { "const": 1 }, "generation": { "$ref": "#/$defs/directoryIdentity" }, "reason": { "$ref": "#/$defs/directoryIdentity" } }
+    },
+    "directoryFrame": {
+      "oneOf": [
+        { "$ref": "#/$defs/directorySnapshot" }, { "$ref": "#/$defs/directorySnapshotBegin" }, { "$ref": "#/$defs/directorySnapshotChunk" }, { "$ref": "#/$defs/directorySnapshotEnd" },
+        { "$ref": "#/$defs/directoryDelta" }, { "$ref": "#/$defs/directoryCurrent" }, { "$ref": "#/$defs/directoryHeartbeat" }, { "$ref": "#/$defs/directoryResync" }
+      ]
+    },
+    "directoryRequest": {
+      "oneOf": [
+        { "type": "object", "properties": { "v": { "const": 1 }, "since_seq": { "$ref": "#/$defs/nonNegativeSeq" }, "generation": false, "cursor": false, "stream_id": { "type": "string", "minLength": 1, "maxLength": 200 } } },
+        {
+          "type": "object", "required": ["v"], "properties": { "v": { "const": 2 }, "generation": { "$ref": "#/$defs/directoryIdentity" }, "cursor": { "$ref": "#/$defs/nonNegativeSeq" }, "stream_id": { "type": "string", "minLength": 1, "maxLength": 200 } },
+          "oneOf": [{ "required": ["generation", "cursor"] }, { "not": { "anyOf": [{ "required": ["generation"] }, { "required": ["cursor"] }] } }]
+        }
+      ]
+    },
+    "id": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[a-zA-Z0-9_.:-]+$" },
+    "seq": { "type": "integer", "minimum": -1, "maximum": 9007199254740991 },
+    "nonNegativeSeq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "syncCursor": {
+      "type": "object", "required": ["log_generation", "coverage_id", "coverage_start_seq", "applied_through_seq"],
+      "properties": {
+        "log_generation": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "coverage_id": { "$ref": "#/$defs/id" },
+        "coverage_start_seq": { "$ref": "#/$defs/nonNegativeSeq" },
+        "applied_through_seq": { "$ref": "#/$defs/seq" }
+      },
+      "oneOf": [
+        { "type": "object", "properties": { "coverage_start_seq": { "const": 0 }, "applied_through_seq": { "const": -1 } } },
+        { "type": "object", "properties": { "coverage_start_seq": { "$ref": "#/$defs/nonNegativeSeq" }, "applied_through_seq": { "type": "integer", "minimum": 0 } } }
+      ]
+    },
+    "syncRequest": {
+      "type": "object", "required": ["session_id", "consumer_id"],
+      "properties": {
+        "session_id": { "$ref": "#/$defs/id" }, "consumer_id": { "$ref": "#/$defs/id" },
+        "cursor": { "$ref": "#/$defs/syncCursor" },
+        "heartbeat": { "const": true }
+      }
+    },
+    "ackRequest": {
+      "type": "object", "required": ["session_id", "consumer_id", "subscription_id", "cursor"],
+      "properties": {
+        "session_id": { "$ref": "#/$defs/id" }, "consumer_id": { "$ref": "#/$defs/id" },
+        "subscription_id": { "$ref": "#/$defs/id" }, "cursor": { "$ref": "#/$defs/syncCursor" }
+      }
+    },
+    "syncStarted": {
+      "type": "object", "required": ["type", "session_id", "subscription_id", "log_generation", "coverage_id", "coverage_start_seq", "mode", "target_seq"],
+      "properties": {
+        "type": { "const": "session.sync_started" }, "session_id": { "$ref": "#/$defs/id" },
+        "subscription_id": { "$ref": "#/$defs/id" }, "log_generation": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "coverage_id": { "$ref": "#/$defs/id" }, "coverage_start_seq": { "$ref": "#/$defs/nonNegativeSeq" },
+        "mode": { "enum": ["baseline", "resume"] }, "target_seq": { "$ref": "#/$defs/seq" },
+        "heartbeat_ms": { "type": "integer", "exclusiveMinimum": 0 }
+      }
+    },
+    "syncHeartbeat": {
+      "type": "object", "required": ["type", "session_id", "at"],
+      "properties": {
+        "type": { "const": "session.heartbeat" }, "session_id": { "$ref": "#/$defs/id" },
+        "at": { "type": "number" }
+      }
+    },
+    "caughtUp": {
+      "type": "object", "required": ["type", "session_id", "subscription_id", "cursor"],
+      "properties": {
+        "type": { "const": "session.caught_up" }, "session_id": { "$ref": "#/$defs/id" },
+        "subscription_id": { "$ref": "#/$defs/id" }, "cursor": { "$ref": "#/$defs/seq" }
+      }
+    },
+    "resetRequired": {
+      "type": "object", "required": ["type", "session_id", "reason"],
+      "properties": {
+        "type": { "const": "session.reset_required" }, "session_id": { "$ref": "#/$defs/id" },
+        "reason": { "enum": ["host_restarted", "generation_changed", "cursor_out_of_range", "history_unavailable", "continuity_unproven", "replay_limit"] }
+      }
+    },
+    "sessionBaseline": {
+      "type": "object", "required": ["type", "session_id", "log_generation", "cursor", "records", "has_more"],
+      "properties": {
+        "type": { "const": "session.baseline" }, "session_id": { "$ref": "#/$defs/id" },
+        "log_generation": { "type": "string", "minLength": 1, "maxLength": 200 }, "cursor": { "$ref": "#/$defs/seq" },
+        "records": { "type": "array", "items": { "$ref": "#/$defs/event" } }, "has_more": { "type": "boolean" }
+      }
+    },
+    "assistantStream": {
+      "type": "object", "required": ["type", "session_id", "payload", "ephemeral"],
+      "properties": {
+        "type": { "const": "assistant.stream" }, "session_id": { "$ref": "#/$defs/id" },
+        "payload": { "type": "object" }, "ephemeral": { "const": true }
+      }
+    },
+    "syncFrame": {
+      "oneOf": [
+        { "$ref": "#/$defs/event" }, { "$ref": "#/$defs/sessionBaseline" }, { "$ref": "#/$defs/assistantStream" },
+        { "$ref": "#/$defs/syncStarted" }, { "$ref": "#/$defs/caughtUp" }, { "$ref": "#/$defs/resetRequired" },
+        { "$ref": "#/$defs/syncHeartbeat" }
+      ]
+    },
+    "create": {
+      "type": "object", "required": ["command_id", "workspace_id"],
+      "properties": { "command_id": { "$ref": "#/$defs/id" }, "workspace_id": { "$ref": "#/$defs/id" } }
+    },
+    "changes": {
+      "type": "object", "required": ["workspace_id"],
+      "properties": { "workspace_id": { "$ref": "#/$defs/id" } }
+    },
+    "changeDiff": {
+      "type": "object", "required": ["workspace_id", "path"],
+      "properties": {
+        "workspace_id": { "$ref": "#/$defs/id" },
+        "path": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^[^\\\\\\u0000]+$" },
+        "cursor": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "max_lines": { "type": "integer", "minimum": 1, "maximum": 400 }
+      }
+    },
+    "workspaceCreate": {
+      "type": "object", "required": ["parent_workspace_id", "name"],
+      "properties": {
+        "parent_workspace_id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[^/\\\\:*?\"<>|\\u0000-\\u001f]+$" }
+      }
+    },
+    "workspaceAdopt": {
+      "type": "object", "required": ["pick_id"],
+      "properties": { "pick_id": { "$ref": "#/$defs/id" } }
+    },
+    "workspacePickBegin": { "type": "object", "properties": {} },
+    "workspacePickResult": {
+      "type": "object", "required": ["pick_id"],
+      "properties": { "pick_id": { "$ref": "#/$defs/id" } }
+    },
+    "workspacePickCancel": {
+      "type": "object", "required": ["pick_id"],
+      "properties": { "pick_id": { "$ref": "#/$defs/id" } }
+    },
+    "workspaceRoots": { "type": "object", "properties": {} },
+    "workspaceBrowse": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "show_hidden": { "type": "boolean", "default": false }
+      }
+    },
+    "workspaceMkdir": {
+      "type": "object", "required": ["parent_path", "name"],
+      "properties": {
+        "parent_path": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[^/\\\\:*?\"<>|\\u0000-\\u001f]+$" }
+      }
+    },
+    "workspaceRegister": {
+      "type": "object", "required": ["path"],
+      "properties": { "path": { "type": "string", "minLength": 1, "maxLength": 4096 } }
+    },
+    "prompt": {
+      "type": "object", "required": ["command_id", "session_id", "text"],
+      "properties": {
+        "command_id": { "$ref": "#/$defs/id" }, "session_id": { "$ref": "#/$defs/id" },
+        "text": { "type": "string", "minLength": 1 }, "mode": { "enum": ["queue", "steer"], "default": "queue" }
+      }
+    },
+    "interrupt": {
+      "type": "object", "required": ["command_id", "session_id", "run_token"],
+      "properties": { "command_id": { "$ref": "#/$defs/id" }, "session_id": { "$ref": "#/$defs/id" }, "run_token": { "type": "string", "minLength": 1, "maxLength": 500 } }
+    },
+    "selectModel": {
+      "type": "object", "required": ["command_id", "session_id", "provider", "model"],
+      "properties": {
+        "command_id": { "$ref": "#/$defs/id" }, "session_id": { "$ref": "#/$defs/id" },
+        "provider": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "model": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "reasoning_effort": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    },
+    "setPermissionPreset": {
+      "type":"object","required":["command_id","session_id","preset"],
+      "properties":{"command_id":{"$ref":"#/$defs/id"},"session_id":{"$ref":"#/$defs/id"},"preset":{"type":"string","minLength":1,"maxLength":200,"pattern":"^[^\\r\\n]+$","not":{"const":"custom"}}}
+    },
+    "setApprovalPolicy": {
+      "type": "object", "required": ["command_id", "session_id", "policy"],
+      "properties": {
+        "command_id": { "$ref": "#/$defs/id" }, "session_id": { "$ref": "#/$defs/id" },
+        "policy": { "enum": ["ask", "never"] }
+      }
+    },
+    "decide": {
+      "type": "object", "required": ["command_id", "session_id", "approval_id", "version", "decision"],
+      "properties": {
+        "command_id": { "$ref": "#/$defs/id" }, "session_id": { "$ref": "#/$defs/id" }, "approval_id": { "$ref": "#/$defs/id" },
+        "version": { "type": "string", "minLength": 1, "maxLength": 200 }, "action_hash": { "type": ["string", "null"], "minLength": 1, "maxLength": 200 },
+        "decision": { "enum": ["allow_once", "deny"] }
+      }
+    },
+    "teamState": {
+      "type": "object", "required": ["enabled", "task_count", "active_task_count"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "task_count": { "$ref": "#/$defs/nonNegativeSeq" },
+        "active_task_count": { "$ref": "#/$defs/nonNegativeSeq" }
+      }
+    },
+    "teamTask": {
+      "type": "object", "required": ["id", "revision", "subject", "status"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" }, "revision": { "$ref": "#/$defs/nonNegativeSeq" },
+        "subject": { "type": "string", "maxLength": 200 },
+        "status": { "enum": ["pending", "in_progress", "completed"] },
+        "owner": { "type": "string", "maxLength": 200 }
+      }
+    },
+    "providerAvailability": { "enum": ["ready", "unavailable"] },
+    "providerRow": {
+      "type": "object", "required": ["id", "name", "model_count", "availability"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string", "maxLength": 200 },
+        "model_count": { "$ref": "#/$defs/nonNegativeSeq" },
+        "availability": { "$ref": "#/$defs/providerAvailability" }
+      }
+    },
+    "providersResult": {
+      "type": "object", "required": ["providers", "updated_at"],
+      "properties": {
+        "providers": { "type": "array", "maxItems": 200, "items": { "$ref": "#/$defs/providerRow" } },
+        "updated_at": { "$ref": "#/$defs/nonNegativeSeq" }
+      }
+    },
+    "providerDetailRequest": {
+      "type": "object", "required": ["provider_id"],
+      "properties": { "provider_id": { "$ref": "#/$defs/id" } }
+    },
+    "providerModel": {
+      "type": "object", "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "string", "maxLength": 200 },
+        "name": { "type": "string", "maxLength": 200 },
+        "reasoning": {
+          "type": "object", "required": ["efforts"],
+          "properties": {
+            "efforts": { "type": "array", "items": {
+              "type": "object", "required": ["id", "name"],
+              "properties": {
+                "id": { "type": "string", "maxLength": 100 },
+                "name": { "type": "string", "maxLength": 100 }
+              }
+            } },
+            "default_effort": { "type": "string", "maxLength": 100 }
+          }
+        }
+      }
+    },
+    "providerUsageTotals": {
+      "type": "object", "required": ["input", "output", "sessions"],
+      "properties": {
+        "input": { "$ref": "#/$defs/nonNegativeSeq" },
+        "output": { "$ref": "#/$defs/nonNegativeSeq" },
+        "sessions": { "$ref": "#/$defs/nonNegativeSeq" }
+      }
+    },
+    "money": {
+      "type": "object", "required": ["currency", "minor"],
+      "properties": {
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+        "minor": { "$ref": "#/$defs/nonNegativeSeq" }
+      }
+    },
+    "quotaOk": {
+      "type": "object", "required": ["balance", "updated_at", "source"],
+      "properties": {
+        "balance": { "$ref": "#/$defs/money" },
+        "used": { "$ref": "#/$defs/money" },
+        "limit": { "$ref": "#/$defs/money" },
+        "reset_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "source": { "enum": ["provider", "session"] }
+      }
+    },
+    "quotaFacet": {
+      "oneOf": [
+        { "type": "object", "required": ["state", "balance", "updated_at", "source"],
+          "properties": {
+            "state": { "const": "ok" },
+            "balance": { "$ref": "#/$defs/money" },
+            "used": { "$ref": "#/$defs/money" },
+            "limit": { "$ref": "#/$defs/money" },
+            "reset_at": { "type": "string", "maxLength": 40 },
+            "updated_at": { "type": "string", "maxLength": 40 },
+            "source": { "enum": ["provider", "session"] }
+          } },
+        { "type": "object", "required": ["state", "started_at"],
+          "properties": {
+            "state": { "const": "loading" },
+            "started_at": { "type": "string", "maxLength": 40 },
+            "previous": { "$ref": "#/$defs/quotaOk" }
+          } },
+        { "type": "object", "required": ["state"], "properties": { "state": { "const": "unsupported" } } },
+        { "type": "object", "required": ["state", "message"],
+          "properties": {
+            "state": { "const": "error" },
+            "message": { "type": "string", "maxLength": 200 },
+            "last_ok": { "$ref": "#/$defs/quotaOk" }
+          } },
+        { "type": "object", "required": ["state"], "properties": { "state": { "const": "absent" } } }
+      ]
+    },
+    "providerDetailResult": {
+      "type": "object", "required": ["provider", "models"],
+      "properties": {
+        "provider": { "$ref": "#/$defs/providerRow" },
+        "models": { "type": "array", "items": { "$ref": "#/$defs/providerModel" } },
+        "usage": { "$ref": "#/$defs/providerUsageTotals" },
+        "quota": { "$ref": "#/$defs/quotaFacet" }
+      }
+    },
+    "usageShareRow": {
+      "type": "object", "required": ["id", "tokens"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "tokens": { "$ref": "#/$defs/nonNegativeSeq" }
+      }
+    },
+    "usageOverviewResult": {
+      "type": "object", "required": ["total", "by_provider", "unattributed", "complete", "updated_at"],
+      "properties": {
+        "total": { "$ref": "#/$defs/nonNegativeSeq" },
+        "by_provider": { "type": "array", "items": { "$ref": "#/$defs/usageShareRow" } },
+        "unattributed": { "$ref": "#/$defs/nonNegativeSeq" },
+        "complete": { "type": "boolean" },
+        "updated_at": { "$ref": "#/$defs/nonNegativeSeq" }
+      }
+    },
+    "teamTasks": {
+      "type": "object", "required": ["session_id"],
+      "properties": { "session_id": { "$ref": "#/$defs/id" } }
+    },
+    "teamTasksResult": {
+      "type": "object", "required": ["tasks", "total", "read_at"],
+      "properties": {
+        "tasks": { "type": "array", "maxItems": 50, "items": { "$ref": "#/$defs/teamTask" } },
+        "total": { "$ref": "#/$defs/nonNegativeSeq" },
+        "read_at": { "$ref": "#/$defs/nonNegativeSeq" }
+      }
+    },
+    "setTeamMode": {
+      "type": "object", "required": ["command_id", "session_id", "enabled"],
+      "properties": {
+        "command_id": { "$ref": "#/$defs/id" }, "session_id": { "$ref": "#/$defs/id" },
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "teamModeResult": {
+      "type": "object", "required": ["team", "persisted"],
+      "properties": { "team": { "$ref": "#/$defs/teamState" }, "persisted": { "type": "boolean" } }
+    },
+    "goalBlockReason": {
+      "type": "object", "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$", "maxLength": 64 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 500 }
+      }
+    },
+    "goalState": {
+      "type": "object",
+      "required": ["goal_id", "revision", "objective", "phase", "rounds_started", "max_rounds", "activation"],
+      "properties": {
+        "goal_id": { "$ref": "#/$defs/id" },
+        "revision": { "$ref": "#/$defs/nonNegativeSeq" },
+        "objective": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "phase": { "enum": ["active", "paused", "blocked", "complete"] },
+        "blocked_reason": { "$ref": "#/$defs/goalBlockReason" },
+        "rounds_started": { "$ref": "#/$defs/nonNegativeSeq" },
+        "max_rounds": { "type": "integer", "minimum": 1 },
+        "activation": { "enum": ["armed", "disarmed"] }
+      },
+      "allOf": [
+        { "if": { "properties": { "phase": { "const": "blocked" } } }, "then": { "required": ["blocked_reason"] } },
+        { "if": { "properties": { "phase": { "enum": ["active", "paused", "complete"] } } }, "then": { "not": { "required": ["blocked_reason"] } } }
+      ]
+    },
+    "setGoal": {
+      "oneOf": [
+        {
+          "type": "object", "required": ["command_id", "session_id", "action", "objective"],
+          "properties": {
+            "command_id": { "$ref": "#/$defs/id" }, "session_id": { "$ref": "#/$defs/id" },
+            "action": { "enum": ["create", "edit"] },
+            "objective": { "type": "string", "minLength": 1, "maxLength": 2000 }
+          }
+        },
+        {
+          "type": "object", "required": ["command_id", "session_id", "action"],
+          "properties": {
+            "command_id": { "$ref": "#/$defs/id" }, "session_id": { "$ref": "#/$defs/id" },
+            "action": { "enum": ["pause", "resume", "clear"] }
+          }
+        }
+      ]
+    },
+    "setGoalResult": {
+      "type": "object", "required": ["goal"],
+      "properties": { "goal": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/goalState" }] } }
+    },
+    "receipt": {
+      "type": "object", "required": ["command_id", "state", "result", "error"],
+      "properties": {
+        "command_id": { "$ref": "#/$defs/id" }, "state": { "enum": ["received", "accepted", "applied", "rejected", "outcome_unknown"] },
+        "result": { "type": ["object", "null"] }, "error": { "type": ["string", "null"] }
+      }
+    },
+    "event": {
+      "type": "object", "required": ["type", "session_id", "log_generation", "seq", "event_type", "schema_state", "payload"],
+      "properties": {
+        "type": { "const": "session.event" }, "session_id": { "$ref": "#/$defs/id" },
+        "log_generation": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "seq": { "$ref": "#/$defs/nonNegativeSeq" }, "time": { "type": "number" }, "event_type": { "type": "string" },
+        "schema_state": { "enum": ["known", "redacted", "unknown"] }, "payload": { "type": "object" }
+      }
+    }
+  },
+  "$comment": "Unknown additive fields are tolerated. Runtime additionally enforces UTF-8 byte budgets, applied_through_seq >= coverage_start_seq for non-empty cursors, resource authorization and current authority state. Command schemas are selected by RPC endpoint."
+}

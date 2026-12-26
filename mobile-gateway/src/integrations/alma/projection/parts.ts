@@ -1,0 +1,261 @@
+/**
+ * Alma UIMessage → `mobile.v1` 原始事件记录（RawRecord IR）。
+ *
+ * 纯函数、无 I/O、无全局状态：事件投影器（`events/event-projector.ts`）只认识
+ * 宿主无关的词表，这里负责把 Alma 的 `text`/`reasoning`/`tool-*` parts 翻译成
+ * `user/message`、`assistant/message`、`tool/call`、`tool/result` 等记录，并保持
+ * part 的原始顺序。seq 由 `SessionLog` 统一编号，这里一律写 0。
+ *
+ * @module dsh-remote/integrations/alma/parts
+ */
+import type { RawRecord } from '../../../sessions/ports.ts';
+import type { AlmaMessageRow, AlmaPart } from '../client/types.ts';
+import { hostMessageId, toolCallIdOf } from './ids.ts';
+
+/** Alma 工具名 → 与 DSH/ZCode 一致的词表工具名；未列出的小写透传。 */
+const TOOL_NAMES: Record<string, string> = {
+    Bash: 'bash',
+    PowerShell: 'pwsh',
+    Read: 'read',
+    Write: 'write',
+    Edit: 'edit',
+    NotebookEdit: 'edit',
+    Glob: 'glob',
+    Grep: 'grep',
+    WebSearch: 'web_search',
+    WebFetch: 'web_fetch',
+    Task: 'subagent',
+    AskUserQuestion: 'ask_user_question',
+    TodoWrite: 'todo_write',
+    ExitPlanMode: 'exit_plan_mode',
+};
+
+/** 工具结果正文的本地预算；事件投影器还会再截断到 2000 字符。 */
+const TOOL_RESULT_LOCAL_LIMIT = 8_000;
+
+/**
+ * 归一 Alma 工具名。
+ *
+ * @param name - Alma part 里的工具名。
+ * @returns 词表工具名；空名返回空串。
+ */
+export function almaToolName(name: string): string {
+    if (name === '') return '';
+    return TOOL_NAMES[name] ?? name.toLowerCase();
+}
+
+/**
+ * 构造一条未编号的 RawRecord。
+ *
+ * @param type - 事件类型。
+ * @param time - 事件时间（毫秒）。
+ * @param data - 事件数据。
+ * @returns seq 为 0 的 RawRecord。
+ */
+function recordOf(type: string, time: number, data: Record<string, unknown>): RawRecord {
+    return { type: 'event', event: { type, seq: 0, time, data } };
+}
+
+/**
+ * 一条消息投影后的结果。
+ */
+export interface ProjectedMessage {
+    /** 宿主消息 id。 */
+    messageId: string;
+    /** 按 part 顺序排列的记录（未编号）。 */
+    records: RawRecord[];
+    /** 消息时间（毫秒）。 */
+    time: number;
+}
+
+/**
+ * 判断 part 是否是工具调用。
+ *
+ * @param part - 消息 part。
+ * @returns 是工具 part 返回 true。
+ */
+function isToolPart(part: AlmaPart): boolean {
+    return part.type === 'dynamic-tool' || part.type.startsWith('tool-');
+}
+
+/**
+ * 把工具输出归一为可投影文本。
+ *
+ * @param part - 工具 part。
+ * @returns 结果文本；无结果时返回 null。
+ */
+function toolResultText(part: AlmaPart): string | null {
+    if (part.errorText !== '') return part.errorText;
+    if (part.output === null || part.output === undefined) return null;
+    let text: string;
+    if (typeof part.output === 'string') {
+        text = part.output;
+    } else {
+        try {
+            text = JSON.stringify(part.output);
+        } catch {
+            text = String(part.output);
+        }
+    }
+    return text.length <= TOOL_RESULT_LOCAL_LIMIT ? text : `${text.slice(0, TOOL_RESULT_LOCAL_LIMIT)}…`;
+}
+
+/**
+ * 判断工具 part 是否已产出最终结果。
+ *
+ * @param part - 工具 part。
+ * @param text - 已提取的结果文本。
+ * @returns 可发出 `tool/result` 时返回 true。
+ */
+function hasToolResult(part: AlmaPart, text: string | null): boolean {
+    if (text !== null) return true;
+    return part.state === 'output-available' || part.state === 'output-error' || part.state === 'permission-denied';
+}
+
+/**
+ * 把一条 Alma 消息投影为 RawRecord 列表。
+ *
+ * 用户消息输出一条 `user/message`；助手消息按 part 顺序输出文本/思考块与工具
+ * 调用/结果，连续的文本与思考合并为一条 `assistant/message`。空消息返回空数组，
+ * 由日志层跳过，不产生空行。
+ *
+ * @param message - 已解析的消息行。
+ * @returns 投影结果（records 尚未编号）。
+ */
+export function projectMessage(message: AlmaMessageRow): ProjectedMessage {
+    const messageId = hostMessageId(message);
+    const time = message.timestamp;
+    if (message.role === 'user') {
+        const content = message.parts.filter(part => part.type === 'text' && part.text !== '').map(part => ({ type: 'text', text: part.text }));
+        if (content.length === 0) return { messageId, records: [], time };
+        const data: Record<string, unknown> = {
+            id: messageId,
+            content,
+            source: { kind: 'user' },
+        };
+        return { messageId, records: [recordOf('user/message', time, data)], time };
+    }
+    if (message.role !== 'assistant') return { messageId, records: [], time };
+
+    const records: RawRecord[] = [];
+    let blocks: { type: 'text' | 'reasoning'; text: string }[] = [];
+
+    /** 把已累积的文本/思考块收成一条 assistant/message。 */
+    const flush = (): void => {
+        if (blocks.length === 0) return;
+        records.push(recordOf('assistant/message', time, { message: { content: blocks } }));
+        blocks = [];
+    };
+
+    message.parts.forEach((part, index) => {
+        if (part.type === 'text' || part.type === 'reasoning') {
+            if (part.text !== '') blocks.push({ type: part.type, text: part.text });
+            return;
+        }
+        if (!isToolPart(part)) return;
+        flush();
+        const callId = toolCallIdOf(message, part, index);
+        const name = almaToolName(part.toolName);
+        let argumentsText: string;
+        try {
+            argumentsText = JSON.stringify(part.input ?? {});
+        } catch {
+            argumentsText = '{}';
+        }
+        records.push(
+            recordOf('tool/call', time, {
+                name,
+                callId,
+                arguments: argumentsText,
+            })
+        );
+        const resultText = toolResultText(part);
+        if (hasToolResult(part, resultText)) {
+            const isError = part.state === 'output-error' || part.state === 'permission-denied' || part.errorText !== '';
+            records.push(
+                recordOf('tool/result', time, {
+                    message: {
+                        toolCallId: callId,
+                        isError,
+                        content: [{ type: 'text', text: resultText ?? '' }],
+                    },
+                })
+            );
+        }
+    });
+    flush();
+    return { messageId, records, time };
+}
+
+/**
+ * 构造一条压缩 checkpoint 记录（`user/message` + source `compact-checkpoint`）。
+ *
+ * 手机 reducer 用这个来源画出历史折叠线；正文只带摘要，不带被压缩的原文。
+ *
+ * @param summary - 可选的压缩摘要文本。
+ * @param time - 事件时间。
+ * @returns 未编号的 RawRecord。
+ */
+export function compactionRecord(summary: string, time: number): RawRecord {
+    return recordOf('user/message', time, {
+        content: summary === '' ? [] : [{ type: 'text', text: summary }],
+        source: { kind: 'compact-checkpoint' },
+    });
+}
+
+/**
+ * 构造一条 `todo/write` 整表快照记录。
+ *
+ * @param todos - 任务清单。
+ * @param time - 事件时间。
+ * @returns 未编号的 RawRecord。
+ */
+export function todoRecord(todos: readonly { content: string; status: string }[], time: number): RawRecord {
+    return recordOf('todo/write', time, { todos: [...todos] });
+}
+
+/**
+ * 构造一条 `session/title` 记录。
+ *
+ * @param title - 新标题。
+ * @param time - 事件时间。
+ * @returns 未编号的 RawRecord。
+ */
+export function titleRecord(title: string, time: number): RawRecord {
+    return recordOf('session/title', time, { title });
+}
+
+/**
+ * 构造一条 `turn/start` 记录。
+ *
+ * @param time - 事件时间。
+ * @returns 未编号的 RawRecord。
+ */
+export function turnStartRecord(time: number): RawRecord {
+    return recordOf('turn/start', time, {});
+}
+
+/**
+ * 构造一条 `turn/end` 记录。
+ *
+ * @param kind - 结束原因：`completed` / `failed` / `interrupted`。
+ * @param time - 事件时间。
+ * @returns 未编号的 RawRecord。
+ */
+export function turnEndRecord(kind: 'completed' | 'failed' | 'interrupted', time: number): RawRecord {
+    return recordOf('turn/end', time, { reason: { kind } });
+}
+
+/**
+ * 构造一条失败 attempt 记录，让手机渲染失败行。
+ *
+ * @param message - 失败原因（已截断，不含请求正文）。
+ * @param time - 事件时间。
+ * @returns 未编号的 RawRecord。
+ */
+export function failureRecord(message: string, time: number): RawRecord {
+    const text = message.length <= 200 ? message : `${message.slice(0, 200)}…`;
+    return recordOf('assistant/attempt', time, {
+        stream: [{ chunk: { type: 'finish', reason: { kind: 'error', failure: { message: text } } } }],
+    });
+}

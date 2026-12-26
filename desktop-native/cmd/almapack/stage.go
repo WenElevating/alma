@@ -377,6 +377,11 @@ func (p *packer) stage() error {
 
 	// Server bundle and its runtime packages.
 	lib := filepath.Join(srv, "lib")
+	for _, asset := range []string{"dsh-acp-control.mjs", "dsh-acp.patch.yml", "dsh-review.patch.yml"} {
+		if err := copyFile(filepath.Join(filepath.Dir(p.x4ServerMJS()), asset), filepath.Join(lib, asset), 0o644); err != nil {
+			return err
+		}
+	}
 	if err := copyFile(p.x4ServerMJS(), filepath.Join(lib, "server.mjs"), 0o644); err != nil {
 		return err
 	}
@@ -385,6 +390,17 @@ func (p *packer) stage() error {
 	}
 	if err := p.stageServerWorkers(lib); err != nil {
 		return err
+	}
+	if p.goos == "windows" && nodeVersion != "v24.11.1" {
+		return fmt.Errorf("mobile gateway requires pinned Node v24.11.1, got %s", nodeVersion)
+	}
+	if err := p.stageMobileHost(srv); err != nil {
+		return err
+	}
+	if p.goos == "windows" && p.native() {
+		if err := checkGatewayRuntime(srv, filepath.Join(res, filepath.FromSlash(z1RuntimeRel(p.goos)))); err != nil {
+			return err
+		}
 	}
 	manifest := p.repoDependencies()
 	deps := map[string]string{}

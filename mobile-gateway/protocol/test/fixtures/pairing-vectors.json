@@ -1,0 +1,124 @@
+{
+  "comment": "配对扩展 v1 判定向量：人工码规范化、dsh-pair URI 解析、endpoint 规则。Dart 与 Node 两侧共用，任何一侧拒绝即向量失败。",
+  "manual_code": {
+    "charset": "0123456789ABCDEFGHJKMNPQRSTVWXYZ",
+    "length": 15,
+    "group_size": 5,
+    "normalize": [
+      { "input": "K7M2Q-9XPD4-ZT8WN", "normalized": "K7M2Q9XPD4ZT8WN", "valid": true },
+      { "input": "k7m2q 9xpd4 zt8wn", "normalized": "K7M2Q9XPD4ZT8WN", "valid": true },
+      { "input": "K7M2Q-9XPD4-ZT8Wo", "normalized": "K7M2Q9XPD4ZT8W0", "valid": true },
+      { "input": "I1L1O0D5SB", "normalized": "111100D5SB", "valid": false },
+      { "input": "K7M2Q9XPD4ZT8U", "normalized": "K7M2Q9XPD4ZT8U", "valid": false },
+      { "input": "K7M2Q9XPD4ZT8W", "normalized": "K7M2Q9XPD4ZT8W", "valid": false },
+      { "input": "", "normalized": "", "valid": false }
+    ],
+    "display": { "input": "K7M2Q9XPD4ZT8WN", "displayed": "K7M2Q-9XPD4-ZT8WN" }
+  },
+  "qr_payload": {
+    "scheme": "dsh-pair",
+    "version": 1,
+    "valid": [
+      {
+        "name": "完整字段（http 私网 endpoint）",
+        "uri": "dsh-pair://v1?endpoint=http%3A%2F%2F192.168.2.103%3A63646&pairing_id=9f1c2a34-0000-4000-8000-000000000001&challenge=Ab12Cd34Ef56Gh78Ij90Kl_-Mn12Op34Qr56St78Uv90&expires_at=1794055520861",
+        "parsed": {
+          "version": 1,
+          "endpoint": "http://192.168.2.103:63646",
+          "pairing_id": "9f1c2a34-0000-4000-8000-000000000001",
+          "challenge": "Ab12Cd34Ef56Gh78Ij90Kl_-Mn12Op34Qr56St78Uv90",
+          "expires_at": 1794055520861,
+          "tls_fp": null
+        }
+      },
+      {
+        "name": "无 endpoint（回退手动输入地址）",
+        "uri": "dsh-pair://v1?pairing_id=9f1c2a34-0000-4000-8000-000000000001&challenge=Ab12Cd34Ef56Gh78Ij90Kl_-Mn12Op34Qr56St78Uv90&expires_at=1794055520861",
+        "parsed": {
+          "version": 1,
+          "endpoint": null,
+          "pairing_id": "9f1c2a34-0000-4000-8000-000000000001",
+          "challenge": "Ab12Cd34Ef56Gh78Ij90Kl_-Mn12Op34Qr56St78Uv90",
+          "expires_at": 1794055520861,
+          "tls_fp": null
+        }
+      },
+      {
+        "name": "https endpoint 带证书指纹",
+        "uri": "dsh-pair://v1?endpoint=https%3A%2F%2Fdesktop.example.com&pairing_id=9f1c2a34-0000-4000-8000-000000000001&challenge=Ab12Cd34Ef56Gh78Ij90Kl_-Mn12Op34Qr56St78Uv90&expires_at=1794055520861&tls_fp=AA%3ABB%3ACC",
+        "parsed": {
+          "version": 1,
+          "endpoint": "https://desktop.example.com",
+          "pairing_id": "9f1c2a34-0000-4000-8000-000000000001",
+          "challenge": "Ab12Cd34Ef56Gh78Ij90Kl_-Mn12Op34Qr56St78Uv90",
+          "expires_at": 1794055520861,
+          "tls_fp": "AA:BB:CC"
+        }
+      },
+      {
+        "name": "局域网 + 公网双地址（手机自己选路）",
+        "uri": "dsh-pair://v1?endpoint=https%3A%2F%2F192.168.2.103%3A51346&relay=https%3A%2F%2Frelay.example.com%3A8443&pairing_id=9f1c2a34-0000-4000-8000-000000000001&challenge=Ab12Cd34Ef56Gh78Ij90Kl_-Mn12Op34Qr56St78Uv90&expires_at=1794055520861&tls_fp=AA%3ABB%3ACC",
+        "parsed": {
+          "version": 1,
+          "endpoint": "https://192.168.2.103:51346",
+          "relay": "https://relay.example.com:8443",
+          "pairing_id": "9f1c2a34-0000-4000-8000-000000000001",
+          "challenge": "Ab12Cd34Ef56Gh78Ij90Kl_-Mn12Op34Qr56St78Uv90",
+          "expires_at": 1794055520861,
+          "tls_fp": "AA:BB:CC"
+        }
+      }
+    ],
+    "invalid": [
+      { "name": "未知 scheme", "uri": "https://desktop.example.com/pair?x=1", "reason": "scheme" },
+      { "name": "版本不为 1", "uri": "dsh-pair://v2?pairing_id=a&challenge=b&expires_at=1", "reason": "version" },
+      { "name": "缺 challenge", "uri": "dsh-pair://v1?pairing_id=a&expires_at=1", "reason": "challenge" },
+      { "name": "缺 pairing_id", "uri": "dsh-pair://v1?challenge=b&expires_at=1", "reason": "pairing_id" },
+      { "name": "缺 expires_at", "uri": "dsh-pair://v1?pairing_id=a&challenge=b", "reason": "expires_at" },
+      { "name": "expires_at 非数字", "uri": "dsh-pair://v1?pairing_id=a&challenge=b&expires_at=soon", "reason": "expires_at" },
+      { "name": "http 公网 endpoint 被拒", "uri": "dsh-pair://v1?endpoint=http%3A%2F%2Fdesktop.example.com&pairing_id=a&challenge=b&expires_at=1", "reason": "endpoint" },
+      { "name": "伪造私网前缀的主机名 endpoint 被拒", "uri": "dsh-pair://v1?endpoint=http%3A%2F%2F192.168.attacker.example%3A80&pairing_id=a&challenge=b&expires_at=1", "reason": "endpoint" },
+      { "name": "challenge 为空", "uri": "dsh-pair://v1?pairing_id=a&challenge=&expires_at=1", "reason": "challenge" },
+      { "name": "http 公网 relay 被拒（中继必须 https）", "uri": "dsh-pair://v1?endpoint=https%3A%2F%2F192.168.2.103%3A51346&relay=http%3A%2F%2Frelay.example.com%3A8443&pairing_id=a&challenge=b&expires_at=1", "reason": "endpoint" },
+      { "name": "relay 用了私有网段的 http", "uri": "dsh-pair://v1?relay=http%3A%2F%2F192.168.2.103%3A8443&pairing_id=a&challenge=b&expires_at=1", "reason": "endpoint" }
+    ],
+    "endpoint_http_allowed": [
+      "http://127.0.0.1:63646",
+      "http://localhost:63646",
+      "http://192.168.2.103:63646",
+      "http://192.168.1.1:63646",
+      "http://10.0.0.5:63646",
+      "http://172.16.0.1:63646",
+      "http://172.16.3.9:63646",
+      "http://172.31.255.255:63646",
+      "http://[::1]:63646",
+      "http://desktop.local:63646",
+      "http://x.local:63646"
+    ],
+    "endpoint_http_rejected": [
+      "http://desktop.example.com",
+      "http://8.8.8.8:63646",
+      "http://169.254.1.1:63646",
+      "http://172.32.0.1:63646",
+      "http://172.15.255.255:63646",
+      "http://192.168.attacker.example:80",
+      "http://10.0.0.1.evil:63646",
+      "http://[::2]:63646"
+    ],
+    "relay_allowed": [
+      "https://relay.example.com",
+      "https://relay.example.com:8443",
+      "https://203.0.113.10:8443"
+    ],
+    "relay_rejected": [
+      "http://relay.example.com",
+      "http://192.168.2.103:8443",
+      "wss://relay.example.com",
+      "relay.example.com"
+    ]
+  },
+  "confirm_code": {
+    "digits": 6,
+    "comment": "仅 pair/request 成功后的 value 携带；不入二维码、不能单独发起配对"
+  }
+}

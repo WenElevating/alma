@@ -15,8 +15,11 @@
     "url": "https://github.com/yetone/alma.git"
   },
   "scripts": {
-    "dev": "cd desktop-native && go run .",
-    "build": "pnpm build:server && cd desktop-native && go build .",
+    "dev": "pnpm build:gateway && cd desktop-native && go run .",
+    "build:gateway": "node mobile-gateway/scripts/build.mjs",
+    "test:gateway": "pnpm build:gateway && node --test --test-concurrency=3 mobile-gateway/test/*.test.ts mobile-gateway/test/*.test.mjs mobile-gateway/protocol/test/*.test.ts",
+    "check:gateway": "tsc -p mobile-gateway/tsconfig.json && node mobile-gateway/scripts/build.mjs --check && eslint --max-warnings 0 \"mobile-gateway/{src,protocol/src,protocol/test,test,scripts}/**/*.{ts,tsx,mjs}\"",
+    "build": "pnpm build:gateway && pnpm build:server && cd desktop-native && go build .",
     "build:tui": "tsx scripts/build-tui.ts",
     "build:server": "tsx scripts/build-server.ts",
     "build:headless": "pnpm rebuild:node && pnpm build:server && pnpm build:tui",
@@ -35,7 +38,7 @@
     "build:haptictool": "bash haptictool/build.sh",
     "build:simtool": "bash simtool/build.sh",
     "build:native-helpers": "pnpm build:caltool && pnpm build:haptictool && pnpm build:simtool && pnpm build:computer-use && pnpm build:computer-use-mcp",
-    "package": "pnpm build:server && cd desktop-native && bash scripts/package.sh",
+    "package": "pnpm build:server && cd desktop-native && go run ./cmd/almapack",
     "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "postinstall": "patch-package && node scripts/patch-ai-clone.mjs",
     "test": "vitest run",

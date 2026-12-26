@@ -1,0 +1,247 @@
+{
+  "valid": [
+    {
+      "name": "begin",
+      "frame": {
+        "type": "directory.snapshot_begin",
+        "v": 2,
+        "generation": "g-one",
+        "snapshot_id": "snap-one",
+        "seq": 3,
+        "index": 0,
+        "workspaces": [],
+        "sessions": []
+      }
+    },
+    {
+      "name": "chunk",
+      "frame": {
+        "type": "directory.snapshot_chunk",
+        "v": 2,
+        "generation": "g-one",
+        "snapshot_id": "snap-one",
+        "seq": 3,
+        "index": 1,
+        "workspaces": [
+          {
+            "workspace_id": "ws",
+            "title": "小鲸",
+            "path": "D:/workspace"
+          }
+        ],
+        "sessions": [
+          {
+            "session_id": "s1",
+            "workspace_id": "ws",
+            "title": "任务",
+            "updated_at": 100,
+            "run_state": "idle",
+            "pending_approvals": 0,
+            "blank": false,
+            "subagent": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "end",
+      "frame": {
+        "type": "directory.snapshot_end",
+        "v": 2,
+        "generation": "g-one",
+        "snapshot_id": "snap-one",
+        "seq": 3,
+        "index": 2,
+        "workspaces": [],
+        "sessions": []
+      }
+    },
+    {
+      "name": "delta",
+      "frame": {
+        "type": "directory.delta",
+        "v": 1,
+        "generation": "g-one",
+        "seq": 7,
+        "upsert": [],
+        "remove": [
+          "s1"
+        ]
+      }
+    },
+    {
+      "name": "current",
+      "frame": {
+        "type": "directory.current",
+        "v": 2,
+        "generation": "g-one",
+        "seq": 7
+      }
+    },
+    {
+      "name": "heartbeat",
+      "frame": {
+        "type": "directory.heartbeat",
+        "v": 1,
+        "generation": "g-one",
+        "seq": 8,
+        "at": 101
+      }
+    },
+    {
+      "name": "resync",
+      "frame": {
+        "type": "directory.resync",
+        "v": 1,
+        "generation": "g-one",
+        "reason": "generation_changed"
+      }
+    },
+    {
+      "name": "astral generation at 200 codepoints",
+      "frame": {
+        "type": "directory.current",
+        "v": 2,
+        "generation": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "seq": 7
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "empty generation",
+      "frame": {
+        "type": "directory.current",
+        "v": 2,
+        "generation": "",
+        "seq": 7
+      }
+    },
+    {
+      "name": "unsafe sequence",
+      "frame": {
+        "type": "directory.current",
+        "v": 2,
+        "generation": "g-one",
+        "seq": 9007199254740992
+      }
+    },
+    {
+      "name": "fractional index",
+      "frame": {
+        "type": "directory.snapshot_chunk",
+        "v": 2,
+        "generation": "g-one",
+        "snapshot_id": "snap-one",
+        "seq": 3,
+        "index": 1.5,
+        "workspaces": [],
+        "sessions": []
+      }
+    },
+    {
+      "name": "nonempty begin",
+      "frame": {
+        "type": "directory.snapshot_begin",
+        "v": 2,
+        "generation": "g-one",
+        "snapshot_id": "snap-one",
+        "seq": 3,
+        "index": 0,
+        "workspaces": [],
+        "sessions": [
+          {
+            "session_id": "s1",
+            "workspace_id": "ws",
+            "title": "bad",
+            "updated_at": 100,
+            "run_state": "idle"
+          }
+        ]
+      }
+    },
+    {
+      "name": "missing list",
+      "frame": {
+        "type": "directory.delta",
+        "v": 1,
+        "generation": "g-one",
+        "seq": 7,
+        "upsert": []
+      }
+    },
+    {
+      "name": "invalid removal",
+      "frame": {
+        "type": "directory.delta",
+        "v": 1,
+        "generation": "g-one",
+        "seq": 7,
+        "upsert": [],
+        "remove": [
+          ""
+        ]
+      }
+    },
+    {
+      "name": "invalid row",
+      "frame": {
+        "type": "directory.delta",
+        "v": 1,
+        "generation": "g-one",
+        "seq": 7,
+        "upsert": [
+          {
+            "session_id": "s1",
+            "workspace_id": "ws",
+            "title": 12,
+            "updated_at": 100,
+            "run_state": "idle"
+          }
+        ],
+        "remove": []
+      }
+    },
+    {
+      "name": "negative timestamp",
+      "frame": {
+        "type": "directory.delta",
+        "v": 1,
+        "generation": "g-one",
+        "seq": 7,
+        "upsert": [
+          {
+            "session_id": "s1",
+            "workspace_id": "ws",
+            "title": "bad",
+            "updated_at": -1,
+            "run_state": "idle"
+          }
+        ],
+        "remove": []
+      }
+    },
+    {
+      "name": "wrong boundary version",
+      "frame": {
+        "type": "directory.snapshot_end",
+        "v": 1,
+        "generation": "g-one",
+        "snapshot_id": "snap-one",
+        "seq": 3,
+        "index": 2,
+        "workspaces": [],
+        "sessions": []
+      }
+    },
+    {
+      "name": "astral generation over 200 codepoints",
+      "frame": {
+        "type": "directory.current",
+        "v": 2,
+        "generation": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "seq": 7
+      }
+    }
+  ]
+}

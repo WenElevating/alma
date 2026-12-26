@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "allowJs": true,
+    "jsx": "react-jsx",
+    "types": [
+      "node",
+      "react",
+      "react-dom"
+    ],
+    "rootDir": "."
+  },
+  "include": [
+    "src/**/*",
+    "protocol/src/**/*",
+    "test/**/*.ts",
+    "protocol/test/**/*.ts"
+  ]
+}
