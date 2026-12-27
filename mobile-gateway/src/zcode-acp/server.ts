@@ -43,7 +43,11 @@ function configOptions(settings: ZcodeModelSettings): Record<string, unknown>[] 
             name: 'Model',
             type: 'select',
             currentValue: encodeModelId(current.providerId, current.modelId),
-            options: settings.available.map(m => ({ value: encodeModelId(m.providerId, m.modelId), name: m.label })),
+            options: settings.available.map(m => ({
+                value: encodeModelId(m.providerId, m.modelId),
+                name: m.label,
+                ...(m.providerLabel ? { description: m.providerLabel } : {}),
+            })),
         },
     ];
     const reasoning = settings.available.find(m => m.providerId === current.providerId && m.modelId === current.modelId)?.reasoning;

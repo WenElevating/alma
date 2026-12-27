@@ -63,7 +63,12 @@ export interface ModelCatalog {
     groups: {
         id: string;
         name: string;
-        models: { id: string; name: string; reasoning?: { efforts: { id: string; name: string }[]; default_effort?: string } }[];
+        models: {
+            id: string;
+            name: string;
+            description?: string;
+            reasoning?: { efforts: { id: string; name: string }[]; default_effort?: string };
+        }[];
     }[];
     unavailable_providers: { id: string; name: string }[];
 }

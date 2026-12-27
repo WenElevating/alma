@@ -140,6 +140,7 @@ export function toModelCatalog(models: readonly AlmaModel[], thread?: AlmaThread
         group.models.push({
             id: model.id,
             name: readableModelName(model),
+            ...(model.description === '' ? {} : { description: model.description }),
             ...(levels.length > 0
                 ? {
                       reasoning: {

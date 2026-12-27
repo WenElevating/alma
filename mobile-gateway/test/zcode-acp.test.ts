@@ -294,6 +294,11 @@ test('ZCode ACP 桥：initialize → session/new → prompt → 权限/提问 �
         assert.equal(created.sessionId, 'zs-1');
         assert.equal((created.models as { currentModelId: string }).currentModelId, 'p1:m1');
         assert.equal((created.models as { availableModels: { modelId: string }[] }).availableModels[0]!.modelId, 'p1:m1');
+        const modelOptions = (created.configOptions as { id?: string; options?: { value: string; description?: string }[] }[]).find(
+            option => option.id === 'model'
+        )?.options;
+        assert.equal(modelOptions?.[0]?.value, 'p1:m1');
+        assert.equal(modelOptions?.[0]?.description, 'Provider One');
         const modes = created.modes as { currentModeId: string; availableModes: { id: string }[] };
         assert.equal(modes.currentModeId, 'build');
         assert.ok(modes.availableModes.some(mode => mode.id === 'plan'));

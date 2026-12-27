@@ -42,6 +42,8 @@ function makeGateways(fake: FakeAlma): {
 test('列表、工作区、详情与模型目录映射', async () => {
     const fake = await startFakeAlma();
     fake.state.todos['t-1'] = [{ content: '写单测', status: 'in_progress' }];
+    // ACP 聚合 Agent 的模型描述带着来源供应商名，手机按它分组。
+    fake.state.models[0]!.description = 'Provider One Source';
     const { gateways } = makeGateways(fake);
     try {
         const sessions = await gateways.session.list();
@@ -71,6 +73,7 @@ test('列表、工作区、详情与模型目录映射', async () => {
         const catalog = await gateways.session.modelCatalog();
         assert.deepEqual(catalog.default, { provider: 'p1', model: 'm1' });
         assert.equal(catalog.groups.length, 2);
+        assert.equal(catalog.groups[0]!.models[0]!.description, 'Provider One Source');
         assert.deepEqual(
             catalog.groups[0]!.models[0]!.reasoning?.efforts.map(effort => effort.id),
             ['low', 'medium', 'high']
