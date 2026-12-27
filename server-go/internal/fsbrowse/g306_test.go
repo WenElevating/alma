@@ -103,8 +103,16 @@ func TestG306WinBrowse(t *testing.T) {
 	for _, p := range []string{"Q:x", `\\?\C:\x`, `\\.\pipe\x`, strings.Repeat("a", longPath)} {
 		wantDefer(t, reg, "GET", "/api/fs/browse?path="+url.QueryEscape(p), "")
 	}
+	// A name outside printable ASCII is listed here in the loose order, not
+	// Node's: café after the b's, before the link.
 	os.Mkdir(filepath.Join(home, "café"), 0o755)
-	wantDefer(t, reg, "GET", "/api/fs/browse", "")
+	wantCafé := "a_dir,a-dir,B2,b9,b10,café"
+	if strings.Contains(want, "link-to-dir") {
+		wantCafé += ",link-to-dir"
+	}
+	if got := names(routetest.Obj(t, reg, "GET", "/api/fs/browse", "", 200).Val("entries")); got != wantCafé {
+		t.Fatalf("home with café: %s, want %s", got, wantCafé)
+	}
 	os.Remove(filepath.Join(home, "café"))
 	t.Setenv("ALMA_NODE_WIN_FS", "1")
 	wantDefer(t, reg, "GET", "/api/fs/browse", "")

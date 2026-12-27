@@ -2,12 +2,13 @@
 // in electron/server.ts, electron/localDirectoryBrowse.ts): the folders in
 // one directory on this computer, for clients without a folder dialog.
 //
-// Go answers when it reproduces Node exactly and defers otherwise: names
-// outside printable ASCII (Node sorts with ICU's localeCompare, whose
-// tables Go's collator only matches on plain ASCII), homes that are not
-// clean absolute paths, and stat or readdir errors other than ENOENT,
-// EACCES, EPERM and ENOTDIR. Windows (G306, paths.go) follows path.win32
-// and lists the drives as This PC; kill switch ALMA_NODE_WIN_FS=1.
+// Go answers every listing. Printable-ASCII names are in Node's exact
+// order (sortNames); a name outside it, or a digit run numericKey cannot
+// hold, gets SortNamesLoose's near order (near ICU's, not always equal)
+// rather than the trip to Node, whose exact order cost each folder the
+// user opened a fresh Go → Node connection (proxy.NewTransport drops an
+// idle one after 4 s). Windows (G306, paths.go) follows path.win32 and
+// lists the drives as This PC; kill switch ALMA_NODE_WIN_FS=1.
 package fsbrowse
 
 import (
@@ -34,16 +35,8 @@ const Group = "fs"
 const limit = 2000
 
 // Register adds the routes.
-func Register(r *router.Registry) { RegisterIdle(r, nil) }
-
-// RegisterIdle is Register with nodeIdle: while it says Node is idle, a
-// folder with a name outside printable ASCII (or a digit run numericKey
-// cannot hold) is sorted by SortNamesLoose here rather than starting Node
-// for ICU's exact order (G441).
-func RegisterIdle(r *router.Registry, nodeIdle func() bool) {
-	r.Handle(http.MethodGet, "/api/fs/browse", Group, false, func(w http.ResponseWriter, r *http.Request, b []byte, x bool) error {
-		return browse(w, r, b, x, nodeIdle != nil && nodeIdle())
-	})
+func Register(r *router.Registry) {
+	r.Handle(http.MethodGet, "/api/fs/browse", Group, false, browse)
 	r.Handle(http.MethodPost, "/api/fs/mkdir", Group, true, mkdir) // mkdir.go
 }
 
@@ -157,7 +150,7 @@ func plainASCII(s string) bool {
 	return true
 }
 
-func browse(w http.ResponseWriter, r *http.Request, _ []byte, _ bool, loose bool) error {
+func browse(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
 	if winOff() {
 		return httpx.ErrDefer
 	}
@@ -213,17 +206,20 @@ func browse(w http.ResponseWriter, r *http.Request, _ []byte, _ bool, loose bool
 		default:
 			continue
 		}
-		if !plainASCII(name) && !loose {
-			return httpx.DeferBecause("folder name outside ascii")
-		}
 		names = append(names, name)
 	}
 	// os.ReadDir's byte order is libuv scandir's (strcmp), so the stable
 	// sort leaves ties where Node's leaves them.
-	if loose {
+	//
+	// Printable ASCII is Node's exact order. A name outside it (a Chinese,
+	// Japanese or accented folder), or a digit run numericKey cannot hold,
+	// gets SortNamesLoose's near order here, Node running or not: handed to
+	// Node for ICU's order, the listing went Go → Node over a connection the
+	// proxy drops after 4 idle seconds, so each folder the user opened was
+	// a new one, and a walk through the picker felt slow (G441 had Go
+	// answer only while Node was idle).
+	if !sortNames(names) {
 		SortNamesLoose(names)
-	} else if !sortNames(names) {
-		return httpx.DeferBecause("long digit run")
 	}
 
 	out := jsonx.NewObject()

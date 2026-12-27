@@ -91,11 +91,14 @@ func TestBrowse(t *testing.T) {
 		}
 	}
 
+	// A name outside printable ASCII is listed here in the loose order, not Node's.
 	os.Mkdir(filepath.Join(home, "café"), 0o755)
-	for _, target := range []string{"/api/fs/browse", "/api/fs/browse?path[a]=x"} {
-		if _, err := routetest.Do(t, reg, "GET", target, ""); !errors.Is(err, httpx.ErrDefer) {
-			t.Fatalf("%s: want defer, got %v", target, err)
-		}
+	if got := names(routetest.Obj(t, reg, "GET", "/api/fs/browse", "", 200).Val("entries")); got != "a_dir,a-dir,B2,b9,b10,café,link-to-dir" {
+		t.Fatalf("entries with café: %s", got)
+	}
+	// qs folds path[a] into an object beside a plain key: Node's.
+	if _, err := routetest.Do(t, reg, "GET", "/api/fs/browse?path[a]=x", ""); !errors.Is(err, httpx.ErrDefer) {
+		t.Fatalf("path[a]=x: want defer, got %v", err)
 	}
 }
 
