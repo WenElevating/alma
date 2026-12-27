@@ -318,3 +318,24 @@ func TestResolveAcpLaunchNativeAgy(t *testing.T) {
 		t.Fatal(AcpInstallHint("agy"))
 	}
 }
+
+func TestResolveAcpLaunchZcodeBundled(t *testing.T) {
+	ClearAcpProbeCaches()
+	dir := t.TempDir()
+	script := filepath.Join(dir, "mobile-host", "lib", "zcode-acp.js")
+	writeExe(t, script, []byte("// bridge"))
+	node := filepath.Join(dir, "runtime", "node")
+	if runtime.GOOS == "windows" {
+		node += ".exe"
+	}
+	writeExe(t, node, []byte("node"))
+	h := fakeHost(t, map[string]string{"ALMA_NODE_BIN": node, "ALMA_NATIVE_BUNDLE": "1"})
+	got := h.ResolveAcpLaunch("zcode-acp", nil)
+	if got.Command != node || !reflect.DeepEqual(got.Args, []string{script}) || got.Launcher != "local" || got.Source != "zcode-acp" {
+		t.Fatalf("bundled zcode-acp launch = %+v", got)
+	}
+	got = h.ResolveAcpLaunch("zcode-acp", []string{"--flag"})
+	if !reflect.DeepEqual(got.Args, []string{script, "--flag"}) {
+		t.Fatalf("bundled zcode-acp args = %v", got.Args)
+	}
+}

@@ -549,10 +549,66 @@ func (h Host) ResolveSpawnable(command string, args []string) SpawnableCommand {
 	return SpawnableCommand{n, args}
 }
 
+// nodeExecutable is the bundled Node runtime (ALMA_NODE_BIN) or node on PATH,
+// matching the runtime the Node sidecar would run the ACP bridge with.
+func (h Host) nodeExecutable() string {
+	if bin := h.getenv("ALMA_NODE_BIN"); bin != "" && h.isAbsPath(bin) && fileExists(bin) {
+		return bin
+	}
+	if c := h.commandCandidatesOnPath("node"); len(c) > 0 {
+		return c[0]
+	}
+	return "node"
+}
+
+// ResolveZcodeAcpScript mirrors resolveZcodeAcpScript in electron/acp-launch.ts:
+// ALMA_ZCODE_ACP; the packaged mobile-host bundle next to the bundled Node
+// runtime; Alma's local gateway build. Packaged builds only use the bundle.
+func (h Host) ResolveZcodeAcpScript() string {
+	bundled := ""
+	if node := h.nodeExecutable(); h.isAbsPath(node) {
+		bundled = filepath.Join(filepath.Dir(node), "..", "mobile-host", "lib", "zcode-acp.js")
+	}
+	if h.getenv("ALMA_NATIVE_BUNDLE") == "1" {
+		if bundled != "" && fileExists(bundled) {
+			return bundled
+		}
+		return ""
+	}
+	candidates := make([]string, 0, 4)
+	if env := strings.TrimSpace(h.getenv("ALMA_ZCODE_ACP")); env != "" {
+		candidates = append(candidates, env)
+	}
+	if bundled != "" {
+		candidates = append(candidates, bundled)
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		candidates = append(candidates,
+			filepath.Join(cwd, "mobile-gateway", "dist", "lib", "zcode-acp.js"),
+			filepath.Join(filepath.Dir(cwd), "mobile-gateway", "dist", "lib", "zcode-acp.js"),
+		)
+	}
+	for _, candidate := range candidates {
+		if fileExists(candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
 // ResolveAcpLaunch is resolveAcpLaunch: absolute path → as-is; installed on
 // PATH (the agent's real binName) → that binary; a known agent → npx -y
 // <package>; otherwise passthrough for a clear ENOENT.
 func (h Host) ResolveAcpLaunch(command string, args []string) ResolvedAcpLaunch {
+	if command == "zcode-acp" {
+		if script := h.ResolveZcodeAcpScript(); script != "" {
+			final := args
+			if final == nil {
+				final = []string{}
+			}
+			return ResolvedAcpLaunch{h.ResolveSpawnable(h.nodeExecutable(), append([]string{script}, final...)), "local", "zcode-acp"}
+		}
+	}
 	if command == "agy" {
 		// The Antigravity CLI's own ACP server, `agy acp` — resolved like the
 		// adapter resolves agy, so the IDE's `agy` shim is never launched.
