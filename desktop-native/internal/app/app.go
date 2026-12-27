@@ -530,7 +530,7 @@ func (a *App) fetchThreads() {
 			}
 			live := ts[:0:0]
 			for _, t := range ts {
-				if !a.goneThreads[t.ID] && !neverListed(t) {
+				if !a.goneThreads[t.ID] && !neverListed(t) && !a.blankThreadHidden(t) {
 					live = append(live, t)
 				}
 			}
@@ -992,6 +992,14 @@ func (ts *threadState) rowKey(i int) any {
 	return ts.rowKeys[i]
 }
 
+// fetchThreadsAfterMerge is fetchThreads as mergeThreadMeta calls it: the
+// indirection keeps the compiler's initialization-cycle walk (qwNtFireReply →
+// qwNtReplyNotification → … → mergeThreadMeta → fetchThreads → … → rcConnect
+// → handleEvent → qwNtOnEvent → qwNtHoldReply → qwNtFireReply) finite.
+var fetchThreadsAfterMerge func(*App)
+
+func init() { fetchThreadsAfterMerge = (*App).fetchThreads }
+
 // mergeThreadMeta updates the sidebar's copy of a thread. One updated
 // since it was listed (a message sent in it) moves to where GET
 // /api/threads would put it now, as a fetch of the list would.
@@ -1006,6 +1014,19 @@ func (a *App) mergeThreadMeta(t api.Thread) {
 	}
 	for i := range a.threads {
 		if a.threads[i].ID == t.ID {
+			if t.Blank == nil {
+				// Only the list carries blank; a write reply or broadcast leaves it
+				// nil. Keep what the list said, and ask it again: the thread may
+				// just have gained its first message (or a blank one been emptied).
+				t.Blank = a.threads[i].Blank
+				if t.Blank != nil {
+					fetchThreadsAfterMerge(a)
+				}
+			}
+			if a.blankThreadHidden(t) {
+				a.threads = slices.Delete(a.threads, i, i+1)
+				return
+			}
 			newer := sbParseTime(t.UpdatedAt).After(sbParseTime(a.threads[i].UpdatedAt))
 			a.threads[i] = t
 			if newer {
@@ -1019,9 +1040,21 @@ func (a *App) mergeThreadMeta(t api.Thread) {
 			return
 		}
 	}
-	if !hiddenFromThreadList(t) {
+	if t.Blank == nil {
+		// A thread the list has not placed yet: fetch it, to learn whether it is blank.
+		fetchThreadsAfterMerge(a)
+	}
+	if !a.blankThreadHidden(t) && !hiddenFromThreadList(t) {
 		a.threads = append([]api.Thread{t}, a.threads...)
 	}
+}
+
+// blankThreadHidden reports a blank thread (GET /api/threads' `blank`: no
+// message yet, not generating — the new-session placeholder a client starts
+// in) that the lists keep out: only the chat this window just made (fresh)
+// or the one open now stays. A thread with its first message is not blank.
+func (a *App) blankThreadHidden(t api.Thread) bool {
+	return t.Blank != nil && *t.Blank && t.ID != a.current && !a.sb.fresh[t.ID]
 }
 
 // bumpThreadActivity advances a thread's UpdatedAt monotonically on live

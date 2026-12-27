@@ -63,6 +63,8 @@ export interface AlmaThread {
     workspaceId: string | null;
     /** 是否正在生成。 */
     isGenerating: boolean;
+    /** 列表行 `blank`：还没有任何消息且未在生成（空白会话占位）；列表与 `?ids=` 响应才带。 */
+    blank?: boolean;
     /** 思考强度档位。 */
     reasoningEffort: string | null;
     /** 线程 metadata（开放 JSON）。 */
@@ -312,6 +314,7 @@ export function parseThread(value: unknown): AlmaThread | null {
         model: typeof row.model === 'string' && row.model !== '' ? row.model : null,
         workspaceId: typeof row.workspaceId === 'string' && row.workspaceId !== '' ? row.workspaceId : null,
         isGenerating: bool(row.isGenerating),
+        ...(row.blank === true ? { blank: true } : {}),
         reasoningEffort: typeof row.reasoningEffort === 'string' && row.reasoningEffort !== '' ? row.reasoningEffort : null,
         metadata: obj(row.metadata),
         createdAt: timeMs(row.createdAt, 0),

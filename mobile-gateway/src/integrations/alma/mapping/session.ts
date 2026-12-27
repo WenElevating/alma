@@ -107,6 +107,8 @@ export function toSessionSummary(thread: AlmaThread, pendingApprovals: number, w
         address: { kind: 'session', session_id: thread.id },
         run_state: runState,
         ...(pendingApprovals > 0 ? { pending_approvals: pendingApprovals } : {}),
+        // 空白会话（还没有消息、未在生成）：手机隐藏它并按工作区复用（create.session_id）。
+        ...(thread.blank === true ? { blank: true } : {}),
     };
 }
 

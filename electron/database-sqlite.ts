@@ -4224,6 +4224,23 @@ export class DatabaseService {
         return this.db.select().from(chatThreads).where(inArray(chatThreads.id, ids)).all();
     }
 
+    /**
+     * Threads with no message at all that are not generating: the `blank`
+     * flag GET /api/threads appends to its rows (an empty placeholder a
+     * client may start in — the mobile gateway's blank session). Same
+     * predicate as the Go list handler's blankThreadIDs.
+     */
+    getBlankThreadIds(): Set<string> {
+        const sqlite = this.getSqlite();
+        if (!sqlite) return new Set();
+        const rows = sqlite
+            .prepare(
+                `SELECT "id" FROM "chat_threads" t WHERE COALESCE(t."is_generating", 0) = 0 AND NOT EXISTS (SELECT 1 FROM "chat_messages" m WHERE m."thread_id" = t."id")`
+            )
+            .all() as Array<{ id: string }>;
+        return new Set(rows.map(r => r.id));
+    }
+
     getMessageById(id: string): ChatMessage | undefined {
         if (!this.db) {
             throw new Error('Database not initialized');

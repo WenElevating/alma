@@ -510,7 +510,7 @@ func (a *App) sbFetchThreads() {
 			}
 			live := ts[:0:0]
 			for _, t := range ts {
-				if !a.goneThreads[t.ID] && !neverListed(t) {
+				if !a.goneThreads[t.ID] && !neverListed(t) && !a.blankThreadHidden(t) {
 					live = append(live, t)
 				}
 			}

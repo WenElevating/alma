@@ -517,6 +517,11 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request, _ []byte, _ bool)
 		if err != nil {
 			return httpx.ErrDefer
 		}
+		blank, err := blankThreadIDs(db)
+		if err != nil {
+			return err
+		}
+		withBlank(rows, blank)
 		httpx.JSON(w, r, 200, rows)
 		return nil
 	}
@@ -561,6 +566,11 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request, _ []byte, _ bool)
 				out = append(out, t)
 			}
 		}
+		blank, err := blankThreadIDs(tx)
+		if err != nil {
+			return err
+		}
+		withBlank(out, blank)
 		return nil
 	})
 	if err != nil {
@@ -572,6 +582,43 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request, _ []byte, _ bool)
 	}
 	httpx.JSON(w, r, 200, out)
 	return nil
+}
+
+// blankThreadIDs is the threads with no message at all and not generating:
+// the empty placeholder a client may start in (the mobile gateway's blank
+// session). It is the `blank` flag of the list rows.
+func blankThreadIDs(q interface {
+	Query(string, ...any) (*sql.Rows, error)
+}) (map[string]bool, error) {
+	rows, err := q.Query(`SELECT "id" FROM "chat_threads" t WHERE COALESCE(t."is_generating", 0) = 0 AND NOT EXISTS (SELECT 1 FROM "chat_messages" m WHERE m."thread_id" = t."id")`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id any
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if s, ok := id.(string); ok {
+			out[s] = true
+		}
+	}
+	return out, rows.Err()
+}
+
+// withBlank appends the blank flag to thread rows, last, as Node's
+// getThreads writes it.
+func withBlank(rows []any, blank map[string]bool) {
+	for _, v := range rows {
+		t, ok := v.(*jsonx.Object)
+		if !ok {
+			continue
+		}
+		id, _ := t.Val("id").(string)
+		t.Set("blank", blank[id])
+	}
 }
 
 // listItems is getThreadListItems: getAllThreads with metadata minus

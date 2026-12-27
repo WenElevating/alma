@@ -16630,12 +16630,16 @@ Write it in the same language as the user's message (or the agent's reply if the
     // Chat thread CRUD methods
     private getThreads(req: express.Request, res: express.Response) {
         try {
+            // `blank`: no message yet and not generating (an empty placeholder the
+            // mobile gateway reuses as its new-session); same predicate as Go's list.
+            const blankIds = databaseService.getBlankThreadIds();
+            const withBlank = <T extends { id: string }>(rows: T[]) => rows.map(t => ({ ...t, blank: blankIds.has(t.id) }));
             // Support fetching specific threads by IDs
             const idsParam = req.query.ids;
             if (typeof idsParam === 'string' && idsParam.length > 0) {
                 const ids = idsParam.split(',').filter(Boolean);
                 const threads = databaseService.getThreadsByIds(ids);
-                return res.json(threads);
+                return res.json(withBlank(threads));
             }
 
             // Team channels live on the Team page; in the private list they
@@ -16663,11 +16667,11 @@ Write it in the same language as the user's message (or the agent's reply if the
                         )
                     );
                     const filtered = threads.filter(t => !mappedThreadIds.has(t.id) && !hidden(t));
-                    return res.json(filtered);
+                    return res.json(withBlank(filtered));
                 }
             }
             // Still filter cron threads and herdr follow-ups even when showExternal is true
-            res.json(threads.filter(t => !hidden(t)));
+            res.json(withBlank(threads.filter(t => !hidden(t))));
         } catch (error) {
             console.error('Error getting threads:', error);
             res.status(500).json({ error: `Failed to get threads: ${error instanceof Error ? error.message : String(error)}` });

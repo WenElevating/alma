@@ -22,6 +22,10 @@ var ctThreadKeys = []string{"id", "title", "model", "tools", "toolsCompactView",
 	"isGenerating", "isFavorited", "isFavoritePinned", "favoritePinnedOrder", "sidebarPinSlot", "isIncognito", "enableArtifacts",
 	"parentThreadId", "reasoningEffort", "fastMode", "skillIds", "metadata", "createdAt", "updatedAt"}
 
+// ctThreadListKeys is a thread row as GET /api/threads writes it: ctThreadKeys
+// plus the blank flag (no message yet, not generating), appended last.
+var ctThreadListKeys = append(append([]string{}, ctThreadKeys...), "blank")
+
 var ctMessageKeys = []string{"id", "threadId", "parentId", "slotId", "depth", "parentToolCallId", "message", "timestamp", "metadata", "createdAt", "updatedAt"}
 
 // thKeys returns the key order of a JSON object (raw, or the element at
@@ -120,7 +124,7 @@ func TestCtThreadsHTTPList(t *testing.T) {
 		if !contains(ids, pid) || contains(ids, cron) || contains(ids, cronMeta) || contains(ids, team) {
 			t.Fatalf("GET /api/threads%s: plain %v cron %v cronMeta %v team %v", q, contains(ids, pid), contains(ids, cron), contains(ids, cronMeta), contains(ids, team))
 		}
-		if k := thKeys(t, r.Body, 0); !reflect.DeepEqual(k, ctThreadKeys) {
+		if k := thKeys(t, r.Body, 0); !reflect.DeepEqual(k, ctThreadListKeys) {
 			t.Fatalf("GET /api/threads%s keys %v", q, k)
 		}
 	}

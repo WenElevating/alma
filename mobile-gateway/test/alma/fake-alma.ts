@@ -269,11 +269,12 @@ export async function startFakeAlma(initial?: Partial<FakeAlmaState>): Promise<F
         }
         if (method === 'GET' && path === '/api/threads') {
             const ids = url.searchParams.get('ids');
+            const listOnly = url.searchParams.get('fields') === 'list';
             const selected = ids === null ? state.threads : state.threads.filter(thread => ids.split(',').includes(thread.id));
             sendJson(
                 response,
                 200,
-                selected.map(thread => publicThread(thread))
+                selected.map(thread => publicThread(thread, listOnly))
             );
             return;
         }
@@ -460,14 +461,22 @@ export async function startFakeAlma(initial?: Partial<FakeAlmaState>): Promise<F
     }
 
     /**
-     * 线程行的公开形状（去掉 messages）。
+     * 线程行的公开形状（去掉 messages，带列表的 `blank` 标记，如真 Alma
+     * 的 `GET /api/threads`：没消息且未在生成即空白会话；`fields=list` 裁掉
+     * metadata 里的 activePath / savedTails）。
      *
      * @param thread - 假线程。
+     * @param listOnly - 是否按 `fields=list` 的列表投影返回。
      * @returns 线程行。
      */
-    function publicThread(thread: FakeThread): Record<string, unknown> {
-        const { messages: _messages, ...row } = thread;
-        return row;
+    function publicThread(thread: FakeThread, listOnly = false): Record<string, unknown> {
+        const { messages, ...row } = thread;
+        let metadata = thread.metadata;
+        if (listOnly) {
+            const { activePath: _activePath, savedTails: _savedTails, ...rest } = metadata;
+            metadata = rest;
+        }
+        return { ...row, metadata, blank: messages.length === 0 && !thread.isGenerating };
     }
 
     server.on('upgrade', (request, socket, head) => {

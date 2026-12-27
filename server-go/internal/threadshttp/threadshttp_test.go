@@ -81,6 +81,9 @@ func isDefer(t *testing.T, reg *router.Registry, method, target, body string) {
 
 const threadKeys = "id,title,model,tools,toolsCompactView,promptAppId,workspaceId,artifactWorkspaceId,isGenerating,isFavorited,isFavoritePinned,favoritePinnedOrder,sidebarPinSlot,isIncognito,enableArtifacts,parentThreadId,reasoningEffort,fastMode,skillIds,metadata,createdAt,updatedAt"
 
+// listKeys is threadKeys plus the list's blank flag (no message yet, not generating).
+const listKeys = threadKeys + ",blank"
+
 func TestListFilters(t *testing.T) {
 	db, reg, _ := setup(t)
 	thread(t, db, "a", "plain", `{"activePath":["m1"],"savedTails":{},"x":1}`)
@@ -106,19 +109,36 @@ func TestListFilters(t *testing.T) {
 		t.Fatalf("includeCron = %s", got)
 	}
 	full := routetest.Want(t, reg, "GET", "/api/threads", "", 200).([]any)[0].(*jsonx.Object)
-	if strings.Join(full.Keys(), ",") != threadKeys {
+	if strings.Join(full.Keys(), ",") != listKeys {
 		t.Fatalf("keys = %v", full.Keys())
+	}
+	if full.Val("blank") != true {
+		t.Fatalf("a thread without messages is blank: %v", full.Val("blank"))
 	}
 	if string(jsonx.Marshal(full.Val("metadata"))) != `{"activePath":["m1"],"savedTails":{},"x":1}` {
 		t.Fatalf("full metadata = %s", jsonx.Marshal(full.Val("metadata")))
 	}
 	item := routetest.Want(t, reg, "GET", "/api/threads?fields=list", "", 200).([]any)[0].(*jsonx.Object)
-	if string(jsonx.Marshal(item.Val("metadata"))) != `{"x":1}` || strings.Join(item.Keys(), ",") != threadKeys {
+	if string(jsonx.Marshal(item.Val("metadata"))) != `{"x":1}` || strings.Join(item.Keys(), ",") != listKeys || item.Val("blank") != true {
 		t.Fatalf("list item = %s", jsonx.Marshal(item))
 	}
 	// ids: no filters at all.
 	if got := ids(routetest.Want(t, reg, "GET", "/api/threads?ids=b,,d,zz", "", 200)); got != "b,d" && got != "d,b" {
 		t.Fatalf("ids = %s", got)
+	}
+	// A message, or generating, ends blank.
+	thread(t, db, "f", "talked", `{}`)
+	message(t, db, "m1", "f", "", ts, ts)
+	thread(t, db, "g", "busy", `{}`)
+	exec(t, db, `UPDATE chat_threads SET is_generating = 1 WHERE id = 'g'`)
+	for _, c := range []struct {
+		id    string
+		blank any
+	}{{"f", false}, {"g", false}, {"a", true}} {
+		row := routetest.Want(t, reg, "GET", "/api/threads?ids="+c.id, "", 200).([]any)[0].(*jsonx.Object)
+		if row.Val("blank") != c.blank || !strings.Contains(row.Keys()[len(row.Keys())-1], "blank") {
+			t.Fatalf("ids=%s blank = %v, want %v (%v)", c.id, row.Val("blank"), c.blank, row.Keys())
+		}
 	}
 	if v := routetest.Want(t, reg, "GET", "/api/threads?ids=,", "", 200).([]any); len(v) != 0 {
 		t.Fatalf("ids=, = %v", v)

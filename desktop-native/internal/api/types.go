@@ -23,6 +23,10 @@ type Thread struct {
 	WorkspaceID         *string         `json:"workspaceId,omitempty"`
 	ArtifactWorkspaceID *string         `json:"artifactWorkspaceId,omitempty"`
 	IsGenerating        bool            `json:"isGenerating"`
+	// Blank is the thread list's `blank` flag: no message yet and not
+	// generating (an empty placeholder a client may start in). List rows and
+	// ?ids= rows carry it; write replies and broadcasts leave it nil.
+	Blank               *bool           `json:"blank,omitempty"`
 	IsFavorited         bool            `json:"isFavorited,omitempty"`
 	IsFavoritePinned    bool            `json:"isFavoritePinned,omitempty"`
 	FavoritePinnedOrder *float64        `json:"favoritePinnedOrder,omitempty"`

@@ -380,7 +380,10 @@ export class AlmaSessionGateway implements SessionGateway {
     }> {
         if (request.session_id !== undefined && request.session_id !== '') {
             const existing = await this.#runtime.threadRow(request.session_id);
-            if (existing !== null && workspaceIdOf(existing) === request.workspace_id) return { session_id: existing.id };
+            // 只复用空白会话（还没有消息、未在生成）：已用过的会话不能再当“新建会话”的占位。
+            if (existing !== null && existing.blank === true && workspaceIdOf(existing) === request.workspace_id) {
+                return { session_id: existing.id };
+            }
         }
         try {
             const selection = await this.#defaultModel(true);

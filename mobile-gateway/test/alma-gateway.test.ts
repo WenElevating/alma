@@ -119,8 +119,21 @@ test('新建会话与复用已有会话', async () => {
         assert.equal(createdThread?.title, 'New Chat');
         assert.equal((await gateways.session.detail(created.session_id)).title, '新会话');
 
-        const reused = await gateways.session.create({ workspace_id: 'ws-1', session_id: 't-1' });
-        assert.equal(reused.session_id, 't-1');
+        // The empty session is blank on the wire; one with messages is not.
+        const listed = await gateways.session.list();
+        assert.equal(listed.find(session => session.session_id === created.session_id)?.blank, true);
+        assert.equal(listed.find(session => session.session_id === 't-1')?.blank, undefined);
+
+        // A blank session is reused, without creating another thread.
+        const before = fake.state.threads.length;
+        const reused = await gateways.session.create({ workspace_id: 'ws-1', session_id: created.session_id });
+        assert.equal(reused.session_id, created.session_id);
+        assert.equal(fake.state.threads.length, before);
+
+        // A session that already has messages is not reused as the new-session placeholder.
+        const fresh = await gateways.session.create({ workspace_id: 'ws-1', session_id: 't-1' });
+        assert.notEqual(fresh.session_id, 't-1');
+        assert.equal(fake.state.threads.length, before + 1);
     } finally {
         await gateways.close();
         await fake.close();
@@ -720,6 +733,8 @@ test('a blank from a different workspace cannot override the selection', async t
         await fake.close();
     });
     fake.state.workspaces.push({ id: 'other', name: 'Other', path: '/tmp/other' });
-    const result = await gateways.session.create({ workspace_id: 'other', session_id: 't-1' });
+    const blank = await gateways.session.create({ workspace_id: 'ws-1' });
+    const result = await gateways.session.create({ workspace_id: 'other', session_id: blank.session_id });
+    assert.notEqual(result.session_id, blank.session_id);
     assert.equal(fake.state.threads.find(v => v.id === result.session_id)?.workspaceId, 'other');
 });
