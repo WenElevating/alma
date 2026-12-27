@@ -87,6 +87,8 @@ interface AcpSession {
     settings: ZcodeModelSettings;
     lastSeq: number;
     interactions: AbortController;
+    /** 底层 ZCode 会话 id；正常与外部 ACP id 相同，兼容异常兜底时可能不同。 */
+    zcodeId: string;
 }
 
 /** 进行中的 prompt 等待器。 */
@@ -222,11 +224,12 @@ export class ZcodeAcpServer {
         const sessionId = str(params.sessionId);
         if (sessionId === '') return;
         const server = this.#appServer;
+        const session = this.#sessions.get(sessionId);
         const pending = this.#pendingPrompts.get(sessionId);
-        if (!server || !pending || pending.cancelling) return;
+        if (!server || !session || !pending || pending.cancelling) return;
         pending.cancelling = true;
         try {
-            await server.request('session/stop', { sessionId });
+            await server.request('session/stop', { sessionId: session.zcodeId });
             if (pending === this.#pendingPrompts.get(sessionId)) this.#resolvePrompt(sessionId, { stopReason: 'cancelled' });
         } catch (error) {
             if (pending === this.#pendingPrompts.get(sessionId)) {
@@ -254,7 +257,12 @@ export class ZcodeAcpServer {
         if (info === null) throw new JsonRpcError(-32603, 'ZCode did not return a session id');
         await server.request('session/subscribe', { sessionId: info.sessionId, deliveryKind: 'web-remote-replayable' });
         const modelSettings = parseModelSettings(result);
-        this.#sessions.set(info.sessionId, { settings: modelSettings, lastSeq: 0, interactions: new AbortController() });
+        this.#sessions.set(info.sessionId, {
+            settings: modelSettings,
+            lastSeq: 0,
+            interactions: new AbortController(),
+            zcodeId: info.sessionId,
+        });
         const models = toAcpModels(modelSettings);
         return {
             sessionId: info.sessionId,
@@ -279,16 +287,44 @@ export class ZcodeAcpServer {
         this.#sessions.get(sessionId)?.interactions.abort();
         this.#sessions.delete(sessionId);
         let resumed: Record<string, unknown> = {};
+        let zcodeId = sessionId;
         try {
             resumed = obj(await server.request('session/resume', { sessionId }));
             await server.request('session/subscribe', { sessionId, deliveryKind: 'web-remote-replayable' });
         } catch (error) {
-            throw new JsonRpcError(-32603, error instanceof Error ? error.message : 'session/load failed');
+            const message = error instanceof Error ? error.message : '';
+            if (!/session not found/iu.test(message)) throw new JsonRpcError(-32603, message || 'session/load failed');
+            // ZCode 只在首轮活动后才把会话落盘；空白会话在 app-server 重启后恢复不到。
+            // 这类会话没有可保留的历史，用同一个 id 新建底层会话，后续落盘仍沿用
+            // 原 ACP 会话 id，再重启时就能正常恢复。
+            try {
+                const created = obj(
+                    await server.request('session/create', {
+                        sessionId,
+                        workspace: { workspaceKey: cwd, workspacePath: cwd },
+                    })
+                );
+                const fresh = parseSessionInfo(obj(created).session) ?? parseSessionInfo(created);
+                if (fresh === null) throw new Error('ZCode did not return a session id');
+                zcodeId = fresh.sessionId;
+                await server.request('session/subscribe', { sessionId: zcodeId, deliveryKind: 'web-remote-replayable' });
+                resumed = created;
+            } catch (fallback) {
+                throw new JsonRpcError(-32603, fallback instanceof Error ? fallback.message : 'session/load failed');
+            }
         }
         const settings = parseModelSettings(resumed);
         const info = parseSessionInfo(resumed.session);
-        this.#sessions.set(sessionId, { settings, lastSeq: 0, interactions: new AbortController() });
+        this.#sessions.set(sessionId, { settings, lastSeq: 0, interactions: new AbortController(), zcodeId });
         return { modes: toAcpModes(info?.mode), models: toAcpModels(settings), configOptions: configOptions(settings) };
+    }
+
+    /** 按底层 ZCode 会话 id 找 ACP 会话（恢复失败重建后两者可能不同）。 */
+    #sessionByZcodeId(zcodeId: string): { id: string; session: AcpSession } | undefined {
+        for (const [id, session] of this.#sessions) {
+            if (session.zcodeId === zcodeId) return { id, session };
+        }
+        return undefined;
     }
 
     /**
@@ -305,17 +341,18 @@ export class ZcodeAcpServer {
         if (text.trim() === '') throw new JsonRpcError(-32602, 'Prompt text is required');
         const server = this.#appServer;
         if (server === null) throw new JsonRpcError(-32603, 'ZCode app-server is not running');
+        const zcodeId = this.#sessions.get(sessionId)!.zcodeId;
         return new Promise((resolve, reject) => {
             const timer = setTimeout(
                 () => {
                     this.#rejectPrompt(sessionId, new JsonRpcError(-32603, 'prompt timed out'), true);
-                    void server.request('session/stop', { sessionId }).catch(() => {});
+                    void server.request('session/stop', { sessionId: zcodeId }).catch(() => {});
                 },
                 this.#options.promptTimeoutMs ?? 30 * 60_000
             );
             const pending = { resolve, reject, timer, cancelling: false, seenTools: new Set<string>() };
             this.#pendingPrompts.set(sessionId, pending);
-            void server.request('session/send', { sessionId, content: text }).catch(error => {
+            void server.request('session/send', { sessionId: zcodeId, content: text }).catch(error => {
                 if (this.#pendingPrompts.get(sessionId) === pending && !pending.cancelling) {
                     this.#rejectPrompt(sessionId, error instanceof Error ? error : new Error('session/send failed'), true);
                 }
@@ -343,7 +380,7 @@ export class ZcodeAcpServer {
         const model: Record<string, unknown> = { providerId: parsed.providerId, modelId: parsed.modelId };
         if (reasoningLevel !== undefined) model.options = { reasoningLevel };
         try {
-            await server.request('session/setModel', { sessionId, model });
+            await server.request('session/setModel', { sessionId: session.zcodeId, model });
             session.settings.current = { ...parsed, ...(reasoningLevel ? { reasoningLevel } : {}) };
         } catch (error) {
             throw new JsonRpcError(-32603, error instanceof Error ? error.message : 'session/setModel failed');
@@ -359,13 +396,14 @@ export class ZcodeAcpServer {
      */
     async #setMode(params: Record<string, unknown>): Promise<Record<string, unknown>> {
         const sessionId = str(params.sessionId);
-        if (!this.#sessions.has(sessionId)) throw new JsonRpcError(-32602, 'Unknown session');
+        const session = this.#sessions.get(sessionId);
+        if (!session) throw new JsonRpcError(-32602, 'Unknown session');
         const modeId = str(params.modeId);
-        if (sessionId === '' || modeId === '') throw new JsonRpcError(-32602, 'sessionId and modeId are required');
+        if (modeId === '') throw new JsonRpcError(-32602, 'sessionId and modeId are required');
         const server = this.#appServer;
         if (server === null) throw new JsonRpcError(-32603, 'ZCode app-server is not running');
         try {
-            await server.request('session/setMode', { sessionId, mode: modeId });
+            await server.request('session/setMode', { sessionId: session.zcodeId, mode: modeId });
         } catch (error) {
             throw new JsonRpcError(-32603, error instanceof Error ? error.message : 'session/setMode failed');
         }
@@ -393,7 +431,7 @@ export class ZcodeAcpServer {
                 throw new JsonRpcError(-32602, 'Unsupported reasoning effort');
             }
             await this.#appServer.request('session/setModel', {
-                sessionId,
+                sessionId: session.zcodeId,
                 model: { providerId: current.providerId, modelId: current.modelId, options: { reasoningLevel: value } },
             });
             current.reasoningLevel = value;
@@ -453,38 +491,39 @@ export class ZcodeAcpServer {
         if (push.method !== 'session/event') return;
         const event = parseEvent(push.params);
         if (event === null) return;
-        const session = this.#sessions.get(event.sessionId);
-        if (!session || event.seq <= session.lastSeq) return;
-        session.lastSeq = event.seq;
-        const pending = this.#pendingPrompts.get(event.sessionId);
+        const found = this.#sessionByZcodeId(event.sessionId);
+        if (!found || event.seq <= found.session.lastSeq) return;
+        const sessionId = found.id;
+        found.session.lastSeq = event.seq;
+        const pending = this.#pendingPrompts.get(sessionId);
         if (!pending) return;
         if (event.type === 'turn.started' && event.turnId) pending.turnId = event.turnId;
         if (event.turnId && pending.turnId && pending.turnId !== event.turnId) return;
         if (event.type === 'tool.updated') {
             const update = toolUpdateFromEvent(event, pending.seenTools);
-            if (update !== null) this.#notifyUpdate(event.sessionId, update);
+            if (update !== null) this.#notifyUpdate(sessionId, update);
             return;
         }
         if (event.type === 'turn.completed') {
             if (obj(event.payload).resultType === 'failed') {
-                this.#rejectPrompt(event.sessionId, new JsonRpcError(-32603, str(obj(event.payload?.error).message) || 'ZCode turn failed'));
+                this.#rejectPrompt(sessionId, new JsonRpcError(-32603, str(obj(event.payload?.error).message) || 'ZCode turn failed'));
                 return;
             }
             const text = assistantTextFromCompleted(event);
             if (text !== '') {
-                this.#notifyUpdate(event.sessionId, {
+                this.#notifyUpdate(sessionId, {
                     sessionUpdate: 'agent_message_chunk',
                     content: { type: 'text', text },
                 });
             }
             const resultType = str(obj(event.payload).resultType);
-            this.#resolvePrompt(event.sessionId, { stopReason: resultType === 'cancelled' ? 'cancelled' : 'end_turn' });
+            this.#resolvePrompt(sessionId, { stopReason: resultType === 'cancelled' ? 'cancelled' : 'end_turn' });
             return;
         }
         if (event.type === 'turn.failed') {
             const error = obj(obj(event.payload).error);
             const reason = str(error.message) || 'ZCode turn failed';
-            this.#rejectPrompt(event.sessionId, new JsonRpcError(-32603, reason));
+            this.#rejectPrompt(sessionId, new JsonRpcError(-32603, reason));
         }
     }
 
@@ -496,20 +535,22 @@ export class ZcodeAcpServer {
     #onInteraction(interaction: ZcodeInteraction): void {
         void (async () => {
             try {
-                const session = this.#sessions.get(str(interaction.params.sessionId));
-                if (!session) {
+                const found = this.#sessionByZcodeId(str(interaction.params.sessionId));
+                if (!found) {
                     interaction.respond({ action: 'decline' });
                     return;
                 }
+                const session = found.session;
+                const acpParams: Record<string, unknown> = { ...interaction.params, sessionId: found.id };
                 const signal = AbortSignal.any([session.interactions.signal, AbortSignal.timeout(this.#options.interactionTimeoutMs ?? 300_000)]);
                 if (interaction.method === 'interaction/requestPermission') {
-                    const response = await this.#connection?.request('session/request_permission', toAcpPermissionRequest(interaction.params), signal);
+                    const response = await this.#connection?.request('session/request_permission', toAcpPermissionRequest(acpParams), signal);
                     interaction.respond(permissionOutcomeToZcode(response));
                     return;
                 }
                 if (interaction.method === 'interaction/requestUserInput') {
-                    const isPlan = str(obj(interaction.params.schema).interaction) === 'plan_approval';
-                    const response = await this.#connection?.request('session/request_permission', toAcpQuestionRequest(interaction.params), signal);
+                    const isPlan = str(obj(acpParams.schema).interaction) === 'plan_approval';
+                    const response = await this.#connection?.request('session/request_permission', toAcpQuestionRequest(acpParams), signal);
                     interaction.respond(questionOutcomeToZcode(response, isPlan));
                     return;
                 }

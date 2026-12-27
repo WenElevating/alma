@@ -98,7 +98,7 @@ test('桌面已启用的官方供应商并入个人配置，供 ZCode ACP 列出
     });
     assert.deepEqual(official.config.personalModelIds, ['GLM-5.4', 'GLM-5.3', 'GLM-5.3-Flash']);
     assert.deepEqual(official.config.api, { type: 'anthropic-messages', baseUrl: 'https://open.bigmodel.cn/api/anthropic' });
-    assert.deepEqual(merged.config.providerOrder, ['existing', 'official-bigmodel-coding-plan']);
+    assert.deepEqual(merged.config.providerOrder, ['official-bigmodel-coding-plan', 'existing']);
     assert.ok(
         merged.config.modelConfigRules.providerModelRules.some(
             rule => rule.providerId === 'official-bigmodel-coding-plan' && rule.modelId === 'GLM-5.4' && rule.config.enabled === true

@@ -172,9 +172,12 @@ export function prepareOfficialProviderConfig(personalPath: string, builtinPath?
     }
 
     if (added.length === 0) return personalPath;
-    for (const item of added) {
-        providerRules.push(item.rule);
-        if (providerOrder !== undefined && !providerOrder.includes(item.providerId)) providerOrder.push(item.providerId);
+    for (const item of added) providerRules.push(item.rule);
+    if (providerOrder !== undefined) {
+        // 官方供应商排在最前：ZCode 用 providerOrder 选默认 current 模型，
+        // 否则会停在个人列表第一个（可能是余额不足或临时中转的 Key）。
+        const leading = added.map(item => item.providerId).filter(providerId => !providerOrder.includes(providerId));
+        if (leading.length > 0) providerOrder.unshift(...leading);
     }
     const modelConfigRules = (asObject(config.modelConfigRules) ?? (config.modelConfigRules = {})) as JsonObject;
     const providerModelRules = (asArray(modelConfigRules.providerModelRules) ?? (modelConfigRules.providerModelRules = [])) as unknown[];

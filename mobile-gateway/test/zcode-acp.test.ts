@@ -409,3 +409,34 @@ test('ZCode ACP 桥：initialize → session/new → prompt → 权限/提问 �
         await server.close();
     }
 });
+
+test('ACP load recreates an unpersisted ZCode session under the same ACP id', async t => {
+    const { host, client } = bridge(t);
+    delete host.defaultResponses['session/resume'];
+    host.defaultResponses['session/create'] = {
+        session: { sessionId: 'old-id', mode: 'build' },
+        settings: {
+            model: {
+                current: { providerId: 'official', modelId: 'GLM-5.4' },
+                available: [{ ref: { providerId: 'official', modelId: 'GLM-5.4' }, label: 'GLM-5.4' }],
+            },
+        },
+    };
+    const loading = client.request('session/load', { sessionId: 'old-id', cwd: '/tmp/demo' });
+    const resume = await host.waitFor(frame => frame.method === 'session/resume');
+    host.respondError(resume.id!, 'ZCODE_SESSION_NOT_FOUND', 'Session not found: old-id');
+    const loaded = (await loading) as { models: { currentModelId: string } };
+    assert.equal(loaded.models.currentModelId, 'official:GLM-5.4');
+    const created = host.received.find(frame => frame.method === 'session/create');
+    assert.equal(created?.params?.sessionId, 'old-id');
+    const subscribe = await host.waitFor(frame => frame.method === 'session/subscribe' && frame.params?.sessionId === 'old-id');
+    assert.ok(subscribe);
+
+    const active = client.request('session/prompt', { sessionId: 'old-id', prompt: [{ type: 'text', text: '你好' }] });
+    const send = await host.waitFor(frame => frame.method === 'session/send');
+    assert.equal(send.params?.sessionId, 'old-id');
+    host.push('session/event', { seq: 1, sessionId: 'old-id', type: 'turn.completed', payload: { response: '官方回复' } });
+    assert.deepEqual(await active, { stopReason: 'end_turn' });
+    const update = client.notifications.find(item => item.method === 'session/update');
+    assert.equal(update?.params.sessionId, 'old-id');
+});
