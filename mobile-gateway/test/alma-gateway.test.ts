@@ -642,11 +642,31 @@ test('DSH defaults come from the configured profile before creation and track ch
     fake.state.defaultPermission = 'workspace-write';
     assert.equal((await draft())?.permission_preset, 'workspace-write');
     fake.state.permissionOptions = ['read-only'];
-    assert.equal(await draft(), undefined);
+    const badPreset = await draft();
+    assert.equal(badPreset?.permission_preset, undefined);
+    assert.ok(badPreset?.catalog?.agents.length, '默认权限不可用时仍要下发 Agent 目录');
     fake.state.defaultsUnavailable = true;
-    assert.equal(await draft(), undefined);
+    const noDefaults = await draft();
+    assert.equal(noDefaults?.permission_preset, undefined);
+    assert.ok(noDefaults?.catalog?.agents.length, '默认预选不可用时仍要下发 Agent 目录');
     await assert.rejects(gateways.session.create({ workspace_id: 'ws-1' }), { code: 'MODEL_UNAVAILABLE' });
     assert.equal(fake.state.threads.length, count + 1);
+});
+
+test('slow DSH defaults timeout still delivers the Agent catalog', async t => {
+    const fake = await startFakeAlma();
+    const { gateways } = makeGateways(fake);
+    t.after(async () => {
+        await gateways.close();
+        await fake.close();
+    });
+    fake.state.defaultsDelayMs = 500;
+    const draft = (await gateways.session.newSessionDefaults(AbortSignal.timeout(80))) as {
+        permission_preset?: string;
+        catalog?: { agents: { providerId: string; model: string }[] };
+    };
+    assert.equal(draft.permission_preset, undefined);
+    assert.ok(draft.catalog?.agents.some(agent => agent.providerId === 'p1' && agent.model === 'm1'));
 });
 
 test('gateway binds a model and live DSH permissions on create, keeps ordinary threads separate', async () => {

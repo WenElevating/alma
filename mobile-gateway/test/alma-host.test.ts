@@ -194,9 +194,10 @@ test('hello offers native DSH defaults without creating threads or exposing unre
         const hello = () =>
             rpc<{
                 new_session?: {
-                    models: { default: unknown; groups: { id: string }[] };
-                    permission_preset: string;
-                    permissions: { options: { value: string }[] };
+                    models?: { default: unknown; groups: { id: string }[] };
+                    permission_preset?: string;
+                    permissions?: { options: { value: string }[] };
+                    catalog?: { agents: { providerId: string; model: string }[] };
                 };
             }>(base, 'hello', deviceToken, { supported_protocols: [{ major: 1, minor: WIRE_MINOR }] });
         fake.state.defaultPermission = 'read-only';
@@ -206,20 +207,21 @@ test('hello offers native DSH defaults without creating threads or exposing unre
         if (preset === 'read') {
             assert.equal(defaults, undefined);
         } else {
-            assert.deepEqual(defaults?.models.default, { provider: 'p1', model: 'm1' });
+            assert.deepEqual(defaults?.models?.default, { provider: 'p1', model: 'm1' });
             assert.deepEqual(
-                defaults.models.groups.map(group => group.id),
+                defaults?.models?.groups.map(group => group.id),
                 ['p1']
             );
-            assert.equal(defaults.permission_preset, 'read-only');
+            assert.equal(defaults?.permission_preset, 'read-only');
             assert.deepEqual(
-                defaults.permissions.options.map(option => option.value),
+                defaults?.permissions?.options.map(option => option.value),
                 ['read-only']
             );
             fake.state.defaultsUnavailable = true;
             const unavailable = await hello();
             assert.equal(unavailable.ok, true);
-            assert.equal(unavailable.value!.new_session, undefined);
+            assert.equal(unavailable.value!.new_session?.permission_preset, undefined);
+            assert.equal(unavailable.value!.new_session?.catalog?.agents[0]?.providerId, 'p1');
         }
         fake.state.models = fake.state.models.filter(row => row.providerType !== 'acp');
         assert.equal((await hello()).value!.new_session, undefined);

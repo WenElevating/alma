@@ -7,7 +7,22 @@
  *
  * @module dsh-remote/zcode-acp
  */
+import { prepareOfficialProviderConfig } from './integrations/zcode/provider-config.ts';
 import { ZcodeAcpServer } from './zcode-acp/server.ts';
+
+/**
+ * 把 ZCode 桌面已启用的官方供应商并入 ACP 使用的个人配置，让 CLI 也能看到官方模型。
+ */
+function preferMergedProviderConfig(): void {
+    const personal = process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE;
+    if (personal === undefined || personal.trim() === '') return;
+    try {
+        const merged = prepareOfficialProviderConfig(personal, process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE);
+        if (merged !== personal) process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = merged;
+    } catch {
+        /* 合并失败时沿用原个人配置，不影响 ACP 启动。 */
+    }
+}
 
 /**
  * 启动 CLI 服务器。
@@ -18,6 +33,7 @@ function main(): void {
         console.error('ZCODE_BIN is required: path to ZCode CLI entry (zcode.cjs)');
         process.exit(2);
     }
+    preferMergedProviderConfig();
     const cwd = process.env.ZCODE_WORKSPACE_ROOT ?? process.cwd();
     const server = new ZcodeAcpServer({
         zcodeEntry,

@@ -348,19 +348,24 @@ export async function startFakeAlma(initial?: Partial<FakeAlmaState>): Promise<F
             return;
         }
         if (method === 'GET' && path === '/api/agent-catalog') {
-            if (state.defaultsDelayMs) await new Promise(resolve => setTimeout(resolve, state.defaultsDelayMs));
+            const wantsDefaults = url.searchParams.get('defaults') === '1';
+            if (wantsDefaults && state.defaultsDelayMs) await new Promise(resolve => setTimeout(resolve, state.defaultsDelayMs));
             const agent = state.models.find(row => row.providerType === 'acp');
             sendJson(response, 200, {
                 version: 1,
-                defaults:
-                    agent && !state.defaultsUnavailable
-                        ? {
-                              providerId: agent.providerId,
-                              model: state.defaultAgentModel ?? agent.id,
-                              permissionPreset: state.defaultPermission ?? 'workspace-write',
-                              options: state.permissionOptions ?? ['read-only', 'workspace-write'],
-                          }
-                        : null,
+                ...(wantsDefaults
+                    ? {
+                          defaults:
+                              agent && !state.defaultsUnavailable
+                                  ? {
+                                        providerId: agent.providerId,
+                                        model: state.defaultAgentModel ?? agent.id,
+                                        permissionPreset: state.defaultPermission ?? 'workspace-write',
+                                        options: state.permissionOptions ?? ['read-only', 'workspace-write'],
+                                    }
+                                  : null,
+                      }
+                    : {}),
                 agents: state.models.filter(row => row.providerType === 'acp').map(row => ({ providerId: row.providerId, model: row.id, dsh: true })),
             });
             return;

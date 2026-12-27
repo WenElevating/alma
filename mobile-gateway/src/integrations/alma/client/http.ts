@@ -141,12 +141,19 @@ export class AlmaHttpClient {
      * @param path - 以 `/` 开头的路径（已包含查询串）。
      * @param body - 可选的 JSON 请求体。
      * @param signal - 调用方取消信号。
+     * @param options - 可选单次超时覆盖（例如等待 Agent 冷启动）。
      * @returns 解析后的 JSON；204/空响应返回 undefined。
      * @throws AlmaHttpError 非 2xx、超时、取消或网络失败。
      */
-    async request<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+    async request<T>(
+        method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+        path: string,
+        body?: unknown,
+        signal?: AbortSignal,
+        options?: { timeoutMs?: number }
+    ): Promise<T> {
         const url = `${this.baseUrl}${path}`;
-        const timeout = AbortSignal.timeout(this.timeoutMs);
+        const timeout = AbortSignal.timeout(options?.timeoutMs ?? this.timeoutMs);
         const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
         const headers: Record<string, string> = { accept: 'application/json' };
         let payload: string | undefined;

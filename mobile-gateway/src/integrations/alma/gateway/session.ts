@@ -100,6 +100,7 @@ interface NativeAgent {
 }
 
 type AgentCatalog = { version: number; agents: NativeAgent[]; defaults?: NativeAgent | null };
+type AgentList = { version: number; agents: NativeAgent[] };
 
 /** Existing conversations without an explicit context keep their original model path. */
 function managed(thread: AlmaThread): boolean {
@@ -303,6 +304,11 @@ export class AlmaSessionGateway implements SessionGateway {
         return this.#runtime.http.request('GET', '/api/agent-catalog?defaults=1', undefined, signal);
     }
 
+    /** Same catalog without waiting for Alma's desktop DSH defaults probe. */
+    #agentList(signal?: AbortSignal): Promise<AgentList> {
+        return this.#runtime.http.request('GET', '/api/agent-catalog', undefined, signal);
+    }
+
     /** Use the same configured Agent for the picker and the eventual thread. */
     #nativeAgent(models: AlmaModel[], result: AgentCatalog): NativeAgent | null | undefined {
         if (result.version !== 1 || !Array.isArray(result.agents)) return fail('UNAVAILABLE');
@@ -320,22 +326,41 @@ export class AlmaSessionGateway implements SessionGateway {
 
     /** Draft choices only. The actual thread's Agent remains authoritative for permission and effort. */
     async newSessionDefaults(signal: AbortSignal) {
-        const [models, agents] = await Promise.all([this.#runtime.http.listModels(signal), this.#agentCatalog(signal)]);
+        const models = await this.#runtime.http.listModels(signal);
         if (!models.some(row => row.providerType === 'acp')) return;
-        const agent = this.#nativeAgent(models, agents);
-        if (agent?.dsh !== true) return;
-        const permissions = toPermissionCatalog(agent.options);
-        if (!agent.permissionPreset || !permissions.options.some(option => option.value === agent.permissionPreset)) return;
-        const catalog = toModelCatalog(models.filter(row => row.providerType === 'acp' && row.providerId === agent.providerId));
+        // 默认预选依赖 Alma 探测 DSH profile，冷启动可能拖到 hello 超时；
+        // 目录本身不依赖探测：并行读取，预选失败或超时也仍下发 Agent 目录。
+        const [list, withDefaults] = await Promise.all([this.#agentList(signal), this.#agentCatalog(signal).catch(() => undefined)]);
+        if (list.version !== 1 || !Array.isArray(list.agents)) return fail('UNAVAILABLE');
+        const agents: AgentCatalog =
+            withDefaults && withDefaults.version === 1 && Array.isArray(withDefaults.agents)
+                ? withDefaults
+                : { version: list.version, agents: list.agents, defaults: null };
         const available = agents.agents.filter(item =>
             models.some(row => row.providerType === 'acp' && row.providerId === item.providerId && row.id === item.model)
         );
-        return {
-            models: { ...catalog, default: { provider: agent.providerId, model: agent.model } },
-            permission_preset: agent.permissionPreset,
-            permissions,
-            catalog: { version: 1, agents: available, defaults: agents.defaults ?? null },
-        };
+        if (available.length === 0) return;
+        const catalog = { version: 1, agents: available, defaults: agents.defaults ?? null };
+        let agent: NativeAgent | null | undefined;
+        try {
+            agent = this.#nativeAgent(models, agents);
+        } catch {
+            agent = undefined;
+        }
+        if (agent?.dsh === true) {
+            const permissions = toPermissionCatalog(agent.options);
+            if (agent.permissionPreset && permissions.options.some(option => option.value === agent.permissionPreset)) {
+                const modelCatalog = toModelCatalog(models.filter(row => row.providerType === 'acp' && row.providerId === agent.providerId));
+                return {
+                    models: { ...modelCatalog, default: { provider: agent.providerId, model: agent.model } },
+                    permission_preset: agent.permissionPreset,
+                    permissions,
+                    catalog,
+                };
+            }
+        }
+        // 桌面默认预选暂时不可用时仍下发 Agent 目录，手机可按真实会话回读设置。
+        return { catalog };
     }
 
     /** Resolve a complete selection before creating a thread. A desktop may not have a default. */
@@ -362,11 +387,14 @@ export class AlmaSessionGateway implements SessionGateway {
         signal?: AbortSignal
     ): Promise<AgentReadback> {
         if (!managed(thread)) return fail('PERMISSION_UNAVAILABLE');
+        // Agent 冷启动（尤其 ZCode ACP）可能明显超过普通本机请求的 15s 预算；
+        // 手机对新建/设置类 RPC 的总预算是 30s，这里留出足够时间。
         const readback = await this.#runtime.http.request<AgentReadback>(
             'PUT',
             '/api/threads/' + encodeURIComponent(thread.id) + '/agent-settings',
             change,
-            signal
+            signal,
+            { timeoutMs: 25_000 }
         );
         if (readback.id !== thread.id || readback.model !== (change.model ?? thread.model)) return fail('MODEL_UNAVAILABLE');
         if (change.permissionPreset && change.permissionPreset !== readback.permissionPreset) return fail('PERMISSION_UNAVAILABLE');
@@ -389,8 +417,12 @@ export class AlmaSessionGateway implements SessionGateway {
             const models = await this.#runtime.http.listModels();
             const exists = models.some(m => m.providerType === 'acp' && m.providerId === request.agent_provider_id && m.id === request.agent_model);
             if (!exists) return fail('MODEL_UNAVAILABLE');
-            const catalog = await this.#agentCatalog();
-            if (!catalog.agents.some(a => a.providerId === request.agent_provider_id && a.model === request.agent_model)) {
+            const catalog = await this.#agentList();
+            if (
+                catalog.version !== 1 ||
+                !Array.isArray(catalog.agents) ||
+                !catalog.agents.some(a => a.providerId === request.agent_provider_id && a.model === request.agent_model)
+            ) {
                 return fail('MODEL_UNAVAILABLE');
             }
             return { model: request.agent_provider_id + ':' + request.agent_model, agentContextMode: 'native' };
