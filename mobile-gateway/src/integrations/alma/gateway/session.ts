@@ -92,6 +92,7 @@ interface AgentReadback {
 /** Public identifiers from Alma's configured DSH profile. */
 interface NativeAgent {
     providerId: string;
+    name?: string;
     model: string;
     dsh?: boolean;
     permissionPreset?: string;
@@ -326,10 +327,14 @@ export class AlmaSessionGateway implements SessionGateway {
         const permissions = toPermissionCatalog(agent.options);
         if (!agent.permissionPreset || !permissions.options.some(option => option.value === agent.permissionPreset)) return;
         const catalog = toModelCatalog(models.filter(row => row.providerType === 'acp' && row.providerId === agent.providerId));
+        const available = agents.agents.filter(item =>
+            models.some(row => row.providerType === 'acp' && row.providerId === item.providerId && row.id === item.model)
+        );
         return {
             models: { ...catalog, default: { provider: agent.providerId, model: agent.model } },
             permission_preset: agent.permissionPreset,
             permissions,
+            catalog: { version: 1, agents: available, defaults: agents.defaults ?? null },
         };
     }
 
@@ -368,25 +373,50 @@ export class AlmaSessionGateway implements SessionGateway {
         return readback;
     }
 
+    /** Resolve the phone's explicit Agent choice; absent fields keep the host default. */
+    async #requestedModel(request: {
+        agent_provider_id?: string;
+        agent_model?: string;
+        ordinary?: boolean;
+    }): Promise<{ model: string; agentContextMode?: 'native' }> {
+        if (request.ordinary === true) {
+            const models = await this.#runtime.http.listModels();
+            const first = models.find(m => m.providerType !== 'acp' && m.providerId && m.id);
+            if (!first) return fail('MODEL_UNAVAILABLE');
+            return { model: first.providerId + ':' + first.id };
+        }
+        if (request.agent_provider_id !== undefined && request.agent_model !== undefined) {
+            const models = await this.#runtime.http.listModels();
+            const exists = models.some(m => m.providerType === 'acp' && m.providerId === request.agent_provider_id && m.id === request.agent_model);
+            if (!exists) return fail('MODEL_UNAVAILABLE');
+            const catalog = await this.#agentCatalog();
+            if (!catalog.agents.some(a => a.providerId === request.agent_provider_id && a.model === request.agent_model)) {
+                return fail('MODEL_UNAVAILABLE');
+            }
+            return { model: request.agent_provider_id + ':' + request.agent_model, agentContextMode: 'native' };
+        }
+        return this.#defaultModel(true);
+    }
+
     /**
      * 新建或复用线程。
      *
-     * @param request - `workspace_id` 与可选的 `session_id`（存在则复用）。
+     * @param request - `workspace_id`、可选的 `session_id`（存在则复用）与 Agent 选择。
      * @returns 线程 id。
      */
-    async create(request: { workspace_id: string; session_id?: string }): Promise<{
+    async create(request: { workspace_id: string; session_id?: string; agent_provider_id?: string; agent_model?: string; ordinary?: boolean }): Promise<{
         session_id: string;
         initial_permissions?: { model: string; permission_preset: string; permissions: PermissionCatalog };
     }> {
-        if (request.session_id !== undefined && request.session_id !== '') {
-            const existing = await this.#runtime.threadRow(request.session_id);
-            // 只复用空白会话（还没有消息、未在生成）：已用过的会话不能再当“新建会话”的占位。
-            if (existing !== null && existing.blank === true && workspaceIdOf(existing) === request.workspace_id) {
-                return { session_id: existing.id };
-            }
-        }
         try {
-            const selection = await this.#defaultModel(true);
+            const selection = await this.#requestedModel(request);
+            if (request.session_id !== undefined && request.session_id !== '') {
+                const existing = await this.#runtime.threadRow(request.session_id);
+                // 只复用空白会话（还没有消息、未在生成），且 Agent/模型必须与本次选择一致。
+                if (existing !== null && existing.blank === true && workspaceIdOf(existing) === request.workspace_id && existing.model === selection.model) {
+                    return { session_id: existing.id };
+                }
+            }
             const created = await this.#runtime.http.createThread({
                 ...selection,
                 title: 'New Chat',

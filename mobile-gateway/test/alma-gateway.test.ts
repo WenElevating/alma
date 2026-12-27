@@ -738,3 +738,60 @@ test('a blank from a different workspace cannot override the selection', async t
     assert.notEqual(result.session_id, blank.session_id);
     assert.equal(fake.state.threads.find(v => v.id === result.session_id)?.workspaceId, 'other');
 });
+
+test('hello catalog and explicit Agent/ordinary selection reach Alma with the requested model', async () => {
+    const fake = await startFakeAlma();
+    const { gateways } = makeGateways(fake);
+    try {
+        fake.state.models.push({
+            providerId: 'p3',
+            providerName: 'Claude',
+            providerType: 'acp',
+            id: 'sonnet',
+            name: 'Sonnet',
+            capabilities: {},
+        });
+        const draft = (await gateways.session.newSessionDefaults(AbortSignal.timeout(1000))) as {
+            catalog?: { agents: { providerId: string; model: string }[] };
+        };
+        assert.ok(draft.catalog?.agents.some(a => a.providerId === 'p3' && a.model === 'sonnet'));
+
+        const { session_id: claudeId } = await gateways.session.create({
+            workspace_id: 'ws-1',
+            agent_provider_id: 'p3',
+            agent_model: 'sonnet',
+        });
+        const claude = fake.state.threads.find(row => row.id === claudeId)!;
+        assert.equal(claude.model, 'p3:sonnet');
+        assert.equal(claude.metadata.agentContextMode, 'native');
+
+        const reused = await gateways.session.create({
+            workspace_id: 'ws-1',
+            session_id: claudeId,
+            agent_provider_id: 'p3',
+            agent_model: 'sonnet',
+        });
+        assert.equal(reused.session_id, claudeId);
+
+        const switched = await gateways.session.create({
+            workspace_id: 'ws-1',
+            session_id: claudeId,
+            agent_provider_id: 'p1',
+            agent_model: 'm1',
+        });
+        assert.notEqual(switched.session_id, claudeId);
+        assert.equal(fake.state.threads.find(row => row.id === switched.session_id)?.model, 'p1:m1');
+
+        const ordinary = await gateways.session.create({ workspace_id: 'ws-1', ordinary: true });
+        const plain = fake.state.threads.find(row => row.id === ordinary.session_id)!;
+        assert.equal(plain.model, 'p2:m2');
+        assert.equal(plain.metadata.agentContextMode, undefined);
+
+        await assert.rejects(gateways.session.create({ workspace_id: 'ws-1', agent_provider_id: 'missing', agent_model: 'none' }), {
+            code: 'MODEL_UNAVAILABLE',
+        });
+    } finally {
+        await gateways.close();
+        await fake.close();
+    }
+});

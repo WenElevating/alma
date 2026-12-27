@@ -258,6 +258,10 @@ export class SessionService {
                 result: await this.#gateway.create({
                     workspace_id: request.workspace_id,
                     ...(request.session_id === undefined ? {} : { session_id: request.session_id }),
+                    ...(request.agent_provider_id === undefined || request.agent_model === undefined
+                        ? {}
+                        : { agent_provider_id: request.agent_provider_id, agent_model: request.agent_model }),
+                    ...(request.ordinary === true ? { ordinary: true } : {}),
                 }),
             };
         });

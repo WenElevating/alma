@@ -163,7 +163,14 @@ export interface SessionGateway {
         signal?: AbortSignal
     ): Promise<{ session_id: string; workspace_id: string; is_subagent: boolean; address: SessionAddress } | null>;
     workspaces(): Promise<Workspace[]>;
-    create(request: { workspace_id: string; /** wire minor 10：要复用的空白会话（reuse-or-create）。 */ session_id?: string }): Promise<{ session_id: string }>;
+    create(request: {
+        workspace_id: string;
+        /** wire minor 10：要复用的空白会话（reuse-or-create）。 */
+        session_id?: string;
+        agent_provider_id?: string;
+        agent_model?: string;
+        ordinary?: boolean;
+    }): Promise<{ session_id: string }>;
     /** 单会话详情；实时会话不触发会话列表读取。 */
     detail(sessionId: string): Promise<SessionDetailProjection>;
     /** Durable host queues recheck the originating grant just before writing to a session. */

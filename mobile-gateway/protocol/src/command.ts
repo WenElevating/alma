@@ -11,6 +11,11 @@ export interface CreateCommand {
     command_id: string;
     workspace_id: string;
     /** wire minor 10：要复用的空白会话（reuse-or-create）。 */ session_id?: string;
+    /** 可选：使用目录里指定的原生 Agent；不传沿用宿主默认。 */
+    agent_provider_id?: string;
+    agent_model?: string;
+    /** 可选：使用普通对话（非 ACP 模型）；与 Agent 字段互斥。 */
+    ordinary?: boolean;
 }
 /**
  * 一条消息里引用的已上传附件（wire minor 9）。

@@ -88,12 +88,21 @@ export function parseRequest(kind: keyof Requests, value: unknown): Requests[key
     if (byteLength(json) > MAX_CONTROL_BYTES) return fail('PAYLOAD_TOO_LARGE');
     const r = object(value);
     const command_id = id(r.command_id);
-    if (kind === 'create')
+    if (kind === 'create') {
+        if (r.ordinary !== undefined && typeof r.ordinary !== 'boolean') return fail('INVALID_REQUEST');
+        const ordinary = r.ordinary === true;
+        const hasProvider = r.agent_provider_id !== undefined;
+        const hasModel = r.agent_model !== undefined;
+        if (hasProvider !== hasModel) return fail('INVALID_REQUEST');
+        if (ordinary && hasProvider) return fail('INVALID_REQUEST');
         return {
             command_id,
             workspace_id: id(r.workspace_id),
             ...(typeof r.session_id === 'string' && r.session_id !== '' ? { session_id: id(r.session_id) } : {}),
+            ...(hasProvider ? { agent_provider_id: text(r.agent_provider_id, 200), agent_model: text(r.agent_model, 500) } : {}),
+            ...(ordinary ? { ordinary: true } : {}),
         };
+    }
     const session_id = id(r.session_id);
     if (kind === 'setPermissionPreset') {
         const preset = text(r.preset);
