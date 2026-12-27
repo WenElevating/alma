@@ -4056,6 +4056,17 @@ delete process.env.ALMA_GO_TURN_PROMPT_BODY;
 // ALMA_NODE_GEN_PREPARE=1 on the Go side keeps them HTTP.
 const GO_PREPARE_FRAMES = !!GO_BRIDGE_SECRET && process.env.ALMA_GO_PREPARE_FRAMES === '1';
 delete process.env.ALMA_GO_PREPARE_FRAMES;
+// How long a go_call waits for Go's answer. The snapshot passes its own
+// (go-snapshot.ts SNAPSHOT_WAIT_MS): its job outlasts this one on a large
+// workspace, and giving up on it made Node take the snapshot again.
+const GO_CALL_WAIT_MS = 120_000;
+// A turn's pre-generation workspace snapshot is off. A reply waited on it, and a
+// large workspace's first one walks, hashes and stores every file: minutes on a
+// decompiled APK tree, with no reply for all of them. ALMA_TURN_SNAPSHOT=1 turns
+// it back on, for Go's turns as well (server-go idledrive.go), until snapshots
+// are made differently.
+const PRE_GENERATION_SNAPSHOTS = process.env.ALMA_TURN_SNAPSHOT === '1';
+delete process.env.ALMA_TURN_SNAPSHOT;
 // go-bridge(turntoolcatalog), request build R6: a Go-driven turn's Gemini
 // AttemptCompletion decision, and the tool's place in the initial active
 // tools, are Go's runner's (turns/attemptcompletion.go).
@@ -23872,9 +23883,10 @@ Write it in the same language as the user's message (or the agent's reply if the
     /**
      * go-bridge(prepare frames) R7b4: one bridge post as a go_call frame on
      * an open bridge socket (go-call-frame.ts); null when none can go. The
-     * promise rejects when no answer comes, as a failed fetch would.
+     * promise rejects when no answer comes, as a failed fetch would. A caller
+     * whose job in Go takes longer than the everyday wait passes waitMs.
      */
-    private goCallFrame(path: string, body: string): Promise<{ status: number; body: string }> | null {
+    private goCallFrame(path: string, body: string, waitMs: number = GO_CALL_WAIT_MS): Promise<{ status: number; body: string }> | null {
         if (!GO_PREPARE_FRAMES) return null;
         let ws: WebSocket | undefined;
         for (const s of this.goBridgeSockets) {
@@ -23890,7 +23902,7 @@ Write it in the same language as the user's message (or the agent's reply if the
             const timer = setTimeout(() => {
                 this.goCallPending.delete(reqId);
                 reject(new Error(`go_call ${path}: no answer from Go`));
-            }, 120_000);
+            }, waitMs);
             this.goCallPending.set(reqId, {
                 ws: socket,
                 done: answer => {
@@ -24301,7 +24313,7 @@ Write it in the same language as the user's message (or the agent's reply if the
         this.goBridgeSockets.add(ws);
         console.log('Thread sync: Go server bridge connected');
         // go-bridge(prepare frames) R7b4: bridge posts may go on this socket now.
-        useGoCallFrame((path, body) => this.goCallFrame(path, body));
+        useGoCallFrame((path, body, waitMs) => this.goCallFrame(path, body, waitMs));
         // go-bridge(turns) B28: this socket's frame counter and mirror of Go's registry.
         if (process.env.ALMA_GO_TURNS === '1') this.goRegLinks.set(ws, { ledger: new GoFrameLedger(), mirror: new GoRegistryMirror(), waiters: [], pendingSets: new PendingGenSets() });
         // go-bridge(turns) B24: seed Go's registry with what runs here now
@@ -29053,13 +29065,18 @@ ${memoryList}`;
         // Store snapshot ID on the USER message so "rollback to this message" means:
         // - Restore to state BEFORE this user message's assistant response
         // - Undo changes from the assistant response and all subsequent messages
-        console.log(
-            `[Snapshot] Pre-check: workspacePath=${workspacePath ? 'present' : 'null'}, userMessage=${userMessage ? 'present' : 'null'}, savedUserMessageId=${savedUserMessageId ?? 'undefined'}`
-        );
+        if (PRE_GENERATION_SNAPSHOTS) {
+            console.log(
+                `[Snapshot] Pre-check: workspacePath=${workspacePath ? 'present' : 'null'}, userMessage=${userMessage ? 'present' : 'null'}, savedUserMessageId=${savedUserMessageId ?? 'undefined'}`
+            );
+        }
         let snapshotPromise: Promise<void> | null = null;
         // Snapshots are local-git based; remote and UNC/WSL2 9p workspaces skip
         // them so starting an agent never blocks walking/hashing across 9p/SMB.
-        if (workspacePath && !workspaceHostId && isUNCPath(workspacePath) && userMessage && typeof savedUserMessageId === 'string') {
+        if (!PRE_GENERATION_SNAPSHOTS) {
+            // Off (PRE_GENERATION_SNAPSHOTS): no snapshot is made, no reply waits for one, and the
+            // user message carries no snapshotId.
+        } else if (workspacePath && !workspaceHostId && isUNCPath(workspacePath) && userMessage && typeof savedUserMessageId === 'string') {
             console.log(`[Snapshot] Skipping pre-generation snapshot for UNC/network workspace ${workspacePath}`);
         } else if (workspacePath && !workspaceHostId && userMessage && typeof savedUserMessageId === 'string') {
             const capturedWorkspacePath = workspacePath;

@@ -11,8 +11,12 @@
  * Go does not serve that path there, and the caller posts it over HTTP.
  */
 
-/** Sends one go_call; null when no frame can go (no bridge socket, or off). */
-export type GoCallFrameSender = (path: string, body: string) => Promise<{ status: number; body: string }> | null;
+/**
+ * Sends one go_call; null when no frame can go (no bridge socket, or off).
+ * waitMs is how long the caller waits for Go's answer; a caller without one
+ * gets the bridge's everyday wait.
+ */
+export type GoCallFrameSender = (path: string, body: string, waitMs?: number) => Promise<{ status: number; body: string }> | null;
 
 let sender: GoCallFrameSender | null = null;
 
@@ -22,11 +26,11 @@ export function useGoCallFrame(send: GoCallFrameSender | null): void {
 
 /**
  * The response to a bridge post of `body` to `path`: the go_call frame's
- * answer when one goes, else `http()`. A frame that gets no answer rejects,
- * as a failed fetch does.
+ * answer when one goes, else `http()`. A frame that gets no answer within
+ * waitMs rejects, as a failed fetch does.
  */
-export async function goBridgeFetch(path: string, body: string, http: () => Promise<Response>): Promise<Response> {
-    const framed = sender?.(path, body) ?? null;
+export async function goBridgeFetch(path: string, body: string, http: () => Promise<Response>, waitMs?: number): Promise<Response> {
+    const framed = sender?.(path, body, waitMs) ?? null;
     if (!framed) return http();
     // Lifecycle endgame: a framed call is no HTTP request, so the node→go trace
     // (server.ts setupMiddleware) does not see it (ALMA_GO_BRIDGE_TRACE=1 only).

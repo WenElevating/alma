@@ -1,7 +1,8 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
-import { createSnapshotInGo, useGoSnapshot } from './go-snapshot';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { useGoCallFrame } from './go-call-frame';
+import { SNAPSHOT_WAIT_MS, createSnapshotInGo, useGoSnapshot } from './go-snapshot';
 
 async function fakeGo(status: number, answer: unknown) {
     let got: any;
@@ -59,6 +60,39 @@ describe('go-snapshot (turn begin S2)', () => {
             } finally {
                 await go.close();
             }
+        }
+    });
+
+    it("waits for a snapshot that outlasts the bridge's everyday wait, instead of taking it again", async () => {
+        // The frame is how the app asks (ALMA_GO_PREPARE_FRAMES): the wait it
+        // is given is what keeps Node from giving up on a large workspace's
+        // first snapshot and snapshotting it a second time beside Go's.
+        let waited: number | undefined;
+        useGoCallFrame((_path, _body, waitMs) => {
+            waited = waitMs;
+            return Promise.resolve({ status: 200, body: JSON.stringify({ snapshot: { id: 'abc', timestamp: 't', parentId: null } }) });
+        });
+        useGoSnapshot('http://127.0.0.1:9', 'sec'); // never asked: the frame answers
+        try {
+            expect(await createSnapshotInGo('/w', 'm')).toEqual({ id: 'abc' });
+            expect(waited).toBe(SNAPSHOT_WAIT_MS);
+            expect(SNAPSHOT_WAIT_MS).toBeGreaterThan(120_000);
+        } finally {
+            useGoCallFrame(null);
+        }
+    });
+
+    it('hands a frame that got no answer back to the caller, which snapshots itself', async () => {
+        // A bridge that closed under the call: the frame rejects, as a failed fetch would.
+        useGoCallFrame(() => Promise.reject(new Error('go_call /__alma_go/turn/snapshot: the bridge closed')));
+        useGoSnapshot('http://127.0.0.1:9', 'sec'); // never asked: the frame rejects first
+        try {
+            const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+            expect(await createSnapshotInGo('/w', 'm')).toBeUndefined();
+            expect(warn).toHaveBeenCalledWith('[GoSnapshot] bridge failed, snapshotting here:', expect.any(Error));
+            warn.mockRestore();
+        } finally {
+            useGoCallFrame(null);
         }
     });
 });

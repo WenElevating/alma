@@ -362,7 +362,7 @@ func (s *Server) idleBuild(ctx context.Context, in threads.IdleSend) (turnID str
 	// it is still the workspace before the reply.
 	// Snapshots are local-git based: remote and UNC/WSL2 9p workspaces skip
 	// them so starting an agent never blocks walking/hashing across 9p/SMB.
-	if p.WorkspacePath != nil && *p.WorkspacePath != "" && in.RowID != "" && p.WorkspaceHostID == nil {
+	if turnSnapshots() && p.WorkspacePath != nil && *p.WorkspacePath != "" && in.RowID != "" && p.WorkspaceHostID == nil {
 		if fswatch.IsUNCPath(*p.WorkspacePath) {
 			log.Printf("[Snapshot] Skipping pre-generation snapshot for UNC/network workspace %s", *p.WorkspacePath)
 		} else {
@@ -372,6 +372,13 @@ func (s *Server) idleBuild(ctx context.Context, in threads.IdleSend) (turnID str
 	foldTaken()
 	return p.TurnID, func() { tr.RunPrepared(p) }, nil, ""
 }
+
+// turnSnapshots says whether a turn snapshots its workspace before its reply
+// (prepareTurn's pre-generation snapshot). Off: a reply waited on it, and a
+// large workspace's first one walks, hashes and stores every file for
+// minutes. ALMA_TURN_SNAPSHOT=1 turns it back on, for Node's turns as well
+// (server.ts PRE_GENERATION_SNAPSHOTS).
+func turnSnapshots() bool { return os.Getenv("ALMA_TURN_SNAPSHOT") == "1" }
 
 // idleRequest is the request half of the idle build, Node's
 // prepareTurnRequest: the analyses, the prompt, the tools and the composed
