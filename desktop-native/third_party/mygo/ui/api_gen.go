@@ -5982,6 +5982,35 @@ func (_handle Element) ScrollbarStart() Element {
 	return wrapElement(_node.ScrollbarStart())
 }
 
+// ScrollbarThumbMax caps the length of a scroll container's scroll bar
+// thumbs at ratio of their track, above 0 and up to 1, so that a list
+// barely longer than its view doesn't show a thumb nearly as long as
+// itself: the thumb keeps its minimum length and moves along the whole
+// track. (alma patch)
+func (_handle Element) ScrollbarThumbMax(ratio float32) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.ScrollbarThumbMax(ratio))
+}
+
+// ScrollbarHugEdge puts a scroll container's vertical scroll bar 1 DIP from
+// the edge it runs along, its end edge, or its start edge with
+// ScrollbarStart, so that a list that leaves a strip there keeps its rows
+// clear of it. (alma patch)
+func (_handle Element) ScrollbarHugEdge() Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.ScrollbarHugEdge())
+}
+
 // Scrollbars controls the overlay indicators and their pointer hit targets on
 // this scroll container. They show on hover by default. With false, scrolling
 // by wheel, TrackScroll, keyboard focus and accessibility remains available.

@@ -454,6 +454,13 @@ type node struct {
 	// barStart puts the vertical scroll bar at the start edge, the left
 	// left to right (ScrollbarStart; alma patch).
 	barStart bool
+	// barThumbMax caps the length of e's scroll bar thumbs as a share of
+	// their track (ScrollbarThumbMax); 0 leaves them proportional (alma
+	// patch).
+	barThumbMax float32
+	// barHug puts e's end scroll bar 1 from its edge (ScrollbarHugEdge;
+	// alma patch).
+	barHug bool
 	// scrollBase is the offset of a List's content that its rows were
 	// placed at: placing moves them by how far the offset moved since.
 	scrollBase float64
@@ -880,6 +887,19 @@ func (e *node) ScrollbarInsets(v ...float32) *node { e.barInset = edges(v); retu
 // start edge, the left left to right, where a list at the window's left
 // edge keeps the bar off the buttons at its rows' ends. (alma patch)
 func (e *node) ScrollbarStart() *node { e.barStart = true; return e }
+
+// ScrollbarThumbMax caps the length of a scroll container's scroll bar
+// thumbs at ratio of their track, above 0 and up to 1, so that a list
+// barely longer than its view doesn't show a thumb nearly as long as
+// itself: the thumb keeps its minimum length and moves along the whole
+// track. (alma patch)
+func (e *node) ScrollbarThumbMax(ratio float32) *node { e.barThumbMax = ratio; return e }
+
+// ScrollbarHugEdge puts a scroll container's vertical scroll bar 1 DIP from
+// the edge it runs along, its end edge, or its start edge with
+// ScrollbarStart, so that a list that leaves a strip there keeps its rows
+// clear of it. (alma patch)
+func (e *node) ScrollbarHugEdge() *node { e.barHug = true; return e }
 
 // Scrollbars controls the overlay indicators and their pointer hit targets on
 // this scroll container. They show on hover by default. With false, scrolling

@@ -52,7 +52,7 @@ func (s Scrollbar) along() (pos, track float32) {
 // horizontal bar, else its Y, and how long it is.
 func (s Scrollbar) Thumb() (start, length float32) {
 	pos, track := s.along()
-	t := scrollThumb(pos, track, s.View, max(s.Content, s.View), s.Offset)
+	t := scrollThumb(pos, track, s.View, max(s.Content, s.View), s.Offset, 0)
 	return t.Y, t.H
 }
 

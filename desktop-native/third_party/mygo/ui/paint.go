@@ -1311,7 +1311,7 @@ func (p *Painter) scrollbars(e *node) {
 		x = rescale(x, e.contentW-float64(e.w), w-float64(e.w))
 		y = rescale(y, e.contentH-float64(e.h), h-float64(e.h))
 	}
-	g := scrollBars(Rect{e.x, e.y, e.w, e.h}, e.barInset, float32(w), float32(h), float32(x), float32(y), e.flags, theme.scrollbarWidth(), e.rtl(), e.barStart, gutter)
+	g := scrollBars(Rect{e.x, e.y, e.w, e.h}, e.barInset, float32(w), float32(h), float32(x), float32(y), e.flags, theme.scrollbarWidth(), e.rtl(), e.barStart, gutter, e.barThumbMax, e.barHug)
 	if bp := theme.ScrollbarPainter; bp != nil {
 		// alma patch: the app paints the bar from its parts.
 		px, py := st.local(rt.pointerX, rt.pointerY)
@@ -1433,9 +1433,14 @@ type scrollGeometry struct {
 //
 // start (ScrollbarStart) puts the vertical bar on the left too.
 //
+// thumbMax, above 0, caps the length of the overlay thumbs at that share
+// of their track (ScrollbarThumbMax; alma patch).
+//
+// hug (ScrollbarHugEdge) puts the end bar 1 from its edge too (alma patch).
+//
 // With a gutter (Theme.ScrollbarGutter), the bars are classic ones
 // (classicBars). (alma patch)
-func scrollBars(box Rect, inset [4]float32, w, h, x, y float32, flags uint32, width float32, rtl, start bool, gutter float32) scrollGeometry {
+func scrollBars(box Rect, inset [4]float32, w, h, x, y float32, flags uint32, width float32, rtl, start bool, gutter, thumbMax float32, hug bool) scrollGeometry {
 	var g scrollGeometry
 	g.vertical = flags&flagScrollY != 0 && h > box.H+0.5
 	g.horizontal = flags&flagScrollX != 0 && w > box.W+0.5
@@ -1451,9 +1456,14 @@ func scrollBars(box Rect, inset [4]float32, w, h, x, y float32, flags uint32, wi
 	if g.vertical {
 		track := max(box.H-top-bottom-corner, 0)
 		g.vTrack = Rect{box.X + box.W - right - width - 6, box.Y + top, width + 6, track}
-		t := scrollThumb(box.Y+top, track, box.H, h, y)
+		t := scrollThumb(box.Y+top, track, box.H, h, y, thumbMax)
 		g.v = Rect{box.X + box.W - right - width - 3, t.Y, width, t.H}
 		g.vTravel = track - 4 - t.H
+		if hug {
+			// An end bar that hugs its edge sits 1 from it, inside the strip
+			// a list leaves there (sbBarGutter; alma patch).
+			g.v.X = box.X + box.W - right - width - 1
+		}
 		if rtl || start {
 			g.vTrack.X = box.X + left
 			g.v.X = box.X + left + 3
@@ -1467,7 +1477,7 @@ func scrollBars(box Rect, inset [4]float32, w, h, x, y float32, flags uint32, wi
 	if g.horizontal {
 		track := max(box.W-left-right-corner, 0)
 		g.hTrack = Rect{box.X + left, box.Y + box.H - bottom - width - 6, track, width + 6}
-		t := scrollThumb(box.X+left, track, box.W, w, x)
+		t := scrollThumb(box.X+left, track, box.W, w, x, thumbMax)
 		g.h = Rect{t.Y, box.Y + box.H - bottom - width - 3, t.H, width}
 		g.hTravel = track - 4 - t.H
 		if rtl {
@@ -1524,10 +1534,14 @@ func (g *scrollGeometry) classicBars(box Rect, inset [4]float32, w, h, x, y, gut
 
 // scrollThumb returns the thumb's position (Y) and length (H) along a
 // track starting at pos, track long, for a view of content of size content
-// scrolled by offset.
-func scrollThumb(pos, track, view, content, offset float32) Rect {
+// scrolled by offset. thumbMax, above 0, caps the thumb's length at that
+// share of the track, its minimum length kept (alma patch).
+func scrollThumb(pos, track, view, content, offset, thumbMax float32) Rect {
 	inner := track - 4
 	thumb := min(max(inner*view/content, 24), inner)
+	if thumbMax > 0 {
+		thumb = min(thumb, max(inner*thumbMax, 24))
+	}
 	travel := inner - thumb
 	at := float32(0)
 	if content > view {

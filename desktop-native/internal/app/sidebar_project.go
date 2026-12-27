@@ -27,7 +27,7 @@ const (
 	sbRecentLimit  = 5 // PROJECT_RECENT_THREAD_LIMIT, ui.projectRecentLimit's default
 	sbProjStrip    = 29.75
 	sbProjCountW   = 39.25 // the trailing slot: the two hover buttons
-	sbProjBarRoom  = 8.125 // sbBarGutter: the list column's px, where the start bar runs
+	sbProjBarRoom  = 8.125 // sbBarGutter: the list column's px, where the end bar runs
 	sbProjChevDur  = 250 * time.Millisecond
 	sbPinChevDur   = 200 * time.Millisecond
 	sbProjTitleFs  = 12.5 // Magpie's .nav-sub
@@ -1131,11 +1131,11 @@ func (a *App) sbProjectCard(c *ui.Context, p *theme.Palette, op float32) {
 					if idx := i - lead; idx < len(s.projItems) {
 						a.sbProjItemView(c, p, &s.projItems[idx])
 					}
-				}).Grow(1).TrackScroll(&s.mo.projScroll).ScrollbarStart(). // sbBarAtLeft; pr-1 -mr-0.5: the scrollbar's gutter (1.625 at the end)
+				}).Grow(1).TrackScroll(&s.mo.projScroll).ScrollbarThumbMax(sbThumbMax).ScrollbarHugEdge(). // sbBarAtRight; pr-1 -mr-0.5: the scrollbar's gutter (1.625 at the end)
 					// pt-1 -mt-1 pb-1 -mb-1: the scroller reaches 3.25 above the
 					// rows (the header's mb takes it back) and pads its content
 					// by 3.25 at both ends.
-					Padding(3.25, 0, w3TreeListPad(3.25), sbProjBarRoom).Margin(0, w3Num(0, 1.625), 3.25, -sbProjBarRoom)) // sbBarGutter
+					Padding(3.25, sbProjBarRoom, w3TreeListPad(3.25), 0).Margin(0, w3Num(0, 1.625)-sbProjBarRoom, 3.25, 0)) // sbBarGutter
 				s.glideIn = nil
 				g.end(list)
 				sbScrollFades(c, p, &s.mo.projScroll, sbProjFadeH, 0.8, sbProjFadeDur)

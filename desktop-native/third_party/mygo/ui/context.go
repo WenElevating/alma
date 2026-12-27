@@ -715,6 +715,10 @@ type state struct {
 	barWidth float32
 	// barStart is the element's ScrollbarStart (alma patch).
 	barStart bool
+	// barThumbMax is the element's ScrollbarThumbMax (alma patch).
+	barThumbMax float32
+	// barHug is the element's ScrollbarHugEdge (alma patch).
+	barHug bool
 	// barGutter is the strip its classic bars take (barGutter; alma patch).
 	barGutter float32
 	// barsShown reports whether the last frame painted the element's

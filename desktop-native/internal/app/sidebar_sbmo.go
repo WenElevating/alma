@@ -363,14 +363,14 @@ func (a *App) sbmoProjSticky(c *ui.Context, p *theme.Palette) {
 	if g == nil {
 		return
 	}
-	// Align with the list's content inset (past the left scrollbar gutter
-	// sbProjBarRoom) so the header never shifts left when it pins, and clip
-	// at the list's top edge so stickyPush slides it cleanly out above the
-	// next approaching header instead of covering it.
+	// Align with the list's content inset, short of the right scrollbar
+	// gutter (sbProjBarRoom) so the pinned header never runs under the bar,
+	// and clip at the list's top edge so stickyPush slides it cleanly out
+	// above the next approaching header instead of covering it.
 	fold := s.projRevealed[g.id] && !s.projCollapsed[g.id]
 	ui.Box(c.Key("sbmoStickyClip")).Absolute().
 		Top(x.listB.Y - o.Y).
-		Left(x.listB.X - o.X + sbProjBarRoom).
+		Left(x.listB.X - o.X).
 		Width(x.listB.W - sbProjBarRoom).
 		Clip().Children(func() {
 		col := ui.Column(c.Key("sbmoSticky")).Margin(-x.stickyPush, 0, 0, 0).Padding(0, 0, 3.25, 0)

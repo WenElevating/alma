@@ -108,7 +108,7 @@ func (a *App) threadListView(c *ui.Context, p *theme.Palette, collapsed bool) {
 		})
 		return
 	case len(vis) == 0 && (pers || (!collapsed && (a.sbBotsShown() || a.hdsMergeShows()))):
-		ui.Scroll(c.Key("sb-simple-empty")).Grow(1).ScrollbarStart().Children(func() {
+		ui.Scroll(c.Key("sb-simple-empty")).Grow(1).ScrollbarThumbMax(sbThumbMax).ScrollbarHugEdge().Children(func() {
 			ui.Column(c).Padding(6.5).Children(func() {
 				if pers {
 					a.sbPersonalCard(c, p)
@@ -327,7 +327,7 @@ func (a *App) threadListView(c *ui.Context, p *theme.Palette, collapsed bool) {
 				}
 				a.threadRow(c, p, t, collapsed)
 			})
-		}).Grow(1).TrackScroll(&mo.simpleScroll).ScrollbarStart() // sbBarAtLeft
+		}).Grow(1).TrackScroll(&mo.simpleScroll).ScrollbarThumbMax(sbThumbMax).ScrollbarHugEdge() // sbBarAtRight
 		sbBarGutter(list, 6.5) // the Column's p-2 holds the bar
 		a.sb.glideIn = nil
 		if !collapsed {
@@ -732,15 +732,20 @@ func sbCardShadow(card ui.Element, p *theme.Palette) {
 	card.Shadow(0, 1, 2, 0, ui.RGBA(15, 23, 42, 0.04)).Shadow(0, 6, 16, -8, ui.RGBA(15, 23, 42, 0.07))
 }
 
-// sbBarAtLeft: the sidebar's thread lists keep their scroll bar at their
-// left, the window's edge, so it no longer sits over the time, the badges
-// and the × at the rows' ends (Discord: Been).
+// sbBarAtRight: the sidebar's thread lists keep their scroll bar at their
+// right, 1 from the window's edge, in the strip the rows leave there, and
+// cap its thumb at sbThumbMax of the track: a list barely longer than its
+// view no longer shows a bar nearly as tall as itself. The card's resize
+// handle (sbResizeHandle) lies over the outer part of the strip and, being
+// on top, takes the pointer there.
 
-// sbBarGutter moves a list's left edge room out, into the padding its
-// parent leaves, and pads its rows back by as much: the rows stay where
-// they were and the start bar (1 from the edge, 4 wide) runs in
-// the strip beside them. Without it the bar lay over the rows' first
-// letters and the hovered row's highlight (Discord: zevin_zh).
+// sbThumbMax is the longest a sidebar list's scroll bar thumb is, as a
+// share of its track.
+const sbThumbMax = 1.0 / 3.0
+
+// sbBarGutter moves a list's right edge room out, into the padding its
+// parent leaves, and pads its rows back by as much: the rows stay where they
+// were and the bar runs in the strip beside them, at the edge.
 func sbBarGutter(list ui.Element, room float32) {
-	list.MarginStart(-room).PaddingStart(room)
+	list.MarginEnd(-room).PaddingEnd(room)
 }

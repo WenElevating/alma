@@ -203,7 +203,7 @@ func (rt *engine) barOnTop(chain []uint64) []uint64 {
 		x, y := s.local(rt.pointerX, rt.pointerY)
 		x += s.x
 		y += s.y
-		g := scrollBars(Rect{s.x, s.y, s.w, s.h}, s.barInset, float32(s.contentW), float32(s.contentH), float32(s.scrollX), float32(s.scrollY), s.flags, s.barWidth, s.rtl, s.barStart, s.barGutter)
+		g := scrollBars(Rect{s.x, s.y, s.w, s.h}, s.barInset, float32(s.contentW), float32(s.contentH), float32(s.scrollX), float32(s.scrollY), s.flags, s.barWidth, s.rtl, s.barStart, s.barGutter, s.barThumbMax, s.barHug)
 		if onBarLane(g, s.rtl, x, y) {
 			return chain[:copy(chain, chain[i:])]
 		}
@@ -844,7 +844,7 @@ func dragTo(from float64, moved, travel float32, reach, now float64) float64 {
 // content's size as the drag started.
 func (d *scrollDrag) bars(width float32) scrollGeometry {
 	s := d.st
-	return scrollBars(Rect{s.x, s.y, s.w, s.h}, s.barInset, float32(d.contentW), float32(d.contentH), float32(s.scrollX), float32(s.scrollY), s.flags, width, s.rtl, s.barStart, s.barGutter)
+	return scrollBars(Rect{s.x, s.y, s.w, s.h}, s.barInset, float32(d.contentW), float32(d.contentH), float32(s.scrollX), float32(s.scrollY), s.flags, width, s.rtl, s.barStart, s.barGutter, s.barThumbMax, s.barHug)
 }
 
 // scrollBy scrolls a container by dx, dy within its content, and reports
@@ -1881,7 +1881,7 @@ func (rt *engine) scrollbarPress(chain []uint64, x, y float32) bool {
 		lx, ly := s.local(x, y)
 		lx += s.x
 		ly += s.y
-		g := scrollBars(Rect{s.x, s.y, s.w, s.h}, s.barInset, float32(s.contentW), float32(s.contentH), float32(s.scrollX), float32(s.scrollY), s.flags, s.barWidth, s.rtl, s.barStart, s.barGutter)
+		g := scrollBars(Rect{s.x, s.y, s.w, s.h}, s.barInset, float32(s.contentW), float32(s.contentH), float32(s.scrollX), float32(s.scrollY), s.flags, s.barWidth, s.rtl, s.barStart, s.barGutter, s.barThumbMax, s.barHug)
 		d := &rt.scrollDrag
 		s.wheel = nil
 		if s.barGutter > 0 && rt.classicPress(s, g, lx, ly) {
@@ -2047,7 +2047,7 @@ func (rt *engine) repeatBarHold(now time.Time) {
 	}
 	s := h.st
 	if !h.arrow {
-		g := scrollBars(Rect{s.x, s.y, s.w, s.h}, s.barInset, float32(s.contentW), float32(s.contentH), float32(s.scrollX), float32(s.scrollY), s.flags, s.barWidth, s.rtl, s.barStart, s.barGutter)
+		g := scrollBars(Rect{s.x, s.y, s.w, s.h}, s.barInset, float32(s.contentW), float32(s.contentH), float32(s.scrollX), float32(s.scrollY), s.flags, s.barWidth, s.rtl, s.barStart, s.barGutter, s.barThumbMax, s.barHug)
 		lx, ly := s.local(rt.pointerX, rt.pointerY)
 		lx += s.x
 		ly += s.y
