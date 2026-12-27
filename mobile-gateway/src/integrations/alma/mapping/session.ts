@@ -192,13 +192,13 @@ const presetNames: Record<string, string> = {
     auto: '自动审查 EXP',
 };
 
-/** Only expose presets confirmed for this exact DSH session. */
+/** The Agent owns membership and order. This table only translates familiar names. */
 export function toPermissionCatalog(values: unknown = []): PermissionCatalog {
-    const supported = Array.isArray(values) ? values : [];
+    const supported = new Set<unknown>(Array.isArray(values) ? values : []);
     return {
-        options: Object.entries(presetNames)
-            .filter(([key]) => supported.includes(key))
-            .map(([value, name]) => ({ value, name })),
+        options: [...supported]
+            .filter((value): value is string => typeof value === 'string' && value !== 'custom' && /^[\w.-]{1,96}$/u.test(value))
+            .map(value => ({ value, name: Object.hasOwn(presetNames, value) ? presetNames[value]! : value })),
     };
 }
 

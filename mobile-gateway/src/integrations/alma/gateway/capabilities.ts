@@ -21,9 +21,7 @@ export const ALMA_UNAVAILABLE_CAPABILITIES: readonly string[] = [
     // 目录推送：没有 directory 端口，手机回退到列表轮询。
     'session-directory-stream',
     'session-directory-v2',
-    // 工作区管理：M1 只读工作区列表，不提供浏览/创建/桌面选择器。
-    'workspace-browse',
-    'workspace-create',
+    // Folder selection is on the phone. Never open a picker on the desktop.
     'workspace-pick',
     // 计划模式暂不可用。权限预设按会话从 ACP 读取。
     'plan-mode',

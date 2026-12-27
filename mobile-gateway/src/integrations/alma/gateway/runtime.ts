@@ -62,6 +62,11 @@ export class AlmaRuntime {
     #started = false;
     #closed = false;
     readonly #messages = new Set<(thread: string, id: string) => void>();
+    readonly #output = new Set<(thread: string, kind: 'text-delta' | 'reasoning-delta') => void>();
+    onOutput(listener: (thread: string, kind: 'text-delta' | 'reasoning-delta') => void): () => void {
+        this.#output.add(listener);
+        return () => this.#output.delete(listener);
+    }
     readonly #reconnected = new Set<() => void>();
     readonly #opening = new Map<string, AlmaWsFrame[]>();
     readonly #rows = new Map<string, Promise<AlmaThread | null>>();
@@ -340,12 +345,34 @@ export class AlmaRuntime {
                 if (log !== undefined) log.applyMessageUpdated(message);
                 return;
             }
+            case 'agent_preview': {
+                const log = this.#logs.get(id);
+                if (!log || !data) return;
+                const { attemptId, kind, index, text } = data;
+                if (typeof attemptId !== 'string' || !attemptId || attemptId.length > 128) return;
+                if (kind === 'reset') return log.resetPreview(attemptId);
+                if (
+                    (kind !== 'text-delta' && kind !== 'reasoning-delta') ||
+                    typeof text !== 'string' ||
+                    !text ||
+                    typeof index !== 'number' ||
+                    !Number.isSafeInteger(index) ||
+                    index < 0
+                )
+                    return;
+                if (log.pushEphemeral({ type: 'chunk', attemptId, chunk: { type: kind, index, text } }, true) && !replaying) {
+                    for (const listener of this.#output) listener(id, kind);
+                }
+                return;
+            }
             case 'message_delta': {
                 const data = frame.data as Record<string, unknown> | undefined;
                 const threadId = typeof data?.threadId === 'string' ? data.threadId : '';
                 const log = this.#logs.get(threadId);
                 if (log === undefined) return;
-                for (const delta of deltaFrames(data)) log.pushEphemeral(delta);
+                for (const delta of deltaFrames(data)) {
+                    if (log.pushEphemeral(delta) && !replaying) for (const listener of this.#output) listener(threadId, delta.chunk.type);
+                }
                 return;
             }
             case 'thread_generating': {

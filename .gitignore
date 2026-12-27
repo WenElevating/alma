@@ -32,6 +32,9 @@ out
 
 .beads/
 
+# Agent loop state (run logs, screenshots, QA snapshots)
+/.omx/
+
 # Postmortem check artifacts
 .postmortem-issues.json
 claude-output.log
@@ -67,7 +70,6 @@ bin/dsh-acp-control.mjs
 bin/dsh-acp.patch.yml
 bin/dsh-review.patch.yml
 /build/lab/
-/.omx/state/gateway-transfer/
 bin/alma-computer-use-mcp.mjs
 .verify-shots/
 

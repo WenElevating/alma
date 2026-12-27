@@ -174,7 +174,7 @@ async function bundle(app: CoreApplication, context: AuthenticatedDeviceContext 
 export const MOBILE_API: Readonly<Record<string, MobileApiEntry>> = {
     hello: {
         access: 'device',
-        handler(app, _rc, request) {
+        handler(app, rc, request) {
             const versions = object(request).supported_protocols;
             if (!Array.isArray(versions)) return fail('INVALID_REQUEST');
             const supported = versions.map(v => {
@@ -185,7 +185,7 @@ export const MOBILE_API: Readonly<Record<string, MobileApiEntry>> = {
             const negotiated = negotiate(supported);
             // 工作区管理能力由宿主端口决定：端口缺席或选择器不是 native 时对应位不下发，
             // 手机据此隐藏入口，而不是发一条必然失败的请求。
-            const workspaceCaps = new Set(app.workspaces.capabilities());
+            const workspaceCaps = new Set(app.workspaces.capabilities(rc.device));
             const negotiatedCaps = capabilitiesFor(negotiated.minor);
             const caps = negotiatedCaps.filter(cap => {
                 if (app.unavailableCapabilities?.includes(cap) === true) return false;

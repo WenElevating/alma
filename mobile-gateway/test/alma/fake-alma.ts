@@ -67,6 +67,11 @@ export interface FakeQuestion {
 
 /** 假 Alma 的初始状态。 */
 export interface FakeAlmaState {
+    defaultPermission?: string;
+    permissionOptions?: string[];
+    defaultAgentModel?: string;
+    defaultsUnavailable?: boolean;
+    defaultsDelayMs?: number;
     workspaces: FakeWorkspace[];
     threads: FakeThread[];
     models: Array<{ providerId: string; providerType: string; id: string; [key: string]: unknown }>;
@@ -272,6 +277,13 @@ export async function startFakeAlma(initial?: Partial<FakeAlmaState>): Promise<F
             );
             return;
         }
+        const titleMatch = /^\/api\/threads\/([^/]+)\/regenerate-title$/.exec(path);
+        if (method === 'POST' && titleMatch) {
+            const thread = state.threads.find(item => item.id === titleMatch[1])!;
+            thread.title = '自动生成的标题';
+            sendJson(response, 200, { title: thread.title });
+            return;
+        }
         const threadMatch = /^\/api\/threads\/([^/]+)$/.exec(path);
         if (threadMatch !== null) {
             const id = decodeURIComponent(threadMatch[1]!);
@@ -335,8 +347,19 @@ export async function startFakeAlma(initial?: Partial<FakeAlmaState>): Promise<F
             return;
         }
         if (method === 'GET' && path === '/api/agent-catalog') {
+            if (state.defaultsDelayMs) await new Promise(resolve => setTimeout(resolve, state.defaultsDelayMs));
+            const agent = state.models.find(row => row.providerType === 'acp');
             sendJson(response, 200, {
                 version: 1,
+                defaults:
+                    agent && !state.defaultsUnavailable
+                        ? {
+                              providerId: agent.providerId,
+                              model: state.defaultAgentModel ?? agent.id,
+                              permissionPreset: state.defaultPermission ?? 'workspace-write',
+                              options: state.permissionOptions ?? ['read-only', 'workspace-write'],
+                          }
+                        : null,
                 agents: state.models.filter(row => row.providerType === 'acp').map(row => ({ providerId: row.providerId, model: row.id, dsh: true })),
             });
             return;
@@ -345,8 +368,8 @@ export async function startFakeAlma(initial?: Partial<FakeAlmaState>): Promise<F
         if (settingsMatch) {
             const row = state.threads.find(item => item.id === settingsMatch[1])!;
             const body = method === 'PUT' ? await readBody(request) : {};
-            row.metadata.agentPermission = body.permissionPreset ?? row.metadata.agentPermission ?? 'workspace-write';
-            row.metadata.agentOptions = ['read-only', 'workspace-write'];
+            row.metadata.agentPermission = body.permissionPreset ?? row.metadata.agentPermission ?? state.defaultPermission ?? 'workspace-write';
+            row.metadata.agentOptions = state.permissionOptions ?? ['read-only', 'workspace-write'];
             row.metadata.agentEfforts = ['low', 'high'];
             row.metadata.agentEffort = body.reasoningEffort ?? 'low';
             sendJson(response, 200, {

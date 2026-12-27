@@ -275,6 +275,27 @@ test('message_updated 以 replace 区间追加并去重', () => {
     assert.ok(surfaceOp.endSeq < appended[0]!.event.seq);
 });
 
+test('first part carries real text before text_append and never exposes tools', () => {
+    const frames = deltaFrames({
+        messageId: 'm',
+        deltas: [
+            { type: 'part_add', partIndex: 1, part: { type: 'reasoning', text: '准备' } },
+            { type: 'part_add', partIndex: 2, part: { type: 'text', text: '首字' } },
+            { type: 'part_add', partIndex: 3, part: { type: 'tool-Read', text: 'secret' } },
+            { type: 'text_append', partIndex: 3, partType: 'tool-Read', text: 'secret' },
+            { type: 'text_append', partIndex: 2, partType: 'text', text: '后续' },
+        ],
+    });
+    assert.deepEqual(
+        frames.map(f => f.chunk),
+        [
+            { type: 'reasoning-delta', index: 1, text: '准备' },
+            { type: 'text-delta', index: 2, text: '首字' },
+            { type: 'text-delta', index: 2, text: '后续' },
+        ]
+    );
+});
+
 test('message_delta 只翻译文本/思考增量', () => {
     const frames = deltaFrames({
         messageId: 'a-1',

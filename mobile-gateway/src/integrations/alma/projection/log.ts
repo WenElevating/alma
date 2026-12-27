@@ -24,6 +24,7 @@ import { compactionRecord, failureRecord, projectMessage, titleRecord, todoRecor
 
 /** follow 打开时随基线带出的最近记录条数。 */
 const SNAPSHOT_WINDOW = 200;
+type PreviewFrame = AlmaDeltaFrame | { type: 'end'; attemptId: string };
 
 /** 单条消息在日志里的位置与内容指纹。 */
 interface MessageRange {
@@ -56,7 +57,9 @@ export class SessionLog {
     /** 等待新记录或临时帧的 follow 唤醒器。 */
     readonly #waiters: (() => void)[] = [];
     /** 尚未被 follow 取走的临时流帧。 */
-    readonly #listeners = new Set<AlmaDeltaFrame[]>();
+    readonly #listeners = new Set<PreviewFrame[]>();
+    #preview?: { id: string; text: string; reasoning: string };
+    #nativeStream = false;
     readonly generation = randomUUID();
     readonly #options: SessionLogOptions;
     #invalid = false;
@@ -228,6 +231,7 @@ export class SessionLog {
      * @param message - 已解析的消息行。
      */
     applyMessageAdded(message: AlmaMessageRow): void {
+        this.#settlePreview(message);
         if (this.#ranges.has(message.messageId)) {
             this.applyMessageUpdated(message);
             return;
@@ -244,6 +248,7 @@ export class SessionLog {
      * @param message - 已解析的消息行。
      */
     applyMessageUpdated(message: AlmaMessageRow): void {
+        this.#settlePreview(message);
         const projected = projectMessage(message);
         if (projected.records.length === 0) return;
         const fingerprint = fingerprintOf(projected.records);
@@ -283,6 +288,8 @@ export class SessionLog {
      * @returns 实际追加了 `turn/end` 返回 true。
      */
     endTurn(kind: 'completed' | 'failed' | 'interrupted', time: number): boolean {
+        this.#preview = undefined;
+        this.#nativeStream = false;
         if (!this.#openTurn) return false;
         this.#openTurn = false;
         this.#turnStartSeq = null;
@@ -346,20 +353,42 @@ export class SessionLog {
         return appended!;
     }
 
-    /**
-     * 推入一帧临时流（`message_delta` 翻译结果），不占 seq。
-     *
-     * 临时帧只在内存里排队；follow 消费后即丢弃，断线重连不补发。
-     *
-     * @param frame - `projectAssistantFrame` 可识别的帧。
-     */
-    pushEphemeral(frame: AlmaDeltaFrame): void {
+    /** Keep a bounded snapshot until Alma commits the corresponding answer. */
+    #settlePreview(message: AlmaMessageRow) {
+        if (this.#preview && message.role === 'assistant' && message.parts.some(p => (p.type === 'text' || p.type === 'reasoning') && p.text))
+            this.#preview = undefined;
+    }
+
+    /** A failed or retried attempt must not be concatenated with its replacement. */
+    resetPreview(attemptId: string) {
+        if (this.#preview?.id !== attemptId) return;
+        this.#preview = undefined;
+        this.#publish({ type: 'end', attemptId });
+    }
+
+    /** Native ACP repeats the whole committed block as message_delta. Only project it when no live stream was received. */
+    pushEphemeral(frame: AlmaDeltaFrame, native = false): boolean {
+        if (!native && this.#nativeStream) return false;
+        if (Buffer.byteLength(frame.chunk.text) > 4096) return false;
+        if (native) {
+            if (!this.#openTurn) return false;
+            this.#nativeStream = true;
+            if (this.#preview && this.#preview.id !== frame.attemptId) this.resetPreview(this.#preview.id);
+            const preview = (this.#preview ??= { id: frame.attemptId, text: '', reasoning: '' });
+            if (frame.chunk.type === 'text-delta') preview.text = (preview.text + frame.chunk.text).slice(-16384);
+            else preview.reasoning = (preview.reasoning + frame.chunk.text).slice(-400);
+        }
+        this.#publish(frame);
+        return true;
+    }
+
+    #publish(frame: PreviewFrame): void {
         // Each subscriber may lag independently. Bound temporary text to 64 x 4 KiB.
-        if (Buffer.byteLength(frame.chunk.text) > 4096) return;
         for (const queue of this.#listeners) {
             const last = queue.at(-1);
             if (
-                last &&
+                last?.type === 'chunk' &&
+                frame.type === 'chunk' &&
                 last.attemptId === frame.attemptId &&
                 last.chunk.index === frame.chunk.index &&
                 last.chunk.type === frame.chunk.type &&
@@ -368,7 +397,7 @@ export class SessionLog {
                 last.chunk.text += frame.chunk.text;
             } else {
                 if (queue.length >= 64) queue.shift();
-                queue.push({ ...frame, chunk: { ...frame.chunk } });
+                queue.push(frame.type === 'end' ? frame : { ...frame, chunk: { ...frame.chunk } });
             }
         }
         const waiters = this.#waiters.splice(0);
@@ -402,7 +431,7 @@ export class SessionLog {
     async *follow(signal: AbortSignal): AsyncIterable<RawFollowFrame> {
         const total = this.lastSeq;
         const slice = this.records.slice(Math.max(0, this.records.length - SNAPSHOT_WINDOW));
-        const queue: AlmaDeltaFrame[] = [];
+        const queue: PreviewFrame[] = [];
         this.#listeners.add(queue);
         let consumedSeq = total;
         const onAbort = (): void => {
@@ -416,6 +445,19 @@ export class SessionLog {
                 type: 'snapshot',
                 cursor: total,
                 records: slice,
+                ...(this.#preview
+                    ? {
+                          assistantStream: {
+                              activeAttempt: {
+                                  attemptId: this.#preview.id,
+                                  stream: [
+                                      { type: 'text-chunks', texts: [this.#preview.text] },
+                                      { type: 'reasoning-chunks', texts: [this.#preview.reasoning] },
+                                  ],
+                              },
+                          },
+                      }
+                    : {}),
                 hasMore: slice.length < this.records.length || this.#offset > 0 || this.#spill.length > 0 || this.#pages.length > 0,
             };
             while (!signal.aborted) {

@@ -1,7 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
-import { protectNativeInput, runNativeTurn, agentMode, installAgentSession, nativeTurn, setPermission, permissionState } from './agent-context';
+import { protectNativeInput, runNativeTurn, agentMode, installAgentSession, nativeTurn, setPermission, permissionState, agentPreview } from './agent-context';
 
 describe('managed ACP session', () => {
+    it('accepts only bounded text belonging to this live DSH session and omits other data', () => {
+        const frame = { sessionId: 's', attemptId: 'a', kind: 'text-delta', index: 0, text: 'first', extra: 'no' };
+        expect(agentPreview(frame, 's')).toEqual({ attemptId: 'a', kind: 'text-delta', index: 0, text: 'first' });
+        expect(agentPreview(frame, 'another')).toBeUndefined();
+        expect(agentPreview({ ...frame, kind: 'tool-call-delta' }, 's')).toBeUndefined();
+        expect(agentPreview({ ...frame, text: 'x'.repeat(65536) }, 's')).toBeUndefined();
+        expect(agentPreview({ ...frame, kind: 'reset' }, 's')).toEqual({ attemptId: 'a', kind: 'reset' });
+    });
     it('does not change an existing conversation', () => {
         expect(agentMode({})).toBeUndefined();
         expect(agentMode({ agentContextMode: 'alma' })).toBe('alma');

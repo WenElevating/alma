@@ -386,6 +386,7 @@ import { isCodexAcpCommand, readCodexCatalog, withCodexCatalog } from './codex-m
 import { acpMappedModelIds, resolveAcpProxyModel } from './acp-proxy-model';
 import { acpReplayBudgetBytes, acpReplayBudgetTokens, boundAcpReplayMessages } from './acp-replay-budget';
 import { agentMode, runNativeTurn, setPermission, permissionState, type AgentBinding } from './agent-context';
+import { DshDefaults, selectDshDefault } from './dsh-defaults';
 import { findThoughtLevelConfigOption, resolveAcpEffortValue } from './acp-session-model';
 import { extractTrailingAcpNotices, setAcpPendingNotices } from './acp-system-prompt';
 import type { LanguageModelV3 } from '@ai-sdk/provider';
@@ -5272,6 +5273,9 @@ export class APIServer {
      * This is needed for ACP providers where tool execution happens internally.
      */
     private setupACPToolCallUpdateHandler(): void {
+        acpSessionManager.onAgentPreview = (threadId, preview) => {
+            this.broadcastThreadSync('agent_preview', { threadId, ...preview });
+        };
         acpSessionManager.setToolExecutionResultCallback((result: ACPToolExecutionResult) => {
             this.handleACPToolExecutionResult(result);
         });
@@ -6235,7 +6239,12 @@ export class APIServer {
         this.app.get('/api/threads/:id/scheduled-send', this.getScheduledSendApi.bind(this));
         this.app.put('/api/threads/:id/scheduled-send', this.setScheduledSendApi.bind(this));
         this.app.delete('/api/threads/:id/scheduled-send', this.clearScheduledSendApi.bind(this));
-        this.app.get('/api/agent-catalog', (_req, res) => res.json({ version: 1, agents: this.agentCatalog() }));
+        this.app.get('/api/agent-catalog', async (req, res) => {
+            const agents = this.agentCatalog();
+            if (req.query.defaults !== '1') return res.json({ version: 1, agents });
+            const defaults = await this.newDshDefaults(agents).catch(() => null);
+            return res.json({ version: 1, agents, defaults });
+        });
         this.app.get('/api/threads/:id/agent-settings', this.agentSettings.bind(this));
         this.app.put('/api/threads/:id/agent-settings', this.agentSettings.bind(this));
         this.app.post('/api/threads', this.createThread.bind(this));
@@ -16738,6 +16747,25 @@ Write it in the same language as the user's message (or the agent's reply if the
                     }))
             )
             .sort((a, b) => Number(b.dsh) - Number(a.dsh));
+    }
+
+    private readonly dshDefaults = new DshDefaults();
+
+    /** Probe the installed provider with its real launch arguments. Never install software or create a thread on connect. */
+    private async newDshDefaults(agents: ReturnType<typeof this.agentCatalog>) {
+        const preferred = parseStoredSettings(databaseService.getSettings()).chat?.defaultModel;
+        const agent = agents.find(a => a.dsh && a.providerId + ':' + a.model === preferred) ?? agents.find(a => a.dsh);
+        if (!agent) return null;
+        const provider = databaseService.getProviderByIdFromDatabaseOnly(agent.providerId);
+        if (!provider?.enabled || !provider.acpCommand || !isDshCommand(provider.acpCommand)) return null;
+        if (resolveAcpLaunch(provider.acpCommand, provider.acpArgs ?? []).launcher !== 'local') return null;
+        const config = await this.buildAcpSessionConfig(provider, agent.model, undefined, undefined, 'native');
+        const profile = await this.dshDefaults.read(config);
+        return selectDshDefault(
+            agents.filter(a => a.providerId === agent.providerId),
+            preferred,
+            profile
+        );
     }
 
     private readonly configuringAgents = new Set<string>();
@@ -37743,6 +37771,7 @@ ${memoryList}`;
         ]);
     }
     async stop(): Promise<void> {
+        this.dshDefaults.close();
         this.genMirrorSampler.flush();
         // The turns this quit cuts off: their finalizers clear isGenerating as
         // they wind down, and it is set back for them before the database

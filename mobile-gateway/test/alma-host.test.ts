@@ -85,7 +85,10 @@ async function eventually<T>(read: () => Promise<T | null>, timeoutMs = 3_000): 
  *
  * @returns 句柄与设备令牌。
  */
-async function startPairedHost(): Promise<{
+async function startPairedHost(
+    scope: 'selected' | 'all' = 'selected',
+    preset: 'full' | 'read' | 'chat' = 'full'
+): Promise<{
     fake: FakeAlma;
     instance: Awaited<ReturnType<typeof startAlmaHost>>;
     base: string;
@@ -119,7 +122,8 @@ async function startPairedHost(): Promise<{
         const workspaceId = workspaces.value!.items.find(item => item.title === 'Demo')!.workspace_id;
         const approved = (await rpc(base, 'approvePairing', ownerToken, {
             request_id: pair.value!.request_id,
-            scopes: ['read.session', 'control.session', 'respond.approval'],
+            preset,
+            workspace_scope: scope,
             workspace_ids: [workspaceId],
         })) as { ok?: boolean };
         assert.equal(approved.ok, true, `approvePairing 失败: ${JSON.stringify(approved)}`);
@@ -165,6 +169,63 @@ function lineReader(response: Response): { next(): Promise<FollowItem> } {
         },
     };
 }
+
+test('a phone reconnecting during desktop startup receives the slow profile before its first conversation', async t => {
+    const { fake, instance, base, deviceToken } = await startPairedHost();
+    t.after(async () => {
+        await instance.close();
+        await fake.close();
+    });
+    fake.state.defaultsDelayMs = 5300;
+    fake.state.defaultPermission = 'read-only';
+    const hello = await rpc<{ new_session?: { permission_preset: string } }>(base, 'hello', deviceToken, {
+        supported_protocols: [{ major: 1, minor: WIRE_MINOR }],
+    });
+    assert.equal(hello.value?.new_session?.permission_preset, 'read-only');
+});
+
+test('hello offers native DSH defaults without creating threads or exposing unrelated providers', async t => {
+    for (const preset of ['full', 'read'] as const) {
+        const { fake, instance, base, deviceToken } = await startPairedHost('selected', preset);
+        t.after(async () => {
+            await instance.close();
+            await fake.close();
+        });
+        const hello = () =>
+            rpc<{
+                new_session?: {
+                    models: { default: unknown; groups: { id: string }[] };
+                    permission_preset: string;
+                    permissions: { options: { value: string }[] };
+                };
+            }>(base, 'hello', deviceToken, { supported_protocols: [{ major: 1, minor: WIRE_MINOR }] });
+        fake.state.defaultPermission = 'read-only';
+        fake.state.permissionOptions = ['read-only'];
+        const count = fake.state.threads.length;
+        const defaults = (await hello()).value!.new_session;
+        if (preset === 'read') {
+            assert.equal(defaults, undefined);
+        } else {
+            assert.deepEqual(defaults?.models.default, { provider: 'p1', model: 'm1' });
+            assert.deepEqual(
+                defaults.models.groups.map(group => group.id),
+                ['p1']
+            );
+            assert.equal(defaults.permission_preset, 'read-only');
+            assert.deepEqual(
+                defaults.permissions.options.map(option => option.value),
+                ['read-only']
+            );
+            fake.state.defaultsUnavailable = true;
+            const unavailable = await hello();
+            assert.equal(unavailable.ok, true);
+            assert.equal(unavailable.value!.new_session, undefined);
+        }
+        fake.state.models = fake.state.models.filter(row => row.providerType !== 'acp');
+        assert.equal((await hello()).value!.new_session, undefined);
+        assert.equal(fake.state.threads.length, count);
+    }
+});
 
 test('Alma host 核心闭环：配对 → hello → follow → 审批/提问 → prompt/interrupt', async () => {
     const { fake, instance, base, deviceToken } = await startPairedHost();
@@ -464,4 +525,31 @@ test('Alma full grant, explicit ask, master switch and revocation', async t => {
     const devices = await rpc<{ items: { device_id: string }[] }>(base, 'devices', ownerToken);
     await rpc(base, 'revokeDevice', ownerToken, { device_id: devices.value!.items[0].device_id });
     assert.equal((await status()).value!.active, false);
+});
+
+test('Only full control over all workspaces can discover or invoke local folder management', async t => {
+    for (const [scope, preset] of [
+        ['selected', 'full'],
+        ['all', 'chat'],
+        ['all', 'read'],
+        ['all', 'full'],
+    ] as const) {
+        const { base, deviceToken, instance, fake } = await startPairedHost(scope, preset);
+        t.after(async () => {
+            await instance.close();
+            await fake.close();
+        });
+        const hello = await rpc<{ capabilities: string[] }>(base, 'hello', deviceToken, { supported_protocols: [{ major: 1, minor: 37 }] });
+        const authorized = scope === 'all' && preset === 'full';
+        const allowed = authorized && process.platform === 'win32';
+        assert.equal(hello.value!.capabilities.includes('workspace-browse'), allowed);
+        assert.equal(hello.value!.capabilities.includes('workspace-create'), allowed);
+        assert(!hello.value!.capabilities.includes('workspace-pick'));
+        if (!authorized) {
+            for (const name of ['workspaceRoots', 'workspaceBrowse', 'workspaceMkdir', 'workspaceRegister', 'workspaceCreate']) {
+                const result = await rpc(base, name, deviceToken, { path: tmpdir(), parent_path: tmpdir(), name: 'denied' });
+                assert.equal(result.error?.details?.code ?? result.error?.code, 'FORBIDDEN', name);
+            }
+        }
+    }
 });

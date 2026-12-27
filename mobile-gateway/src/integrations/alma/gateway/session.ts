@@ -38,7 +38,8 @@ import {
 import type { HistoryOptions, RawFollowFrame, RawPage, SessionGateway, SessionDetailProjection } from '../../../sessions/ports.ts';
 import { currentRequestScope, type LogRequestScope } from '../../../diagnostics/request-scope.ts';
 import { AlmaHttpError } from '../client/http.ts';
-import type { AlmaThread } from '../client/types.ts';
+import type { AlmaModel, AlmaThread } from '../client/types.ts';
+import { mobileTitle } from '../mapping/title.ts';
 import { throwAlmaError } from '../mapping/errors.ts';
 import {
     formatModelSelection,
@@ -76,18 +77,36 @@ interface SendTrace {
     id: string;
     started: number;
     context: LogRequestScope;
+    firstText?: boolean;
+    firstReasoning?: boolean;
 }
 
 interface AgentReadback {
     id: string;
     model: string;
     permissionPreset?: string;
+    options?: string[];
     reasoningEffort?: string;
 }
+
+/** Public identifiers from Alma's configured DSH profile. */
+interface NativeAgent {
+    providerId: string;
+    model: string;
+    dsh?: boolean;
+    permissionPreset?: string;
+    options?: string[];
+}
+
+type AgentCatalog = { version: number; agents: NativeAgent[]; defaults?: NativeAgent | null };
 
 /** Existing conversations without an explicit context keep their original model path. */
 function managed(thread: AlmaThread): boolean {
     return thread.metadata.agentContextMode === 'native' || thread.metadata.agentContextMode === 'alma';
+}
+
+function untitled(thread: AlmaThread): boolean {
+    return (thread.title === 'New Chat' || thread.title === '新会话') && !thread.metadata.titleByUser && thread.metadata.autoTitle == null;
 }
 
 export class AlmaSessionGateway implements SessionGateway {
@@ -109,6 +128,28 @@ export class AlmaSessionGateway implements SessionGateway {
     /** 每个线程当前运行令牌。 */
     readonly #runTokens = new Map<string, string>();
     readonly #traces = new Map<string, SendTrace>();
+    // Preview only. The server needs its exact New Chat sentinel until auto-naming completes.
+    readonly #previews = new Map<string, string>();
+    #displayTitle(thread: AlmaThread): string {
+        if (untitled(thread)) return this.#previews.get(thread.id) ?? '新会话';
+        this.#previews.delete(thread.id);
+        return thread.title;
+    }
+
+    // Before 0.28.5 Alma treated a Chinese placeholder as a real title. Only
+    // ask Alma to name it after the first mobile message is actually saved.
+    async #nameOldDraft(thread: AlmaThread, item: AlmaQueueItem): Promise<void> {
+        const current = await this.#runtime.http.getThread(thread.id);
+        if (this.#closed || current.workspaceId !== thread.workspaceId || !untitled(current) || current.title !== '新会话') return;
+        if (current.messagesOffset || current.messages.find(m => m.role === 'user')?.metadata.optimisticId !== item.itemId) return;
+        this.#rememberPreview(thread.id, item.text);
+        await this.#runtime.http.request('POST', '/api/threads/' + encodeURIComponent(thread.id) + '/regenerate-title', {});
+    }
+
+    #rememberPreview(id: string, text: string): void {
+        if (this.#previews.size >= this.#runtime.config.maxCachedThreads) this.#previews.delete(this.#previews.keys().next().value!);
+        this.#previews.set(id, mobileTitle(text));
+    }
     #diagnose?: (phase: string, context: LogRequestScope, ms: number) => void;
 
     /** Attach the host's redacted diagnostic sink after core assembly. */
@@ -142,6 +183,18 @@ export class AlmaSessionGateway implements SessionGateway {
         this.#queue = new AlmaQueue(options.deliveryPath ?? ':memory:');
         this.#ackTimeout = options.ackTimeoutMs ?? 15_000;
         this.#unlisten.push(
+            this.#runtime.onOutput((sessionId, kind) => {
+                const trace = this.#traces.get(sessionId);
+                if (!trace) return;
+                if (kind === 'text-delta' && !trace.firstText) {
+                    trace.firstText = true;
+                    this.#report('first_text', trace);
+                }
+                if (kind === 'reasoning-delta' && !trace.firstReasoning && !trace.firstText) {
+                    trace.firstReasoning = true;
+                    this.#report('first_reasoning', trace);
+                }
+            }),
             this.#runtime.onMessage((sessionId, id) => {
                 const item = this.#queue.get(sessionId, id);
                 if (item?.state === 'outcome_unknown') {
@@ -197,7 +250,7 @@ export class AlmaSessionGateway implements SessionGateway {
         return threads.map(thread => {
             const pendingApprovals = approvals.get(thread.id) ?? 0;
             const waiting = pendingApprovals > 0 || (questions.get(thread.id) ?? 0) > 0;
-            return toSessionSummary(thread, pendingApprovals, waiting);
+            return toSessionSummary({ ...thread, title: this.#displayTitle(thread) }, pendingApprovals, waiting);
         });
     }
 
@@ -244,19 +297,50 @@ export class AlmaSessionGateway implements SessionGateway {
         return result;
     }
 
+    /** Read only public catalog metadata, independently of the enabled-model list. */
+    #agentCatalog(signal?: AbortSignal): Promise<AgentCatalog> {
+        return this.#runtime.http.request('GET', '/api/agent-catalog?defaults=1', undefined, signal);
+    }
+
+    /** Use the same configured Agent for the picker and the eventual thread. */
+    #nativeAgent(models: AlmaModel[], result: AgentCatalog): NativeAgent | null | undefined {
+        if (result.version !== 1 || !Array.isArray(result.agents)) return fail('UNAVAILABLE');
+        const defaults = result.defaults;
+        const dsh = result.agents.some(a => a.dsh);
+        const agent = result.agents.find(
+            a =>
+                (!dsh || (a.dsh && a.providerId === defaults?.providerId && a.model === defaults.model)) &&
+                models.some(m => m.providerType === 'acp' && m.providerId === a.providerId && m.id === a.model)
+        );
+        if (dsh) return agent && defaults ? { ...defaults, dsh: true } : null;
+        if (!agent && result.agents.length) return fail('MODEL_UNAVAILABLE');
+        return agent;
+    }
+
+    /** Draft choices only. The actual thread's Agent remains authoritative for permission and effort. */
+    async newSessionDefaults(signal: AbortSignal) {
+        const [models, agents] = await Promise.all([this.#runtime.http.listModels(signal), this.#agentCatalog(signal)]);
+        if (!models.some(row => row.providerType === 'acp')) return;
+        const agent = this.#nativeAgent(models, agents);
+        if (agent?.dsh !== true) return;
+        const permissions = toPermissionCatalog(agent.options);
+        if (!agent.permissionPreset || !permissions.options.some(option => option.value === agent.permissionPreset)) return;
+        const catalog = toModelCatalog(models.filter(row => row.providerType === 'acp' && row.providerId === agent.providerId));
+        return {
+            models: { ...catalog, default: { provider: agent.providerId, model: agent.model } },
+            permission_preset: agent.permissionPreset,
+            permissions,
+        };
+    }
+
     /** Resolve a complete selection before creating a thread. A desktop may not have a default. */
     async #defaultModel(native: boolean): Promise<{ model: string; agentContextMode?: 'native' }> {
         const models = await this.#runtime.http.listModels();
         if (native && models.some(row => row.providerType === 'acp')) {
             try {
-                const result = await this.#runtime.http.request<{ version: number; agents: { providerId: string; model: string }[] }>(
-                    'GET',
-                    '/api/agent-catalog'
-                );
-                if (result.version !== 1 || !Array.isArray(result.agents)) return fail('UNAVAILABLE');
-                const agent = result.agents.find(a => models.some(m => m.providerType === 'acp' && m.providerId === a.providerId && m.id === a.model));
+                const agent = this.#nativeAgent(models, await this.#agentCatalog());
+                if (agent === null) return fail('MODEL_UNAVAILABLE');
                 if (agent) return { model: agent.providerId + ':' + agent.model, agentContextMode: 'native' };
-                if (result.agents.length) return fail('MODEL_UNAVAILABLE');
             } catch (error) {
                 if (!(error instanceof AlmaHttpError && error.status === 404)) throw error;
             }
@@ -290,20 +374,34 @@ export class AlmaSessionGateway implements SessionGateway {
      * @param request - `workspace_id` 与可选的 `session_id`（存在则复用）。
      * @returns 线程 id。
      */
-    async create(request: { workspace_id: string; session_id?: string }): Promise<{ session_id: string }> {
+    async create(request: { workspace_id: string; session_id?: string }): Promise<{
+        session_id: string;
+        initial_permissions?: { model: string; permission_preset: string; permissions: PermissionCatalog };
+    }> {
         if (request.session_id !== undefined && request.session_id !== '') {
             const existing = await this.#runtime.threadRow(request.session_id);
-            if (existing !== null) return { session_id: existing.id };
+            if (existing !== null && workspaceIdOf(existing) === request.workspace_id) return { session_id: existing.id };
         }
         try {
             const selection = await this.#defaultModel(true);
             const created = await this.#runtime.http.createThread({
                 ...selection,
-                title: '新会话',
-                ...(request.workspace_id === UNASSIGNED_WORKSPACE_ID ? {} : { workspaceId: request.workspace_id }),
+                title: 'New Chat',
+                ...(request.workspace_id === UNASSIGNED_WORKSPACE_ID ? { noProject: true } : { workspaceId: request.workspace_id }),
             });
+            if (workspaceIdOf(created) !== request.workspace_id) return fail('WORKSPACE_NOT_FOUND');
             if (created.model !== selection.model) return fail('MODEL_UNAVAILABLE');
-            if (selection.agentContextMode) await this.#configure(created, { model: selection.model });
+            if (selection.agentContextMode) {
+                const initial = await this.#configure(created, { model: selection.model });
+                const permissions = toPermissionCatalog(initial.options);
+                if (initial.permissionPreset && permissions.options.some(option => option.value === initial.permissionPreset)) {
+                    // Preserve the phone's fresh-create readback without reusing it as a desktop default.
+                    return {
+                        session_id: created.id,
+                        initial_permissions: { model: initial.model, permission_preset: initial.permissionPreset, permissions },
+                    };
+                }
+            }
             return { session_id: created.id };
         } catch (error) {
             throwAlmaError(error);
@@ -342,7 +440,7 @@ export class AlmaSessionGateway implements SessionGateway {
         }
         const runState: SessionDetailProjection['run_state'] = waiting ? 'waiting_approval' : thread.isGenerating ? 'running' : 'idle';
         return {
-            title: thread.title,
+            title: this.#displayTitle(thread),
             updated_at: thread.updatedAt,
             run_state: runState,
             run_token: runToken,
@@ -453,6 +551,10 @@ export class AlmaSessionGateway implements SessionGateway {
             await ack;
             if (this.#closed || (await this.promptDelivery(id, thread.id)) !== 'confirmed') {
                 throw new Error('OUTCOME_UNKNOWN');
+            }
+            if (untitled(thread) && !this.#previews.has(thread.id)) {
+                if (thread.title === 'New Chat') this.#rememberPreview(thread.id, item.text);
+                else void this.#nameOldDraft(thread, item).catch(() => this.#log('legacy draft title unavailable'));
             }
             this.#report('echo', trace);
         } catch (error) {

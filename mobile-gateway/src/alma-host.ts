@@ -80,6 +80,7 @@ export async function openAlmaHost(options: AlmaHostOptions): Promise<AlmaHost> 
     if (databasePath !== ':memory:') await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
     const gateways = createAlmaGateways({
         config: { ...options.alma, baseUrl },
+        workspaceOptions: options.config,
         ...(options.http === undefined ? {} : { http: options.http }),
         ...(options.threadSocket === undefined ? {} : { threadSocket: options.threadSocket }),
         ...(options.approvalSocket === undefined ? {} : { approvalSocket: options.approvalSocket }),
@@ -137,11 +138,34 @@ export async function closeAlmaHost(host: AlmaHost): Promise<void> {
 /** The desktop owns the lifetime of the loopback gateway. */
 export async function startAlmaHost(options: AlmaHostOptions) {
     const host = await openAlmaHost(options);
+    const warm = new AbortController();
+    // Start loading the installed profile while the gateway opens its stores and TLS listener.
+    void host.gateways.runtime.http.request('GET', '/api/agent-catalog?defaults=1', undefined, warm.signal).catch(() => undefined);
     try {
         return await startGateway({
             config: host.config,
+            onClose: async () => warm.abort(),
             port: options.port ?? 0,
-            api: ALMA_MOBILE_API,
+            api: {
+                ...ALMA_MOBILE_API,
+                hello: {
+                    access: 'device',
+                    async handler(app, rc, request, signal) {
+                        const hello = ALMA_MOBILE_API.hello!.handler(app, rc, request, signal);
+                        const canCreate = () => {
+                            const { scopes } = app.access.current(rc.device);
+                            return scopes.includes('read.session') && scopes.includes('control.session');
+                        };
+                        if (!canCreate()) return hello;
+                        // Cover Alma's 8 s probe, leaving time for the phone's 10 s response-header deadline.
+                        const timeout = AbortSignal.timeout(8500);
+                        const defaults = await host.gateways.session
+                            .newSessionDefaults(signal ? AbortSignal.any([signal, timeout]) : timeout)
+                            .catch(() => undefined);
+                        return canCreate() && defaults && hello && typeof hello === 'object' ? { ...hello, new_session: defaults } : hello;
+                    },
+                },
+            },
             ticketRequired: true,
             assemble: hostEntry => assembleAlmaHost(host, { hostEntry }),
             health: async () => {
@@ -159,6 +183,7 @@ export async function startAlmaHost(options: AlmaHostOptions) {
             },
         });
     } catch (error) {
+        warm.abort();
         await closeAlmaHost(host);
         throw error;
     }

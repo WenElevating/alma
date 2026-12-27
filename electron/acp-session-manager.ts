@@ -19,7 +19,7 @@ import { acpAgentPid, disposeAcpProvider } from './acp-dispose';
 import { acpThreadEnv, acpTurnFilePath, removeAcpTurnFile, turnStateFor, writeAcpTurnState } from './acp-thread-env';
 import { withReadableToolError } from './acp-tool-error';
 import { agentTree, backgroundProcesses, formatBackgroundProcesses, killTurnCommands, listProcessesDetailed, turnCommands } from './acp-turn-processes';
-import { installAgentSession, protectNativeInput, type AgentMode } from './agent-context';
+import { agentPreview, installAgentSession, protectNativeInput, type AgentMode } from './agent-context';
 import { installAcpSystemPrompt } from './acp-system-prompt';
 import { acpCompactCommand, acpCompactDue, acpCompactWindowFor, acpCompactWindowOf, acpUsedOf } from './acp-compact-guard';
 import { guardAcpModel, noteAcpSessionUpdate, softCancelAcpPrompt } from './acp-turn-guard';
@@ -476,6 +476,7 @@ class ACPSessionManager {
     private toolExecutionResultCallback: ACPToolExecutionResultCallback | null = null;
     // Callback for the agent's own compaction status (shown with Alma's indicator)
     private compactionStatusCallback: ACPCompactionStatusCallback | null = null;
+    onAgentPreview?: (threadId: string, preview: NonNullable<ReturnType<typeof agentPreview>>) => void;
     private reapTimer: ReturnType<typeof setInterval> | null = null;
     private settingsSource: (() => unknown) | null = null;
     private secretsSource: AcpSecretsSource | null = null;
@@ -705,6 +706,18 @@ class ACPSessionManager {
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any
                 client.extNotification = async (method: string, params: any) => {
                     if (method === 'elicitation/complete') return;
+                    if (method === '_alma/assistant-stream') {
+                        if (
+                            session.config.agentContextMode !== 'native' ||
+                            this.sessions.get(sessionKey) !== session ||
+                            !isDshCommand(session.config.agent?.command) ||
+                            !session.activePrompts
+                        )
+                            return;
+                        const preview = agentPreview(params, internalModel.sessionId);
+                        if (preview) this.onAgentPreview?.(threadId, preview);
+                        return;
+                    }
                     if (previousExtNotification) return previousExtNotification(method, params);
                 };
                 console.log(`[ACP] Patched client.extMethod for ${sessionKey} (elicitation bridge)`);

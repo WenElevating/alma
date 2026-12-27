@@ -7,7 +7,7 @@
  *
  * @module dsh-remote/integrations/alma
  */
-import type { ApplicationGateways } from '../../core/application.ts';
+import type { ApplicationGateways, RemoteConfig } from '../../core/application.ts';
 import { AlmaHttpClient } from './client/http.ts';
 import type { AlmaSocketLike } from './client/ws.ts';
 import { normalizeAlmaConfig, type AlmaAdapterConfig } from './config.ts';
@@ -16,10 +16,12 @@ import { ALMA_UNAVAILABLE_CAPABILITIES } from './gateway/capabilities.ts';
 import { AlmaCompactionGateway } from './gateway/compaction.ts';
 import { AlmaQuestionGateway } from './gateway/questions.ts';
 import { AlmaRuntime } from './gateway/runtime.ts';
+import { AlmaWorkspaces } from './gateway/workspaces.ts';
 import { AlmaSessionGateway } from './gateway/session.ts';
 
 /** 构造 Alma 网关的选项。 */
 export interface AlmaGatewaysOptions {
+    workspaceOptions?: Pick<RemoteConfig, 'workspaceBrowseScope' | 'workspaceBrowseMaxEntries'>;
     /** 适配器配置（baseUrl 等）。 */
     config: Partial<AlmaAdapterConfig>;
     /** 测试注入的 HTTP 客户端。 */
@@ -94,10 +96,12 @@ export function createAlmaGateways(options: AlmaGatewaysOptions): AlmaGateways {
         ...(options.ackTimeoutMs === undefined ? {} : { ackTimeoutMs: options.ackTimeoutMs }),
         ...(options.log === undefined ? {} : { log: options.log }),
     });
+    const workspaces = new AlmaWorkspaces(runtime.http, options.workspaceOptions);
     runtime.start();
     let closed = false;
     return {
         gateways: {
+            ...(process.platform === 'win32' ? { workspaceAdmin: workspaces, workspaceBrowse: workspaces } : {}),
             session,
             approval: approvals,
             question: questions,

@@ -684,7 +684,6 @@ export async function createApplication(options: ApplicationOptions) {
     });
     const workspaces = new WorkspaceService({
         access,
-        devices,
         listWorkspaces: () => gateways.session.workspaces(),
         ...(gateways.workspaceAdmin === undefined ? {} : { admin: gateways.workspaceAdmin }),
         ...(gateways.workspaceBrowse === undefined ? {} : { browse: gateways.workspaceBrowse }),

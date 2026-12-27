@@ -22,6 +22,58 @@ TLS trust, session protocol and Android update channel.
   with local Alma integration changes. See [LICENSE](LICENSE). The Alma
   manifest fingerprints the actual build inputs, including uncommitted files.
 
+## New DSH conversations
+
+From 0.28.8, Alma reads the selected DSH profile when the gateway starts.
+The profile reports its configured model route, default permission and
+selectable presets without starting a conversation. An enabled DSH model
+selected in Alma takes precedence over the profile route. The desktop
+shares concurrent reads for up to one minute and invalidates the result
+when the launch configuration or a provider patch changes.
+
+Paired devices with both session read and control scopes receive these
+choices in `hello.new_session`. If the read fails or the model is unavailable,
+the gateway omits the preview. It never invents a preset or silently
+selects another Agent. A fresh create receipt can include
+`initial_permissions` for that model. Reusing a thread or changing its
+settings never updates the desktop default. These values are for display only.
+The phone checks the created session and confirms explicit choices before
+sending the first prompt. Older phones can ignore both optional fields.
+
+## Windows folders and titles
+
+Starting with 0.28.5, devices with full control and access to all workspaces
+can browse local drives, create a folder and register it from the phone.
+Selected-workspace, chat-only and read-only grants cannot use these operations.
+The gateway uses the local Windows PowerShell drive list to exclude mapped
+shares, rejects junctions and UNC paths, and uses Alma's folder and workspace
+APIs for listing, creation and registration. An existing folder can be selected
+again without creating a second workspace. The phone refreshes capabilities
+on reconnect.
+
+New threads use Alma's `New Chat` marker. The phone shows a short preview
+after the first confirmed send while Alma generates the title. An older
+`新会话` draft asks Alma for a title on its first confirmed mobile message.
+Manual titles take precedence.
+
+For an existing Windows profile, preview an offline repair from the repo root
+with Node 24.11.1. Quit Alma and wait for its server to exit before applying
+or rolling back. Use a new private undo filename for each repair.
+
+```powershell
+$db = Join-Path $env:APPDATA 'Alma/chat_threads.db'
+$undo = Join-Path $env:APPDATA 'Alma/mobile-host-v2/title-repair-0285-undo.json'
+node mobile-gateway/scripts/repair-titles.mjs preview $db
+node mobile-gateway/scripts/repair-titles.mjs apply $db $undo
+# Only if the repair needs to be reversed
+node mobile-gateway/scripts/repair-titles.mjs rollback $db $undo
+```
+
+The repair uses the first nonblank mobile user text locally, capped at
+48 characters. It skips empty, manually named, generating, private, deleted
+and child threads. It changes only the title and saves IDs and title hashes
+for rollback. Rollback skips titles that have since changed.
+
 ## Build and verify
 
 Use Node 24.11.1 for Windows packaging. Run these commands at the Alma root.

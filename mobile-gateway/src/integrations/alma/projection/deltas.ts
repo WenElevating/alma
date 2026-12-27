@@ -39,10 +39,13 @@ export function deltaFrames(data: unknown): AlmaDeltaFrame[] {
     const frames: AlmaDeltaFrame[] = [];
     for (const raw of deltas) {
         const delta = obj(raw);
-        if (str(delta.type) !== 'text_append') continue;
-        const text = str(delta.text);
+        const first = delta.type === 'part_add';
+        if (!first && delta.type !== 'text_append') continue;
+        const part = obj(delta.part);
+        const partType = str(first ? part.type : delta.partType);
+        if (partType !== 'text' && partType !== 'reasoning') continue;
+        const text = str(first ? part.text : delta.text);
         if (text === '') continue;
-        const partType = str(delta.partType);
         const chunkType = partType === 'reasoning' ? 'reasoning-delta' : 'text-delta';
         frames.push({
             type: 'chunk',

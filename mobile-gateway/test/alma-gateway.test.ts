@@ -116,7 +116,8 @@ test('新建会话与复用已有会话', async () => {
         assert.match(created.session_id, /^t-new-/);
         const createdThread = fake.state.threads.find(thread => thread.id === created.session_id);
         assert.equal(createdThread?.workspaceId, 'ws-1');
-        assert.equal(createdThread?.title, '新会话');
+        assert.equal(createdThread?.title, 'New Chat');
+        assert.equal((await gateways.session.detail(created.session_id)).title, '新会话');
 
         const reused = await gateways.session.create({ workspace_id: 'ws-1', session_id: 't-1' });
         assert.equal(reused.session_id, 't-1');
@@ -548,6 +549,93 @@ test('真实 WebSocket 对冷会话的 message_added 立即确认，相同正文
     }
 });
 
+test('live DSH text reaches late and active readers once before committed ACP output', async t => {
+    const fake = await startFakeAlma();
+    const gateways = createAlmaGateways({ config: { baseUrl: fake.baseUrl }, pollIntervalMs: 0 });
+    const controller = new AbortController();
+    t.after(async () => {
+        controller.abort();
+        await gateways.close();
+        await fake.close();
+    });
+    for (let n = 0; n < 100 && !gateways.runtime.connected; n++) await delay(10);
+    const phases: string[] = [];
+    gateways.session.bindDiagnostics(phase => phases.push(phase));
+    const open = () => gateways.session.follow({ kind: 'session', session_id: 't-1' }, controller.signal)[Symbol.asyncIterator]();
+    const reader = open();
+    await reader.next();
+    await gateways.session.prompt({ session_id: 't-1', request_id: 'one', text: 'test', mode: 'queue' });
+    const send = (type: string, data: Record<string, unknown>) => fake.broadcastThread({ type, data: { threadId: 't-1', ...data } });
+    send('agent_preview', { attemptId: 'a', kind: 'text-delta', text: '首字', index: 0 });
+    send('agent_preview', { attemptId: 'a', kind: 'tool-call-delta', text: 'hidden', index: 1 });
+    send('title_generated', { id: 't-1', title: 'Title' });
+    const next = async () => Promise.race([reader.next().then(x => x.value), delay(900).then(() => null)]);
+    const incoming = [];
+    for (let i = 0; i < 5; i++) {
+        const frame = await next();
+        if (!frame) break;
+        if (frame.type === 'assistant-stream') incoming.push(frame.frame.chunk);
+        if (frame.type === 'event' && frame.event.type === 'session/title') break;
+    }
+    assert.deepEqual(incoming, [{ type: 'text-delta', index: 0, text: '首字' }]);
+    const late = open();
+    const snap = (await late.next()).value;
+    assert.equal(snap.assistantStream.activeAttempt.stream[0].texts.join(''), '首字');
+    await late.return?.();
+    send('agent_preview', { attemptId: 'a', kind: 'text-delta', text: '后续', index: 0 });
+    send('message_delta', { messageId: 'm', deltas: [{ type: 'part_add', part: { type: 'text', text: '首字后续' } }] });
+    send('message_added', { id: 'm', message: { id: 'm', role: 'assistant', parts: [{ type: 'text', text: '首字后续' }] } });
+    send('generation_completed', {});
+    for (let i = 0; i < 5; i++) {
+        const frame = await next();
+        if (!frame) break;
+        if (frame.type === 'assistant-stream') incoming.push(frame.frame.chunk);
+        if (frame.type === 'event' && frame.event.type === 'turn/end') break;
+    }
+    assert.deepEqual(incoming.map(item => (item as { text: string }).text).join(''), '首字后续');
+    assert.deepEqual(phases, ['submit', 'echo', 'first_text', 'completed']);
+    const settled = open();
+    assert.equal((await settled.next()).value.assistantStream, undefined);
+    await settled.return?.();
+    await reader.return?.();
+});
+
+test('DSH defaults come from the configured profile before creation and track changes independently of live sessions', async t => {
+    const fake = await startFakeAlma();
+    const { gateways } = makeGateways(fake);
+    t.after(async () => {
+        await gateways.close();
+        await fake.close();
+    });
+    fake.state.defaultPermission = 'read-only';
+    fake.state.permissionOptions = ['read-only', 'workspace-write', 'project-review'];
+    fake.state.models.push({ ...fake.state.models[0]!, id: 'second' });
+    fake.state.defaultAgentModel = 'second';
+    const draft = () => gateways.session.newSessionDefaults(AbortSignal.timeout(1000));
+    const count = fake.state.threads.length;
+    const initial = await draft();
+    assert.equal(initial?.permission_preset, 'read-only');
+    assert.deepEqual(
+        initial.permissions.options.map(item => item.value),
+        fake.state.permissionOptions
+    );
+    assert.deepEqual(initial.models.default, { provider: 'p1', model: 'second' });
+    assert.equal(fake.state.threads.length, count);
+    const created = await gateways.session.create({ workspace_id: 'ws-1' });
+    assert.equal(fake.state.threads.find(row => row.id === created.session_id)?.model, 'p1:second');
+    await gateways.session.setPermissionPreset({ session_id: created.session_id, command_id: 'perm', preset: 'workspace-write' });
+    await gateways.session.create({ workspace_id: 'ws-1', session_id: created.session_id });
+    assert.equal((await draft())?.permission_preset, 'read-only');
+    fake.state.defaultPermission = 'workspace-write';
+    assert.equal((await draft())?.permission_preset, 'workspace-write');
+    fake.state.permissionOptions = ['read-only'];
+    assert.equal(await draft(), undefined);
+    fake.state.defaultsUnavailable = true;
+    assert.equal(await draft(), undefined);
+    await assert.rejects(gateways.session.create({ workspace_id: 'ws-1' }), { code: 'MODEL_UNAVAILABLE' });
+    assert.equal(fake.state.threads.length, count + 1);
+});
+
 test('gateway binds a model and live DSH permissions on create, keeps ordinary threads separate', async () => {
     const fake = await startFakeAlma();
     const { gateways } = makeGateways(fake);
@@ -586,4 +674,52 @@ test('gateway binds a model and live DSH permissions on create, keeps ordinary t
         await gateways.close();
         await fake.close();
     }
+});
+
+test('Only the first confirmed mobile prompt previews a title until Alma names the thread', async t => {
+    const fake = await startFakeAlma();
+    const { gateways } = makeGateways(fake);
+    t.after(async () => {
+        await gateways.close();
+        await fake.close();
+    });
+    const thread = fake.state.threads[0]!;
+    thread.title = 'New Chat';
+    thread.messages[0]!.metadata = { optimisticId: 'cmd-title' };
+    await gateways.session.prompt({ session_id: thread.id, request_id: 'cmd-title', mode: 'queue', text: '   修复   工作区\n选择器  ' });
+    assert.equal((await gateways.session.list())[0]!.title, '修复 工作区 选择器');
+    assert.equal((await gateways.session.detail(thread.id)).title, '修复 工作区 选择器');
+    thread.title = '手动命名';
+    assert.equal((await gateways.session.list())[0]!.title, '手动命名');
+    assert.equal((await gateways.session.detail(thread.id)).title, '手动命名');
+    thread.title = 'New Chat';
+    thread.metadata.titleByUser = true;
+    assert.equal((await gateways.session.detail(thread.id)).title, 'New Chat');
+});
+test('an old mobile draft requests a title only for its first confirmed prompt', async t => {
+    const fake = await startFakeAlma();
+    const { gateways } = makeGateways(fake);
+    t.after(async () => {
+        await gateways.close();
+        await fake.close();
+    });
+    const thread = fake.state.threads[0]!;
+    thread.title = '新会话';
+    thread.messages[0]!.metadata = { optimisticId: 'cmd-legacy' };
+    assert.equal((await gateways.session.list())[0]!.title, '新会话');
+    await gateways.session.prompt({ session_id: thread.id, request_id: 'cmd-legacy', mode: 'queue', text: '旧会话第一条消息' });
+    for (let i = 0; i < 50 && thread.title === '新会话'; i++) await delay(10);
+    assert.equal(thread.title, '自动生成的标题');
+    assert.equal((await gateways.session.detail(thread.id)).title, '自动生成的标题');
+});
+test('a blank from a different workspace cannot override the selection', async t => {
+    const fake = await startFakeAlma();
+    const { gateways } = makeGateways(fake);
+    t.after(async () => {
+        await gateways.close();
+        await fake.close();
+    });
+    fake.state.workspaces.push({ id: 'other', name: 'Other', path: '/tmp/other' });
+    const result = await gateways.session.create({ workspace_id: 'other', session_id: 't-1' });
+    assert.equal(fake.state.threads.find(v => v.id === result.session_id)?.workspaceId, 'other');
 });

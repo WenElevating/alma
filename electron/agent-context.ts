@@ -2,6 +2,18 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AcpLanguageModelLike, AcpSessionResponseLike } from './acp-session-model';
 
 export type AgentMode = 'native' | 'alma';
+
+/** A DSH preview is ephemeral. Never let a notification select a different chat or forward tool data. */
+export function agentPreview(input: unknown, sessionId: string | null | undefined) {
+    if (!sessionId || !input || typeof input !== 'object') return;
+    const { sessionId: owner, attemptId, kind, index, text } = input as Record<string, unknown>;
+    if (owner !== sessionId || typeof attemptId !== 'string' || !attemptId || attemptId.length > 128) return;
+    if (kind === 'reset') return { attemptId, kind } as const;
+    if (kind !== 'text-delta' && kind !== 'reasoning-delta') return;
+    if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) return;
+    if (typeof text !== 'string' || !text || Buffer.byteLength(text) > 4096) return;
+    return { attemptId, kind, index, text } as const;
+}
 export interface AgentBinding {
     providerId: string;
     sessionId: string;
@@ -66,12 +78,15 @@ export function installAgentSession(raw: unknown, saved: string | undefined, nat
     };
 }
 
-const known = ['read-only', 'workspace-write', 'danger-full-access', 'auto'];
+/** Keep only selectable identifiers. The DSH catalog owns membership and ordering. */
+export function permissionIds(values: unknown[]): string[] {
+    return [...new Set(values.filter((value): value is string => typeof value === 'string' && value !== 'custom' && /^[\w.-]{1,96}$/u.test(value)))];
+}
 
 /** Only expose explicitly supported sandbox presets, never infer them from global approval. */
 export function permissionState(model: AcpLanguageModelLike) {
     const select = model.sessionResponse?.configOptions?.find(item => item.id === 'permission_preset');
-    const options = known.filter(id => select?.options?.some(option => option.value === id));
+    const options = permissionIds(select?.options?.map(option => option.value) ?? []);
     return { options, current: typeof select?.currentValue === 'string' ? select.currentValue : null };
 }
 

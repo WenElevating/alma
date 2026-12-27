@@ -2,17 +2,14 @@
 //
 // 设计约束：
 // - 手机端只能看见能力位允许的入口；宿主端口缺席时对应能力都不下发。
-// - 浏览与新建走 `WorkspaceBrowsePort`（文件系统），只要求设备有控制权限；
-//   注册走 `WorkspaceAdminPort`（宿主注册表），成功后把工作区并入设备授权。
+// - 浏览、新建和登记都要求完整控制和全部工作区授权。登记后通过实时列表可见。
 // - 旧接口（`workspaceCreate` / pick 系列）保留给 wire ≤ 19 的客户端：新客户端
 //   不再调用它们，但服务与能力位不删，避免旧版本升级前失效。
-// - 新工作区并入设备授权后只增不减，不轮换 revision：在途连接不会被踢下线。
 import { randomUUID } from 'node:crypto';
 import { fail, object, id } from '../../protocol/src/index.ts';
 import type { AuthenticatedDeviceContext, Device, DirectoryWorkspace, WorkspaceLevel, WorkspaceMkdirResult, WorkspaceRoots } from '../../protocol/src/index.ts';
 import type { AccessService } from '../access/access-service.ts';
-import { allowsWorkspace } from '../access/workspace-grant.ts';
-import type { DeviceService } from '../devices/device-service.ts';
+import { allowsWorkspace, hasLiveWorkspaceScope } from '../access/workspace-grant.ts';
 import type { WorkspaceAdminPort, WorkspaceBrowsePort } from './ports.ts';
 import { validateWorkspaceName } from './naming.ts';
 
@@ -35,7 +32,6 @@ interface PickState {
 
 export interface WorkspaceServiceDeps {
     readonly access: AccessService;
-    readonly devices: DeviceService;
     /** 宿主全部工作区（含 path）；用于解析父目录，授权过滤在服务内完成。 */
     readonly listWorkspaces: () => Promise<readonly DirectoryWorkspace[]>;
     readonly admin?: WorkspaceAdminPort;
@@ -57,7 +53,8 @@ export class WorkspaceService {
     }
 
     /** 宿主当前能提供的能力位；由 hello 按协商 minor 过滤后再下发。 */
-    capabilities(): string[] {
+    capabilities(context: AuthenticatedDeviceContext): string[] {
+        if (!this.#canManage(this.#deps.access.current(context))) return [];
         const admin = this.#deps.admin;
         const browse = this.#deps.browse;
         const capabilities: string[] = [];
@@ -127,8 +124,7 @@ export class WorkspaceService {
      * 把一个已浏览到的目录登记为工作区。
      *
      * 与旧 `workspaceAdopt` 的区别：不再消费桌面 pick，路径由设备在浏览页给出。
-     * 权限模型随之放宽为"设备只要控制权限即可登记本机可访问的目录"，这是产品
-     * 明确选择的取舍（整盘可浏览）；注册表侧仍只做只增授权。
+     * 只有完整控制且授权范围为全部工作区的设备可用。
      * @param context - 已鉴权设备。
      * @param request - `{path}`。
      * @returns 登记或复用的工作区。
@@ -144,7 +140,6 @@ export class WorkspaceService {
         const admin = this.#requireAdmin();
         const path = requiredPath(object(request).path);
         const created = await admin.adoptPath(path).catch(() => fail('WORKSPACE_REGISTER_FAILED'));
-        this.#grant(device, created.workspace_id);
         this.#log('workspace.register', device, {
             workspace_id: created.workspace_id,
             created: created.created,
@@ -180,7 +175,6 @@ export class WorkspaceService {
             return fail('WORKSPACE_PARENT_FORBIDDEN');
         }
         const created = await admin.createFolder(parent.path, name).catch(() => fail('WORKSPACE_CREATE_FAILED'));
-        this.#grant(device, created.workspace_id);
         this.#log('workspace.create', device, {
             mode: 'folder',
             workspace_id: created.workspace_id,
@@ -304,7 +298,6 @@ export class WorkspaceService {
         // 先消费再创建：同一 pick 不允许重复登记。
         this.#picks.delete(state.pick_id);
         const created = await admin.adoptPath(path).catch(() => fail('WORKSPACE_CREATE_FAILED'));
-        this.#grant(device, created.workspace_id);
         this.#log('workspace.create', device, {
             mode: 'pick',
             workspace_id: created.workspace_id,
@@ -324,10 +317,19 @@ export class WorkspaceService {
         this.#timers.clear();
     }
 
-    /** 工作区操作都要求控制权限：只读设备只能看列表。 */
+    /** A chat grant must never expand its scope by registering an arbitrary directory. */
+    #canManage(device: Device): boolean {
+        return (
+            hasLiveWorkspaceScope(device) &&
+            device.scopes.includes('read.session') &&
+            device.scopes.includes('control.session') &&
+            device.scopes.includes('respond.approval')
+        );
+    }
+
     #requireControl(context: AuthenticatedDeviceContext): Device {
         const device = this.#deps.access.current(context);
-        if (!device.scopes.includes('control.session')) return fail('FORBIDDEN');
+        if (!this.#canManage(device)) return fail('FORBIDDEN');
         return device;
     }
 
@@ -344,12 +346,6 @@ export class WorkspaceService {
         const state = this.#picks.get(pickId);
         if (state === undefined || state.device_id !== device.device_id) return fail('WORKSPACE_PICK_UNKNOWN');
         return state;
-    }
-
-    /** 新工作区并入设备授权；只增不减，不轮换 revision。 */
-    #grant(device: Device, workspaceId: string): void {
-        if (device.workspace_ids.includes(workspaceId)) return;
-        this.#deps.devices.addWorkspaceGrant(device.device_id, workspaceId);
     }
 
     /** 审计日志只带设备与工作区 id，不写完整路径。 */

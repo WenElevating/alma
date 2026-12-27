@@ -92,6 +92,7 @@ export interface AlmaCreateThreadInput {
     model?: string;
     /** 工作区 id；省略时由 Alma 取默认/临时工作区。 */
     workspaceId?: string;
+    noProject?: boolean;
     /** 思考强度档位。 */
     reasoningEffort?: string;
 }
