@@ -192,6 +192,10 @@ const presetNames: Record<string, string> = {
     'workspace-write': '工作区内修改',
     'danger-full-access': '完全权限',
     auto: '自动审查 EXP',
+    build: '修改前询问',
+    guarded: '自主执行',
+    plan: '仅规划',
+    yolo: '完全权限',
 };
 
 /** The Agent owns membership and order. This table only translates familiar names. */

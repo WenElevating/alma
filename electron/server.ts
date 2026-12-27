@@ -14662,12 +14662,28 @@ Write it in the same language as the user's message (or the agent's reply if the
                         throw new Error('Agent permissions changed');
                     if (agentMeta?.agentEffort && findThoughtLevelConfigOption(rawModel.sessionResponse)?.currentValue !== agentMeta.agentEffort)
                         throw new Error('Agent effort changed');
-                    if (!acpConfig.savedAgentSession)
-                        databaseService.updateThread(options.threadId, {
+                    const storedOptions = Array.isArray(agentMeta?.agentOptions) ? agentMeta.agentOptions : [];
+                    const permissionsChanged =
+                        state.options.length > 0 &&
+                        (agentMeta?.agentPermission !== state.current || JSON.stringify(storedOptions) !== JSON.stringify(state.options));
+                    if (!acpConfig.savedAgentSession || permissionsChanged) {
+                        const updated = databaseService.updateThread(options.threadId, {
                             metadata: {
-                                agentBinding: { providerId: provider.id, sessionId: rawModel.sessionId, cwd: acpConfig.cwd, command: provider.acpCommand },
+                                ...(!acpConfig.savedAgentSession
+                                    ? {
+                                          agentBinding: {
+                                              providerId: provider.id,
+                                              sessionId: rawModel.sessionId,
+                                              cwd: acpConfig.cwd,
+                                              command: provider.acpCommand,
+                                          },
+                                      }
+                                    : {}),
+                                ...(permissionsChanged ? { agentPermission: state.current, agentOptions: state.options } : {}),
                             } as never,
                         });
+                        if (updated && permissionsChanged) this.broadcastThreadSync('thread_updated', updated);
+                    }
                 }
                 model = acpModel;
                 break;

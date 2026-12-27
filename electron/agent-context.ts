@@ -86,19 +86,47 @@ export function permissionIds(values: unknown[]): string[] {
 /** Only expose explicitly supported sandbox presets, never infer them from global approval. */
 export function permissionState(model: AcpLanguageModelLike) {
     const select = model.sessionResponse?.configOptions?.find(item => item.id === 'permission_preset');
-    const options = permissionIds(select?.options?.map(option => option.value) ?? []);
-    return { options, current: typeof select?.currentValue === 'string' ? select.currentValue : null };
+    if (select !== undefined) {
+        const options = permissionIds(select.options?.map(option => option.value) ?? []);
+        return { options, current: typeof select.currentValue === 'string' ? select.currentValue : null };
+    }
+    // ACP agents that expose permission modes (ZCode: build/guarded/plan/yolo) instead of a
+    // permission_preset select use session modes as their permission presets.
+    const modes = model.sessionResponse?.modes;
+    const list = Array.isArray(modes?.availableModes) ? modes.availableModes : [];
+    const options = permissionIds(list.map(mode => mode?.id));
+    return { options, current: typeof modes?.currentModeId === 'string' ? modes.currentModeId : null };
 }
 
 /** Confirm the effective state of this exact live session, including changes to the option catalog. */
 export async function setPermission(model: AcpLanguageModelLike, value: string) {
+    const select = model.sessionResponse?.configOptions?.find(item => item.id === 'permission_preset');
+    if (select !== undefined) {
+        const { sessionId, connection } = model;
+        if (!sessionId || !connection?.setSessionConfigOption || !permissionState(model).options.includes(value)) {
+            throw new Error('Permission unavailable');
+        }
+        const response = (await connection.setSessionConfigOption({ sessionId, configId: 'permission_preset', value })) as AcpSessionResponseLike;
+        if (model.sessionId !== sessionId || !Array.isArray(response?.configOptions)) throw new Error('Permission not confirmed');
+        model.sessionResponse = { ...model.sessionResponse, configOptions: response.configOptions };
+        const state = permissionState(model);
+        if (state.current !== value || !state.options.includes(value)) throw new Error('Permission mismatch');
+        return state;
+    }
     const { sessionId, connection } = model;
-    if (!sessionId || !connection?.setSessionConfigOption || !permissionState(model).options.includes(value)) {
+    const modes = model.sessionResponse?.modes;
+    const list = Array.isArray(modes?.availableModes) ? modes.availableModes : [];
+    if (
+        !sessionId ||
+        typeof connection?.setSessionMode !== 'function' ||
+        !list.some(mode => mode?.id === value) ||
+        !permissionState(model).options.includes(value)
+    ) {
         throw new Error('Permission unavailable');
     }
-    const response = (await connection.setSessionConfigOption({ sessionId, configId: 'permission_preset', value })) as AcpSessionResponseLike;
-    if (model.sessionId !== sessionId || !Array.isArray(response?.configOptions)) throw new Error('Permission not confirmed');
-    model.sessionResponse = { ...model.sessionResponse, configOptions: response.configOptions };
+    await connection.setSessionMode({ sessionId, modeId: value });
+    if (model.sessionId !== sessionId) throw new Error('Permission not confirmed');
+    model.sessionResponse = { ...model.sessionResponse, modes: { ...modes, currentModeId: value } };
     const state = permissionState(model);
     if (state.current !== value || !state.options.includes(value)) throw new Error('Permission mismatch');
     return state;

@@ -58,4 +58,23 @@ describe('managed ACP session', () => {
         await expect(setPermission(model, 'workspace-write')).rejects.toThrow();
         expect(write).toHaveBeenCalledWith({ sessionId: 's', configId: 'permission_preset', value: 'workspace-write' });
     });
+    it('uses ACP session modes as permission presets when no permission_preset option exists', async () => {
+        const modes = {
+            currentModeId: 'build',
+            availableModes: [
+                { id: 'build', name: 'Ask before changes' },
+                { id: 'guarded', name: 'Autonomous mode' },
+                { id: 'plan', name: 'Plan mode' },
+                { id: 'yolo', name: 'Full access' },
+            ],
+        };
+        const write = vi.fn(async () => ({}));
+        const model = { sessionId: 's', sessionResponse: { modes }, connection: { setSessionMode: write } };
+        expect(permissionState(model)).toEqual({ options: ['build', 'guarded', 'plan', 'yolo'], current: 'build' });
+        await expect(setPermission(model, 'unknown')).rejects.toThrow();
+        expect(write).not.toHaveBeenCalled();
+        expect(await setPermission(model, 'guarded')).toEqual({ options: ['build', 'guarded', 'plan', 'yolo'], current: 'guarded' });
+        expect(write).toHaveBeenCalledWith({ sessionId: 's', modeId: 'guarded' });
+        expect(permissionState(model).current).toBe('guarded');
+    });
 });

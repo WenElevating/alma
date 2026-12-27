@@ -41,6 +41,7 @@ export interface AcpSessionResponseLike {
     sessionId?: string;
     models?: { currentModelId?: string; availableModels?: Array<{ modelId?: string }> } | null;
     configOptions?: AcpConfigOption[] | null;
+    modes?: { currentModeId?: unknown; availableModes?: Array<{ id?: unknown; name?: unknown }> | null } | null;
 }
 
 /** The parts of `ACPLanguageModel` (acp-ai-provider) this module relies on. */
@@ -50,6 +51,7 @@ export interface AcpLanguageModelLike {
     currentModelId?: string | null;
     connection?: {
         setSessionConfigOption?: (params: { sessionId: string; configId: string; value: string }) => Promise<unknown>;
+        setSessionMode?: (params: { sessionId: string; modeId: string }) => Promise<unknown>;
     } | null;
     setModel?: (modelId: string) => Promise<void>;
     startSession?: (...args: unknown[]) => Promise<void>;
