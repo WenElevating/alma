@@ -291,6 +291,34 @@ export function assistantTextFromCompleted(event: ZcodeEvent): string {
     return str(obj(event.payload).response);
 }
 
+/** `model.streaming` 里的增量片段：推理思考或最终回答正文。 */
+export interface StreamChunk {
+    /** reasoning 进入思考区，text 进入回答正文。 */
+    kind: 'reasoning' | 'text';
+    delta: string;
+}
+
+/**
+ * 把 ZCode 的 `model.streaming` 事件映射为增量文本。
+ *
+ * ZCode 流式事件 `kind` 包含 `text_delta` 与 `reasoning_delta`（以及成对的
+ * start/end、工具输入等）；这里只取有内容的文本增量，其余由工具事件与
+ * `turn.completed` 处理。
+ *
+ * @param event - ZCode 事件。
+ * @returns 增量；不是流式文本事件或内容为空返回 null。
+ */
+export function streamChunkFromEvent(event: ZcodeEvent): StreamChunk | null {
+    if (event.type !== 'model.streaming') return null;
+    const payload = obj(event.payload);
+    const delta = str(payload.delta);
+    if (delta === '') return null;
+    const kind = str(payload.kind);
+    if (kind === 'reasoning_delta') return { kind: 'reasoning', delta };
+    if (kind === 'text_delta') return { kind: 'text', delta };
+    return null;
+}
+
 /**
  * 取事件时间（毫秒）。
  *

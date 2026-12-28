@@ -415,6 +415,96 @@ test('ZCode ACP 桥：initialize → session/new → prompt → 权限/提问 �
     }
 });
 
+test('ACP streams ZCode reasoning and answer chunks without duplicating the completed response', async t => {
+    const { host, client } = bridge(t);
+    const created = (await client.request('session/new', { cwd: '/tmp/demo', mcpServers: [] })) as { sessionId: string };
+    const updatesFrom = (start: number) =>
+        client.notifications
+            .slice(start)
+            .filter(item => item.method === 'session/update')
+            .map(item => item.params.update as { sessionUpdate: string; content?: { type?: string; text?: string } });
+
+    const first = client.request('session/prompt', { sessionId: created.sessionId, prompt: [{ type: 'text', text: '算一下' }] });
+    await host.waitFor(frame => frame.method === 'session/send' && frame.params!.content === '算一下');
+    host.push('session/event', { seq: 1, sessionId: created.sessionId, turnId: 't1', type: 'turn.started', payload: { input: '算一下' } });
+    host.push('session/event', {
+        seq: 2,
+        sessionId: created.sessionId,
+        turnId: 't1',
+        type: 'model.streaming',
+        payload: { assistantMessageId: 'a1', kind: 'reasoning_start' },
+    });
+    host.push('session/event', {
+        seq: 3,
+        sessionId: created.sessionId,
+        turnId: 't1',
+        type: 'model.streaming',
+        payload: { assistantMessageId: 'a1', kind: 'reasoning_delta', delta: '先算' },
+    });
+    host.push('session/event', {
+        seq: 4,
+        sessionId: created.sessionId,
+        turnId: 't1',
+        type: 'model.streaming',
+        payload: { assistantMessageId: 'a1', kind: 'reasoning_delta', delta: '乘法' },
+    });
+    host.push('session/event', {
+        seq: 5,
+        sessionId: created.sessionId,
+        turnId: 't1',
+        type: 'model.streaming',
+        payload: { assistantMessageId: 'a1', kind: 'text_delta', delta: '391' },
+    });
+    host.push('session/event', {
+        seq: 6,
+        sessionId: created.sessionId,
+        turnId: 't1',
+        type: 'model.streaming',
+        payload: { assistantMessageId: 'a1', kind: 'text_delta', delta: '。' },
+    });
+    host.push('session/event', {
+        seq: 7,
+        sessionId: created.sessionId,
+        turnId: 't1',
+        type: 'turn.completed',
+        payload: { response: '391。', resultType: 'success' },
+    });
+    assert.deepEqual(await first, { stopReason: 'end_turn' });
+    await eventually(() => (updatesFrom(0).length >= 4 ? true : null));
+    assert.deepEqual(updatesFrom(0), [
+        { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '先算' } },
+        { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '乘法' } },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '391' } },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '。' } },
+    ]);
+
+    // 完成事件只用来补流式期间没发过的尾巴，不重复已发正文。
+    const beforeSecond = client.notifications.length;
+    const second = client.request('session/prompt', { sessionId: created.sessionId, prompt: [{ type: 'text', text: '继续' }] });
+    await host.waitFor(frame => frame.method === 'session/send' && frame.params!.content === '继续');
+    host.push('session/event', { seq: 8, sessionId: created.sessionId, turnId: 't2', type: 'turn.started', payload: { input: '继续' } });
+    host.push('session/event', {
+        seq: 9,
+        sessionId: created.sessionId,
+        turnId: 't2',
+        type: 'model.streaming',
+        payload: { assistantMessageId: 'a2', kind: 'text_delta', delta: '前半' },
+    });
+    host.push('session/event', {
+        seq: 10,
+        sessionId: created.sessionId,
+        turnId: 't2',
+        type: 'turn.completed',
+        payload: { response: '前半后半', resultType: 'success' },
+    });
+    assert.deepEqual(await second, { stopReason: 'end_turn' });
+    await eventually(() => (updatesFrom(beforeSecond).length >= 2 ? true : null));
+    assert.deepEqual(updatesFrom(beforeSecond), [
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '前半' } },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '后半' } },
+    ]);
+});
+
 test('ACP load recreates an unpersisted ZCode session under the same ACP id', async t => {
     const { host, client } = bridge(t);
     delete host.defaultResponses['session/resume'];

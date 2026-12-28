@@ -20,6 +20,7 @@ import {
     parseModelId,
     permissionOutcomeToZcode,
     questionOutcomeToZcode,
+    streamChunkFromEvent,
     toAcpModels,
     toAcpModes,
     toAcpPermissionRequest,
@@ -99,6 +100,10 @@ interface AcpSession {
 interface PendingPrompt {
     turnId?: string;
     seenTools: Set<string>;
+    /** 本轮是否已流式发送过正文；完成后不再重发整段回答。 */
+    sentText: boolean;
+    /** 已流式发送的正文，用于在完成事件只带最终回答时补齐尚未发过的尾部。 */
+    streamedText: string;
     timer: NodeJS.Timeout;
     cancelling: boolean;
     /** 完成时兑现 stopReason 响应。 */
@@ -354,7 +359,15 @@ export class ZcodeAcpServer {
                 },
                 this.#options.promptTimeoutMs ?? 30 * 60_000
             );
-            const pending = { resolve, reject, timer, cancelling: false, seenTools: new Set<string>() };
+            const pending = {
+                resolve,
+                reject,
+                timer,
+                cancelling: false,
+                seenTools: new Set<string>(),
+                sentText: false,
+                streamedText: '',
+            };
             this.#pendingPrompts.set(sessionId, pending);
             void server.request('session/send', { sessionId: zcodeId, content: text }).catch(error => {
                 if (this.#pendingPrompts.get(sessionId) === pending && !pending.cancelling) {
@@ -503,6 +516,25 @@ export class ZcodeAcpServer {
         if (!pending) return;
         if (event.type === 'turn.started' && event.turnId) pending.turnId = event.turnId;
         if (event.turnId && pending.turnId && pending.turnId !== event.turnId) return;
+        if (event.type === 'model.streaming') {
+            const chunk = streamChunkFromEvent(event);
+            if (chunk !== null) {
+                if (chunk.kind === 'reasoning') {
+                    this.#notifyUpdate(sessionId, {
+                        sessionUpdate: 'agent_thought_chunk',
+                        content: { type: 'text', text: chunk.delta },
+                    });
+                } else {
+                    pending.sentText = true;
+                    pending.streamedText += chunk.delta;
+                    this.#notifyUpdate(sessionId, {
+                        sessionUpdate: 'agent_message_chunk',
+                        content: { type: 'text', text: chunk.delta },
+                    });
+                }
+            }
+            return;
+        }
         if (event.type === 'tool.updated') {
             const update = toolUpdateFromEvent(event, pending.seenTools);
             if (update !== null) this.#notifyUpdate(sessionId, update);
@@ -513,11 +545,14 @@ export class ZcodeAcpServer {
                 this.#rejectPrompt(sessionId, new JsonRpcError(-32603, str(obj(event.payload?.error).message) || 'ZCode turn failed'));
                 return;
             }
+            // 流式增量已覆盖回答时不再重发整段正文；没有流式事件时退回完成事件
+            // 里的最终回答，只补尚未发过的尾部。
             const text = assistantTextFromCompleted(event);
-            if (text !== '') {
+            const remaining = !pending.sentText ? text : text.startsWith(pending.streamedText) ? text.slice(pending.streamedText.length) : '';
+            if (remaining !== '') {
                 this.#notifyUpdate(sessionId, {
                     sessionUpdate: 'agent_message_chunk',
-                    content: { type: 'text', text },
+                    content: { type: 'text', text: remaining },
                 });
             }
             const resultType = str(obj(event.payload).resultType);
