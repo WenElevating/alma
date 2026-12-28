@@ -11,6 +11,7 @@ import (
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/providers"
+	"github.com/yetone/alma/server-go/internal/relaytrust"
 )
 
 // DefaultRelayURL is DEFAULT_MOBILE_RELAY_URL.
@@ -123,6 +124,10 @@ func (h *Hub) fetchTurn() ([]any, float64) {
 	client := http.DefaultClient
 	if h.cfg.Client != nil {
 		client = h.cfg.Client()
+	}
+	if st != nil {
+		relay, _ := jsonx.AsObject(st.Val("mobileRelay"))
+		client = relaytrust.Client(client, base, relaytrust.Stored(relay, base))
 	}
 	resp, err := client.Do(req)
 	if err != nil {

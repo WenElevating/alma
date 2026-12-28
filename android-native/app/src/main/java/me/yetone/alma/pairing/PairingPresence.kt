@@ -68,7 +68,10 @@ object PairingPresenceProbe {
     suspend fun probeWithIdentity(link: PairingLink): Pair<PairingPresence?, MacIdentity?> = withContext(Dispatchers.IO) {
         val url = url(link) ?: return@withContext null to null
         try {
-            client.newCall(Request.Builder().url(url).get().build()).execute().use { r ->
+            val request = Request.Builder().url(url).get().build()
+            val call = link.relayCertificate?.presenceCall(client, request) ?: client.newCall(request)
+            call.execute().use { r ->
+                if (link.relayCertificate != null && r.isRedirect) return@withContext null to null
                 val state = classify(link.e2e, r.code, r.header(OFFLINE_HEADER) != null)
                 val identity = if (!link.e2e && state == PairingPresence.Online) {
                     runCatching { MacIdentity.of(JsonValue.parse(r.body?.string() ?: "")) }.getOrNull()

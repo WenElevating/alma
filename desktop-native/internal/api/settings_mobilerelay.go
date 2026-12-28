@@ -25,17 +25,18 @@ type MobileRelayPhones struct {
 
 // MobileRelayStatus is GET /api/mobile-relay/status.
 type MobileRelayStatus struct {
-	Enabled       bool               `json:"enabled"`
-	ServerURL     string             `json:"serverUrl"`
-	E2EEncryption *bool              `json:"e2eEncryption"`
-	ConnectURL    *string            `json:"connectUrl"`
-	PairingLink   *string            `json:"pairingLink"`
-	HasToken      bool               `json:"hasToken"`
-	AccountEmail  *string            `json:"accountEmail"`
-	State         string             `json:"state"`
-	LastError     *string            `json:"lastError"`
-	ConnectedAt   *int64             `json:"connectedAt"`
-	Phones        *MobileRelayPhones `json:"phones"`
+	Enabled         bool               `json:"enabled"`
+	ServerURL       string             `json:"serverUrl"`
+	RelayCertSHA256 string             `json:"relayCertSha256,omitempty"`
+	E2EEncryption   *bool              `json:"e2eEncryption"`
+	ConnectURL      *string            `json:"connectUrl"`
+	PairingLink     *string            `json:"pairingLink"`
+	HasToken        bool               `json:"hasToken"`
+	AccountEmail    *string            `json:"accountEmail"`
+	State           string             `json:"state"`
+	LastError       *string            `json:"lastError"`
+	ConnectedAt     *int64             `json:"connectedAt"`
+	Phones          *MobileRelayPhones `json:"phones"`
 
 	LanFirewall    *N1MobileRelayLanFirewall `json:"lanFirewall"`    // n1: e5602717
 	AutoDeviceName string                    `json:"autoDeviceName"` // n1: 62685f9c
@@ -50,8 +51,26 @@ func (c *Client) MobileRelayStatus(ctx context.Context) (*MobileRelayStatus, err
 	return &out, nil
 }
 
+// MobileRelayCertificate describes the leaf served by this particular relay.
+type MobileRelayCertificate struct {
+	ServerURL string `json:"serverUrl"`
+	SHA256    string `json:"sha256"`
+	Issuer    string `json:"issuer"`
+	ExpiresAt string `json:"expiresAt"`
+	Trusted   bool   `json:"trusted"`
+}
+
+// MobileRelayCertificate only inspects the certificate. Never send a key or pairing code.
+func (c *Client) MobileRelayCertificate(ctx context.Context, serverURL string) (*MobileRelayCertificate, error) {
+	var out MobileRelayCertificate
+	if err := c.do(ctx, "POST", "/api/mobile-relay/certificate", map[string]string{"serverUrl": serverURL}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // MobileRelayPost POSTs body (nil for none) to one of the mobile-relay
-// actions (enable, disable, token, e2e, reconnect, regenerate). A failed
+// actions (enable, disable, token, e2e, reconnect, regenerate, certificate/revoke). A failed
 // request's error is the body's error, else "Request failed (status)".
 func (c *Client) MobileRelayPost(ctx context.Context, action string, body any) error {
 	err := c.do(ctx, "POST", "/api/mobile-relay/"+action, body, nil)

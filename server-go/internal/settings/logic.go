@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/relaytrust"
 )
 
 // The pure parts of electron/server.ts updateSettings / getSettings and the
@@ -51,6 +52,23 @@ func keepServerOwnedRemoteLaunch(incoming, stored *jsonx.Object) {
 			out.Delete(key)
 		}
 	}
+}
+
+// KeepLocalRelayTrust prevents settings snapshots and backups from granting
+// trust, restoring a revoked pin, or disabling E2E while a pin is in use.
+// Only the dedicated relay routes may change approval through Service.Mutate.
+func KeepLocalRelayTrust(relay, stored *jsonx.Object) {
+	url, _ := relay.Val("serverUrl").(string)
+	previous, _ := stored.Val("serverUrl").(string)
+	url = strings.TrimRight(url, "/")
+	if pin := relaytrust.Stored(stored, url); pin != "" && url != "" && url == strings.TrimRight(previous, "/") {
+		relay.Set("relayCertSha256", pin)
+		relay.Set("relayCertServerUrl", url)
+		relay.Set("e2eEncryption", true)
+		return
+	}
+	relay.Delete("relayCertSha256")
+	relay.Delete("relayCertServerUrl")
 }
 
 func clamp(v, lo, hi float64) float64 {
@@ -184,6 +202,10 @@ func mergeForUpdate(existing, incoming *jsonx.Object) *jsonx.Object {
 		base.Set(k, pluginKeys.Val(k))
 	}
 	merged := deepMerge(base, incoming)
+	if relay, ok := isMergeable(merged.Val("mobileRelay")); ok && incoming.Has("mobileRelay") {
+		stored, _ := isMergeable(existing.Val("mobileRelay"))
+		KeepLocalRelayTrust(relay, stored)
+	}
 
 	if a := merged.Val("agents"); jsonx.Truthy(a) && jsonx.IsJSObject(a) {
 		if n, err := normalizeManagedAgents(a); err == nil {

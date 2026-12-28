@@ -77,6 +77,7 @@ enum SocketMessage: Sendable {
 actor RelayTunnel {
     private let origin: URL
     private let code: String
+    private let relayCertificate: RelayCertificate?
     /// The ready link's socket: a WebSocket, or a WebRTC data channel.
     private var socket: TunnelSocket?
     private var receiveLoop: Task<Void, Never>?
@@ -361,9 +362,10 @@ actor RelayTunnel {
         var wrote = false
     }
 
-    init(origin: URL, code: String) {
+    init(origin: URL, code: String, relayCertificate: RelayCertificate? = nil) {
         self.origin = origin
         self.code = code
+        self.relayCertificate = relayCertificate
     }
 
     deinit {
@@ -1255,6 +1257,7 @@ actor RelayTunnel {
     /// relay a second attempt joins after `relayHedgeDelay` (see HedgedDial.swift).
     private func dial(_ url: URL, route: TunnelRoute, timeout: Duration, overCellular: Bool = false) async throws -> Link {
         let code = code
+        let certificate = route == .relay ? relayCertificate : nil
         let attempts = route == .relay ? Self.relayDialAttempts : 1
         let attempt = Task {
             do {
@@ -1265,7 +1268,7 @@ actor RelayTunnel {
                     discard: { $0.cancel() },
                     onLaunch: { n in if n > 0 { Log.relay.info("\(route.rawValue) handshake slow; trying a second connection alongside") } }
                 ) { _ in
-                    try await Self.handshake(url: url, code: code, route: route, timeout: timeout, overCellular: overCellular)
+                    try await Self.handshake(url: url, code: code, route: route, timeout: timeout, overCellular: overCellular, certificate: certificate)
                 }
             } catch is HedgedDial.Timeout {
                 throw DialError.failed(route == .relay ? String(localized: "Encrypted relay connection timed out") : String(localized: "Direct connection timed out"))
@@ -1282,14 +1285,14 @@ actor RelayTunnel {
         }
     }
 
-    private nonisolated static func handshake(url: URL, code: String, route: TunnelRoute, timeout: Duration, overCellular: Bool) async throws -> Link {
-        let config = URLSessionConfiguration.default
+    private nonisolated static func handshake(url: URL, code: String, route: TunnelRoute, timeout: Duration, overCellular: Bool, certificate: RelayCertificate?) async throws -> Link {
+        let config = certificate == nil ? URLSessionConfiguration.default : URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 20
         // The Mac's LAN address means nothing over bare cellular; through a
         // VPN riding cellular it can (see NetworkSnapshot.tunnelOnly).
         if route == .direct, !overCellular { config.allowsCellularAccess = false }
-        let session = URLSession(configuration: config)
+        let session = try RelayCertificate.session(configuration: config, url: url, certificate: certificate)
         let task = session.webSocketTask(with: url)
         task.maximumMessageSize = 64 * 1024 * 1024
         return try await handshake(socket: WebSocketTunnel(task: task, session: session), code: code, route: route, timeout: timeout) {

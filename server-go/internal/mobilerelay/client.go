@@ -12,8 +12,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -30,6 +32,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/relaye2e"
+	"github.com/yetone/alma/server-go/internal/relaytrust"
 )
 
 const (
@@ -591,7 +594,16 @@ func (c *Client) dialRelayHedged(ctx context.Context, target string) (*websocket
 func (c *Client) run(rc *relayConn, target, tokenHash string) {
 	ws, err := c.dialRelayHedged(rc.ctx, target)
 	if err != nil {
-		c.onClose(rc, 1006, "")
+		// Never put the dial URL (including the routing hash) in the UI or log.
+		var certErr *tls.CertificateVerificationError
+		switch {
+		case errors.Is(err, relaytrust.ErrChanged):
+			c.onClose(rc, 1006, relaytrust.ErrChanged.Error())
+		case errors.As(err, &certErr):
+			c.onClose(rc, 1006, "Relay certificate verification failed. Check the address and certificate in Remote Access.")
+		default:
+			c.onClose(rc, 1006, "")
+		}
 		return
 	}
 	ws.SetReadLimit(relayReadLimit)
@@ -764,6 +776,8 @@ func (c *Client) onClose(rc *relayConn, code int, reason string) {
 		c.onDisconnectLocked(ptr(RegisterTimeoutMessage))
 	case code == 1000:
 		c.onDisconnectLocked(nil)
+	case code == 1006 && strings.HasPrefix(reason, "Relay certificate"):
+		c.onDisconnectLocked(ptr(reason))
 	case code == relayCloseBadToken:
 		// The relay's `error` frame came just before; keep its words (or the
 		// expiry) rather than "Relay connection closed (4401: …)".

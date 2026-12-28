@@ -100,6 +100,7 @@ type mobileRelayState struct {
 
 	tokenInput, customRelayInput string
 	customKeyInput               string // a self-hosted relay's registration key
+	cert                         *mrCertificateReview
 	showManualToken              bool
 	showCustomRelay              bool
 	busy                         bool
@@ -233,7 +234,15 @@ func (a *App) settingsMobileRelay(c *ui.Context, p *theme.Palette) {
 	}
 	usingCustom := relayURL != mobileRelayDefaultURL
 	customURL := strings.TrimRight(strings.TrimSpace(st.customRelayInput), "/")
-	customValid := mobileRelayRelayRE.MatchString(customURL) && customURL != relayURL
+	editing := st.showCustomRelay && sAdvOpen["mobileRelay"]
+	target, pin := relayURL, status.RelayCertSHA256
+	if editing && customURL != "" && customURL != relayURL {
+		target, pin = customURL, ""
+	}
+	if st.cert != nil && (st.cert.url != target || st.cert.saved != pin || st.cert.editing != editing) {
+		st.cert = nil
+	}
+	customValid := mobileRelayRelayRE.MatchString(customURL) && customURL != relayURL && (st.cert == nil || st.cert.err != "")
 
 	xs := func(s string, fg ui.Color) ui.Element {
 		return ui.Text(c, s).FontSize(textXs).LineHeight(lhXs).TextColor(fg)
@@ -252,15 +261,7 @@ func (a *App) settingsMobileRelay(c *ui.Context, p *theme.Palette) {
 		if !customValid {
 			return
 		}
-		body := map[string]any{"serverUrl": customURL}
-		if key := strings.TrimSpace(st.customKeyInput); key != "" {
-			body["relayToken"] = key
-		}
-		a.mobileRelayPost(st, "enable", body, func(ok bool) {
-			if ok {
-				st.customRelayInput, st.customKeyInput, st.showCustomRelay = "", "", false
-			}
-		})
+		a.mobileRelayEnableCustom(st, customURL, st.customKeyInput, "")
 	}
 
 	// The pieces, placed below.
@@ -447,7 +448,7 @@ func (a *App) settingsMobileRelay(c *ui.Context, p *theme.Palette) {
 				})
 			})
 			on := status.E2EEncryption == nil || *status.E2EEncryption
-			if w7DisabledSwitch(c.Key("mr-e2e"), p, T("settings.mobileRelay.e2eTitle", "End-to-end encryption"), on, st.busy) { // w7_misc.go
+			if w7DisabledSwitch(c.Key("mr-e2e"), p, T("settings.mobileRelay.e2eTitle", "End-to-end encryption"), on, st.busy || status.RelayCertSHA256 != "") { // w7_misc.go
 				a.mobileRelayPost(st, "e2e", map[string]any{"enabled": !on}, nil)
 			}
 		})
@@ -532,7 +533,7 @@ func (a *App) settingsMobileRelay(c *ui.Context, p *theme.Palette) {
 				if usingCustom {
 					ph = relayURL
 				}
-				in := g5Input(c.Key("mr-custom-url"), p, &st.customRelayInput, ph).Grow(1).Font(theme.FontMono).FontSize(textXs).OnTextKey(e2ImeEnter) // e2_ime.go
+				in := g5Input(c.Key("mr-custom-url"), p, &st.customRelayInput, ph).Grow(1).Font(theme.FontMono).FontSize(textXs).Disabled(st.busy).OnTextKey(e2ImeEnter) // e2_ime.go
 				if in.Submitted() {
 					useCustom()
 				}
@@ -597,6 +598,9 @@ func (a *App) settingsMobileRelay(c *ui.Context, p *theme.Palette) {
 					save()
 				}
 			})
+			if editing {
+				a.mobileRelayCertificateBlock(c, p, st, target, pin, true)
+			}
 		})
 	}
 	// pairingLink: the connect link with Copy and Regenerate.
@@ -675,6 +679,9 @@ func (a *App) settingsMobileRelay(c *ui.Context, p *theme.Palette) {
 				}
 				errLine(false)
 				selfHostRow()
+				if !status.Enabled && !editing {
+					a.mobileRelayCertificateBlock(c, p, st, target, pin, false)
+				}
 				return
 			}
 			g5Hdr(c, p, siMobileRelayQrCode, T("settings.mobileRelay.pairTitle", "Pair your phone"), sgInlineX)
@@ -697,6 +704,9 @@ func (a *App) settingsMobileRelay(c *ui.Context, p *theme.Palette) {
 				e2eRow()
 				a.ws1UnlockRow(c, p) // ws1_unlock_windows.go: the lock screen from the phone
 				selfHostRow()
+				if !editing {
+					a.mobileRelayCertificateBlock(c, p, st, target, pin, false)
+				}
 			})
 		}
 

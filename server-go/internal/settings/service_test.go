@@ -115,6 +115,47 @@ func readMsg(t *testing.T, c *websocket.Conn) *jsonx.Object {
 	return obj(t, string(m))
 }
 
+func TestPutKeepsRelayCertificateConsentLocal(t *testing.T) {
+	r := newRig(t, true)
+	const approved = `{"serverUrl":"https://r:8443","relayCertSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","relayCertServerUrl":"https://r:8443","e2eEncryption":true}`
+	saveLocal := func(relay string) {
+		t.Helper()
+		if _, err := r.svc.Mutate(t.Context(), func(st *jsonx.Object) error {
+			st.Set("mobileRelay", obj(t, relay))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put := func(relay string) *jsonx.Object {
+		t.Helper()
+		w, err := r.do(t, r.svc.Put, "PUT", `{"mobileRelay":`+relay+`}`)
+		if err != nil || w.Code != 200 {
+			t.Fatalf("PUT: %v %d %s", err, w.Code, w.Body.String())
+		}
+		st, err := r.svc.Stored(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Val("mobileRelay").(*jsonx.Object)
+	}
+	untrusted := func(relay *jsonx.Object) {
+		t.Helper()
+		if relay.Has("relayCertSha256") || relay.Has("relayCertServerUrl") {
+			t.Errorf("unexpected certificate trust: %s", js(relay))
+		}
+	}
+	untrusted(put(approved))
+	saveLocal(approved)
+	got := put(`{"enabled":true,"relayCertSha256":null,"relayCertServerUrl":"https://other","e2eEncryption":false}`)
+	if got.Val("enabled") != true || got.Val("e2eEncryption") != true || got.Val("relayCertSha256") != strings.Repeat("a", 64) || got.Val("relayCertServerUrl") != "https://r:8443" {
+		t.Errorf("stale snapshot changed local approval: %s", js(got))
+	}
+	untrusted(put(`{"serverUrl":"https://r:9443"}`))
+	saveLocal(`{"serverUrl":"https://r:8443"}`)
+	untrusted(put(approved))
+}
+
 func TestGetPutResetFlow(t *testing.T) {
 	r := newRig(t, false)
 	c := r.dial(t)

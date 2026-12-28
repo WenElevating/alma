@@ -295,9 +295,14 @@ func baseTransport() *http.Transport {
 	}
 }
 
+type cloneableTransport interface {
+	http.RoundTripper
+	Clone() *http.Transport
+}
+
 // transportFor is getDispatcher: the proxy if one is set up, else an IPv4
 // pin, else the custom CA, else plain. loopback targets use plain.
-func transportFor(s netSettings, loopback bool) (http.RoundTripper, error) {
+func transportFor(s netSettings, loopback bool) (cloneableTransport, error) {
 	key := transportKey{}
 	if !loopback {
 		p := s.Proxy

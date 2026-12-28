@@ -107,6 +107,16 @@ var envTransport = func() *http.Transport {
 
 // RoundTrip routes one request.
 func (g GlobalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return g.transport(req).RoundTrip(req)
+}
+
+// CloneForRequest keeps the configured dialer and CA settings while isolating
+// a relay's certificate policy from the shared transports.
+func (g GlobalTransport) CloneForRequest(req *http.Request) *http.Transport {
+	return g.transport(req).Clone()
+}
+
+func (g GlobalTransport) transport(req *http.Request) cloneableTransport {
 	loopback := isLoopbackHost(req.URL.Hostname())
 	s := defaultNetSettings()
 	if !loopback && g.DB != nil {
@@ -122,9 +132,9 @@ func (g GlobalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	tr, err := transportFor(s, loopback)
 	if err != nil {
-		return envTransport.RoundTrip(req)
+		return envTransport
 	}
-	return tr.RoundTrip(req)
+	return tr
 }
 
 // GlobalClient is an http.Client for bare fetch(): GlobalTransport with

@@ -97,6 +97,15 @@ func (g rig) export(t *testing.T, q string) ([]string, map[string]string) {
 	return unzip(t, w.Body.Bytes())
 }
 
+func TestExportOmitsRelayCertificateConsent(t *testing.T) {
+	g := setup(t)
+	g.exec(t, `INSERT INTO app_settings VALUES ('default', '{"mobileRelay":{"serverUrl":"https://r","relayCertSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","relayCertServerUrl":"https://r","e2eEncryption":true}}')`)
+	_, files := g.export(t, "?include=settings")
+	if got := files["settings.json"]; strings.Contains(got, "relayCert") || !strings.Contains(got, `"serverUrl": "https://r"`) || !strings.Contains(got, `"e2eEncryption": true`) {
+		t.Fatal(got)
+	}
+}
+
 func TestExport(t *testing.T) {
 	g := setup(t)
 	names, files := g.export(t, "?include=threads,settings")

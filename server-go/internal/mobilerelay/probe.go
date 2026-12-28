@@ -30,6 +30,7 @@ import (
 
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/relaytrust"
 )
 
 // ProbePath is the route.
@@ -245,10 +246,7 @@ func (s *Service) probe(w http.ResponseWriter, r *http.Request, _ []byte, _ bool
 		httpx.JSON(w, r, 400, e)
 		return nil
 	}
-	var hc *http.Client
-	if s.Relay != nil && s.Relay.cfg.RelayHTTP != nil {
-		hc = s.Relay.cfg.RelayHTTP()
-	}
+	hc := relaytrust.Client(s.relayHTTP(), c.serverURL, c.relayCertSha256)
 	ctx := r.Context()
 	type hop struct {
 		key string

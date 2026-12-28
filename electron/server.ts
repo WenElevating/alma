@@ -166,7 +166,7 @@ import {
     sanitizeExclusions,
     withoutExcludedContextImages,
 } from './contextImages';
-import { MobileRelayClient, generateConnectCode, importedRelay } from './mobile-relay-client';
+import { MobileRelayClient, generateConnectCode, importedRelay, keepLocalRelayTrust } from './mobile-relay-client';
 import { LanDirectServer, manualTailnetHosts } from './lan-direct-server';
 import { MobileClientPresence, RECENT_WINDOW_MS as MOBILE_PRESENCE_RECENT_WINDOW_MS, isPhoneRequest } from './mobile-client-presence';
 import { MOBILE_DEVICE_HEADER, MobileDeviceRevokedError, MobilePushService, registerMobilePushGoBridge } from './mobile-push';
@@ -6608,6 +6608,9 @@ export class APIServer {
         });
         this.app.post('/api/mobile-relay/enable', async (req, res) => {
             try {
+                if (req.body?.relayCertSha256 !== undefined) {
+                    return res.status(409).json({ error: 'Relay certificate approval requires the native Go relay service.' });
+                }
                 const serverUrl = typeof req.body?.serverUrl === 'string' ? req.body.serverUrl.trim().replace(/\/+$/, '') : '';
                 if (!/^https?:\/\//.test(serverUrl)) {
                     return res.status(400).json({ error: 'Relay server URL must start with http:// or https://' });
@@ -6619,7 +6622,7 @@ export class APIServer {
                     serverUrl,
                     connectCode: current.connectCode || generateConnectCode(),
                     e2eEncryption: e2eEncryption ?? current.e2eEncryption,
-                    registrationKey: relayToken !== undefined ? relayToken || undefined : current.registrationKey,
+                    registrationKey: relayToken !== undefined ? relayToken || undefined : serverUrl === current.serverUrl ? current.registrationKey : undefined,
                 }));
                 res.json(this.getMobileRelayPublicStatus());
             } catch (error) {
@@ -22232,6 +22235,9 @@ Write it in the same language as the user's message (or the agent's reply if the
                 return result;
             };
             const mergedSettings = deepMerge({ ...existingData, ...pluginProviderKeys }, settingsData);
+            if (Object.prototype.hasOwnProperty.call(settingsData, 'mobileRelay')) {
+                keepLocalRelayTrust(mergedSettings.mobileRelay, existingData.mobileRelay);
+            }
 
             // Normalize managed-agent profiles at the WRITE boundary so the
             // stored ids ARE the canonical ids (normalizeAgentId). Previously
@@ -22820,9 +22826,10 @@ Write it in the same language as the user's message (or the agent's reply if the
         const now = Date.now();
         if (this.turnCache && this.turnCache.expiresAt > now) return this.turnCache.iceServers;
         if (this.turnInFlight) return this.turnInFlight;
+        const { serverUrl, registrationKey, relayCertSha256 } = this.readMobileRelaySettings();
+        if (relayCertSha256) return []; // Only the Go TURN client enforces the approved leaf.
         this.turnInFlight = (async () => {
             try {
-                const { serverUrl, registrationKey } = this.readMobileRelaySettings();
                 const base = serverUrl || DEFAULT_MOBILE_RELAY_URL;
                 const controller = new AbortController();
                 const timer = setTimeout(() => controller.abort(), 8000);
@@ -44057,7 +44064,14 @@ ${result.logs}
     // self-hosted reverse tunnel (relay-server/)
     // ------------------------------------------------------------------
 
-    private readMobileRelaySettings(): { enabled: boolean; serverUrl: string; connectCode: string; registrationKey?: string; e2eEncryption: boolean } {
+    private readMobileRelaySettings(): {
+        enabled: boolean;
+        serverUrl: string;
+        connectCode: string;
+        registrationKey?: string;
+        e2eEncryption: boolean;
+        relayCertSha256?: string;
+    } {
         try {
             const settingsRow = databaseService.getSettings();
             const settings = settingsRow?.settingsData ? JSON.parse(settingsRow.settingsData) : {};
@@ -44069,6 +44083,7 @@ ${result.logs}
                 serverUrl,
                 connectCode: typeof relay.connectCode === 'string' ? relay.connectCode : '',
                 registrationKey: typeof relay.registrationKey === 'string' && relay.registrationKey.length > 0 ? relay.registrationKey : undefined,
+                relayCertSha256: relay.relayCertServerUrl === serverUrl && typeof relay.relayCertSha256 === 'string' ? relay.relayCertSha256 : undefined,
                 // Default on: new pairings are encrypted unless explicitly disabled.
                 e2eEncryption: relay.e2eEncryption !== false,
             };
@@ -44109,7 +44124,9 @@ ${result.logs}
             const settingsRow = databaseService.getSettings();
             const settings = settingsRow?.settingsData ? JSON.parse(settingsRow.settingsData) : {};
             const next = mutate(this.readMobileRelaySettings());
-            settings.mobileRelay = { ...settings.mobileRelay, ...next };
+            const merged = { ...settings.mobileRelay, ...next };
+            keepLocalRelayTrust(merged, settings.mobileRelay);
+            settings.mobileRelay = merged;
             const saved = databaseService.saveSettings(JSON.stringify(settings));
             this.broadcastSettingsSync('settings_updated', JSON.parse(saved.settingsData));
         } finally {
@@ -44121,7 +44138,7 @@ ${result.logs}
     }
 
     private getMobileRelayPublicStatus() {
-        const { enabled, serverUrl, connectCode, e2eEncryption, registrationKey } = this.readMobileRelaySettings();
+        const { enabled, serverUrl, connectCode, e2eEncryption, registrationKey, relayCertSha256 } = this.readMobileRelaySettings();
         const paired = enabled && !!serverUrl && !!connectCode;
         // The QR / copy target. In E2E mode the connect code must NOT appear in
         // any URL that reaches the relay, so it rides out-of-band in the deep
@@ -44130,7 +44147,8 @@ ${result.logs}
         const pairingLink = !paired
             ? null
             : e2eEncryption
-              ? `alma://connect?u=${encodeURIComponent(serverUrl)}&k=${encodeURIComponent(connectCode)}&e2e=1`
+              ? `alma://connect?u=${encodeURIComponent(serverUrl)}&k=${encodeURIComponent(connectCode)}&e2e=1` +
+                (relayCertSha256 ? `&relayCertSha256=${encodeURIComponent(relayCertSha256)}` : '')
               : `alma://connect?u=${encodeURIComponent(`${serverUrl}/c/${connectCode}`)}`;
         // Best-effort display info from the relay token payload (unverified
         // decode — the relay does the real verification).
@@ -44147,6 +44165,7 @@ ${result.logs}
             enabled,
             serverUrl,
             e2eEncryption,
+            ...(relayCertSha256 ? { relayCertSha256 } : {}),
             // Plaintext connect URL for manual paste — only meaningful (and safe)
             // when E2E is off. Null in E2E mode; use the pairing link instead.
             connectUrl: paired && !e2eEncryption ? `${serverUrl}/c/${connectCode}` : null,
@@ -44274,7 +44293,7 @@ ${result.logs}
                           .filter(code => code !== cfg.connectCode)
                     : [];
             const key = shouldRun
-                ? JSON.stringify([cfg.serverUrl, cfg.connectCode, cfg.registrationKey ?? '', cfg.e2eEncryption, deviceName, retiredCodes])
+                ? JSON.stringify([cfg.serverUrl, cfg.connectCode, cfg.registrationKey ?? '', cfg.e2eEncryption, deviceName, retiredCodes, cfg.relayCertSha256])
                 : null;
             if (key === this.mobileRelayAppliedConfig) return;
 
@@ -44291,6 +44310,7 @@ ${result.logs}
                               serverUrl: cfg.serverUrl,
                               connectCode: cfg.connectCode,
                               registrationKey: cfg.registrationKey,
+                              relayCertSha256: cfg.relayCertSha256,
                               e2eEncryption: cfg.e2eEncryption,
                               deviceName,
                               retiredCodes,
@@ -44314,6 +44334,10 @@ ${result.logs}
             this.lanDirect = null;
             this.mobileRelayAppliedConfig = key;
             if (!shouldRun) return;
+            if (cfg.relayCertSha256) {
+                relayLog('error', 'A trusted relay certificate requires the native Go relay service.');
+                return;
+            }
 
             if (cfg.e2eEncryption) this.startLanDirect(cfg.connectCode);
             this.mobileRelay = new MobileRelayClient({
@@ -46690,6 +46714,7 @@ Return a JSON array of 4-5 suggestion strings.`;
                 if (settingsRecord?.settingsData) {
                     try {
                         data = JSON.parse(settingsRecord.settingsData);
+                        keepLocalRelayTrust(data?.mobileRelay);
                     } catch (e) {
                         console.warn('Could not parse settings:', e);
                     }

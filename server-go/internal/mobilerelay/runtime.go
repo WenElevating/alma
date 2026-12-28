@@ -18,6 +18,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/relaytrust"
 	"github.com/yetone/alma/server-go/internal/toolapproval"
 	"github.com/yetone/alma/server-go/internal/userquestion"
 )
@@ -106,7 +107,7 @@ func (rt *Runtime) Apply(config *jsonx.Object) {
 	key := "null"
 	if config != nil {
 		key = string(jsonx.Marshal([]any{config.Val("serverUrl"), config.Val("connectCode"), config.Val("registrationKey"),
-			config.Val("e2eEncryption"), config.Val("deviceName"), config.Val("retiredCodes")}))
+			config.Val("e2eEncryption"), config.Val("deviceName"), config.Val("retiredCodes"), config.Val("relayCertSha256")}))
 	}
 	if config != nil {
 		if f, ok := config.Val("logFile").(string); ok {
@@ -144,6 +145,7 @@ func (rt *Runtime) Apply(config *jsonx.Object) {
 	if rt.cfg.RelayHTTP != nil {
 		base.RelayHTTP = rt.cfg.RelayHTTP()
 	}
+	base.RelayHTTP = relaytrust.Client(base.RelayHTTP, base.ServerURL, str("relayCertSha256"))
 	t := defaultTiming
 	if rt.cfg.timing != nil {
 		t = *rt.cfg.timing

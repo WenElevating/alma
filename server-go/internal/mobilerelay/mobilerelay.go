@@ -44,6 +44,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/mcpclient"
+	"github.com/yetone/alma/server-go/internal/relaytrust"
 	"github.com/yetone/alma/server-go/internal/router"
 	"github.com/yetone/alma/server-go/internal/settings"
 )
@@ -87,6 +88,8 @@ type Service struct {
 func Register(r *router.Registry, s *Service) {
 	r.Handle(http.MethodGet, "/api/mobile-relay/status", Group, false, s.status)
 	r.Handle(http.MethodPost, "/api/mobile-relay/enable", Group, true, s.enable)
+	r.Handle(http.MethodPost, "/api/mobile-relay/certificate", Group, true, s.certificate)
+	r.Handle(http.MethodPost, "/api/mobile-relay/certificate/revoke", Group, true, s.revokeCertificate)
 	r.Handle(http.MethodPost, "/api/mobile-relay/token", Group, true, s.token)
 	r.Handle(http.MethodPost, "/api/mobile-relay/e2e", Group, true, s.e2e)
 	r.Handle(http.MethodPost, "/api/mobile-relay/disable", Group, false, s.disable)
@@ -129,6 +132,7 @@ type config struct {
 	serverURL       string
 	connectCode     string
 	registrationKey string // "" is undefined
+	relayCertSha256 string
 	e2e             bool
 }
 
@@ -176,6 +180,7 @@ func readConfig(st *jsonx.Object) (config, bool) {
 	if key, ok := relay.Val("registrationKey").(string); ok {
 		c.registrationKey = key
 	}
+	c.relayCertSha256 = relaytrust.Stored(relay, c.serverURL)
 	return c, true
 }
 
@@ -288,10 +293,14 @@ func publicStatus(c config, live *jsonx.Object) (*jsonx.Object, bool) {
 	if !ok {
 		return nil, false
 	}
-	paired := c.enabled && c.serverURL != "" && c.connectCode != ""
+	paired := c.enabled && c.serverURL != "" && c.connectCode != "" &&
+		(c.relayCertSha256 == "" || (c.e2e && relaytrust.Valid(c.relayCertSha256)))
 	out := jsonx.NewObject()
 	out.Set("enabled", c.enabled)
 	out.Set("serverUrl", c.serverURL)
+	if c.relayCertSha256 != "" {
+		out.Set("relayCertSha256", c.relayCertSha256)
+	}
 	out.Set("e2eEncryption", c.e2e)
 	if paired && !c.e2e {
 		out.Set("connectUrl", c.serverURL+"/c/"+c.connectCode)
@@ -302,7 +311,11 @@ func publicStatus(c config, live *jsonx.Object) (*jsonx.Object, bool) {
 	case !paired:
 		out.Set("pairingLink", nil)
 	case c.e2e:
-		out.Set("pairingLink", "alma://connect?u="+mcpclient.EncodeURIComponent(c.serverURL)+"&k="+mcpclient.EncodeURIComponent(c.connectCode)+"&e2e=1")
+		link := "alma://connect?u=" + mcpclient.EncodeURIComponent(c.serverURL) + "&k=" + mcpclient.EncodeURIComponent(c.connectCode) + "&e2e=1"
+		if c.relayCertSha256 != "" {
+			link += "&relayCertSha256=" + c.relayCertSha256
+		}
+		out.Set("pairingLink", link)
 	default:
 		out.Set("pairingLink", "alma://connect?u="+mcpclient.EncodeURIComponent(c.serverURL+"/c/"+c.connectCode))
 	}
@@ -411,6 +424,14 @@ func set(fs []field, key string, val any, undef bool) []field {
 // On success it has answered with the public status.
 func (s *Service) mutate(w http.ResponseWriter, r *http.Request, next func(c config, stored *jsonx.Object) []field) error {
 	after, live, err := s.write(r, next, true)
+	if errors.Is(err, errTrustConflict) {
+		httpx.Error(w, r, http.StatusConflict, err.Error())
+		return nil
+	}
+	if errors.Is(err, errTrustE2E) {
+		httpx.Error(w, r, http.StatusBadRequest, err.Error())
+		return nil
+	}
 	if errors.Is(err, httpx.ErrDefer) {
 		return err
 	}
@@ -450,7 +471,11 @@ func (s *Service) write(r *http.Request, next func(c config, stored *jsonx.Objec
 		if relay != nil {
 			merged = relay.Clone()
 		}
-		for _, f := range next(c, st) {
+		fields := next(c, st)
+		if fields == nil {
+			return errTrustConflict
+		}
+		for _, f := range fields {
 			if f.undef {
 				merged.Delete(f.key)
 			} else {
@@ -459,6 +484,9 @@ func (s *Service) write(r *http.Request, next func(c config, stored *jsonx.Objec
 		}
 		st.Set("mobileRelay", merged)
 		after, _ = readConfig(st)
+		if after.relayCertSha256 != "" && !after.e2e {
+			return errTrustE2E
+		}
 		if _, ok := accountEmail(after.registrationKey); withStatus && !ok {
 			return httpx.ErrDefer // a status this port would not compute
 		}
@@ -492,6 +520,17 @@ func (s *Service) enable(w http.ResponseWriter, r *http.Request, b []byte, over 
 		return nil
 	}
 	e2e, hasE2E := in.Val("e2eEncryption").(bool)
+	pin, hasPin := in.Val("relayCertSha256").(string)
+	if in.Has("relayCertSha256") {
+		if s.certificateRequestDenied(w, r) {
+			return nil
+		}
+		_, err := relaytrust.Address(serverURL)
+		if !hasPin || !relaytrust.Valid(pin) || err != nil {
+			httpx.Error(w, r, 400, "Invalid relay certificate fingerprint or HTTPS address")
+			return nil
+		}
+	}
 	relayToken, hasToken := in.Val("relayToken").(string)
 	if hasToken {
 		relayToken = jsonx.TrimJS(relayToken)
@@ -505,8 +544,14 @@ func (s *Service) enable(w http.ResponseWriter, r *http.Request, b []byte, over 
 			e2e = c.e2e
 		}
 		key := c.registrationKey
+		if serverURL != c.serverURL {
+			key = ""
+		}
 		if hasToken {
 			key = relayToken
+		}
+		if !hasPin && serverURL == c.serverURL {
+			pin = c.relayCertSha256
 		}
 		return []field{
 			{key: "enabled", val: true},
@@ -514,6 +559,8 @@ func (s *Service) enable(w http.ResponseWriter, r *http.Request, b []byte, over 
 			{key: "connectCode", val: code},
 			{key: "e2eEncryption", val: e2e},
 			{key: "registrationKey", val: key, undef: key == ""},
+			{key: "relayCertSha256", val: pin, undef: pin == ""},
+			{key: "relayCertServerUrl", val: serverURL, undef: pin == ""},
 		}
 	})
 }

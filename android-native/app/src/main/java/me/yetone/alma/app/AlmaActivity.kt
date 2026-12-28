@@ -253,7 +253,11 @@ class AlmaActivity : ComponentActivity() {
             return
         }
         val data = intent?.dataString ?: return
-        PairingLink.parse(data)?.let { app.pendingPairingLink = it; return }
+        PairingLink.parse(data)?.let {
+            // Another intent must never change the fingerprint under review.
+            if (app.pendingPairingLink == null && !app.reviewingScannedRelay) app.pendingPairingLink = it
+            return
+        }
         AlmaWidgetRoute.parse(data)?.let { action ->
             Log.app.info("widget $action")
             app.pendingIntent = PendingShortcut(action)

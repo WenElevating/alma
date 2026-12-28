@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/providers"
+	"github.com/yetone/alma/server-go/internal/relaytrust"
 	"github.com/yetone/alma/server-go/internal/router"
 	"github.com/yetone/alma/server-go/internal/routetest"
 )
@@ -363,6 +366,36 @@ func TestB66HostGoneTellsPhones(t *testing.T) {
 	host.Close(websocket.StatusNormalClosure, "")
 	want(t, read(t, ph), `{"type":"status","bound":false}`)
 	want(t, read(t, ph), `{"type":"tabs","tabs":[],"activeId":""}`)
+}
+
+func TestTurnRequiresApprovedRelayCertificate(t *testing.T) {
+	var sent atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent.Add(1)
+		if r.URL.Path != "/turn" || r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Error("wrong TURN request")
+		}
+		w.Write([]byte(`{"iceServers":[{"urls":["turn:example.test"]}]}`))
+	}))
+	defer srv.Close()
+	relay := jsonx.NewObject()
+	relay.Set("serverUrl", srv.URL)
+	relay.Set("registrationKey", "test-key")
+	relay.Set("relayCertServerUrl", srv.URL)
+	st := jsonx.NewObject()
+	st.Set("mobileRelay", relay)
+	h := New(Config{
+		Settings: func(context.Context) (*jsonx.Object, error) { return st, nil },
+		Client:   func() *http.Client { return providers.GlobalClient(nil) },
+	})
+	relay.Set("relayCertSha256", strings.Repeat("0", 64))
+	if got := h.iceServers(); len(got) != 0 || sent.Load() != 0 {
+		t.Fatal("sent credentials before verifying the approved fingerprint")
+	}
+	relay.Set("relayCertSha256", relaytrust.Fingerprint(srv.Certificate()))
+	if got := h.iceServers(); len(got) != 1 || sent.Load() != 1 {
+		t.Fatal("approved TURN request did not succeed")
+	}
 }
 
 func TestB66TurnFallbacks(t *testing.T) {

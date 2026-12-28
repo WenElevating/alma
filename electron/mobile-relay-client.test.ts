@@ -53,6 +53,7 @@ import {
     E2E_ONLY_MESSAGE,
     encodeRelayBinaryFrame,
     importedRelay,
+    keepLocalRelayTrust,
     MobileRelayClient,
     REGISTER_TIMEOUT_MESSAGE,
     RELAY_CLOSE_REPLACED,
@@ -661,6 +662,18 @@ describe('MobileRelayClient relay protocol 2', () => {
 });
 
 describe('importedRelay', () => {
+    it('never restores trust from another computer or a stale settings snapshot', () => {
+        const serverUrl = 'https://relay.example:8443';
+        const saved = { serverUrl, relayCertServerUrl: serverUrl, relayCertSha256: '1'.repeat(64), e2eEncryption: true };
+        const backup = { ...saved, relayCertSha256: '2'.repeat(64), e2eEncryption: false };
+        expect(importedRelay({}, backup)).toEqual({ serverUrl, e2eEncryption: false });
+        expect(importedRelay(saved, backup)).toEqual(saved);
+        const switched = { ...backup, serverUrl: 'https://relay.example:9443' };
+        keepLocalRelayTrust(switched, saved);
+        expect(switched).toEqual({ serverUrl: 'https://relay.example:9443', e2eEncryption: false });
+        keepLocalRelayTrust(backup);
+        expect(backup).toEqual({ serverUrl, e2eEncryption: false });
+    });
     it('keeps this computer’s pairing and takes the backup’s other relay settings', () => {
         const out = importedRelay(
             { enabled: true, connectCode: 'mine', retiredCodes: ['old-mine'] },

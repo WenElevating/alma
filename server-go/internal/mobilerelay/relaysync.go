@@ -40,9 +40,14 @@ func SyncConfig(st *jsonx.Object, deviceName, logFile string, now int64) (*jsonx
 			}
 		}
 	}
-	key := string(jsonx.Marshal([]any{c.serverURL, c.connectCode, c.registrationKey, c.e2e, deviceName, retired}))
-	cfg := jsonx.NewRecord(7)
+	parts := []any{c.serverURL, c.connectCode, c.registrationKey, c.e2e, deviceName, retired}
+	cfg := jsonx.NewRecord(8)
 	cfg.Set("serverUrl", c.serverURL)
+	if c.relayCertSha256 != "" {
+		cfg.Set("relayCertSha256", c.relayCertSha256)
+		parts = append(parts, c.relayCertSha256)
+	}
+	key := string(jsonx.Marshal(parts))
 	cfg.Set("connectCode", c.connectCode)
 	if c.registrationKey != "" {
 		cfg.Set("registrationKey", c.registrationKey)

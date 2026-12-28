@@ -16,8 +16,12 @@ import java.net.URLDecoder
 import java.time.Instant
 import java.util.UUID
 
-data class PairingLink(val target: URI, val e2e: Boolean, val code: String) {
+data class PairingLink(val target: URI, val e2e: Boolean, val code: String, val relayCertSha256: String? = null) {
     val host: String get() = target.host ?: target.toString()
+    internal val relayCertificate = relayCertSha256?.let {
+        require(e2e && code.isNotBlank())
+        RelayCertificate(target, it)
+    }
 
     companion object {
         fun parse(raw: String): PairingLink? {
@@ -38,7 +42,13 @@ data class PairingLink(val target: URI, val e2e: Boolean, val code: String) {
             if (scheme != "https" && scheme != "http") return null
             val e2e = items.firstOrNull { it.first == "e2e" }?.second == "1"
             val code = items.firstOrNull { it.first == "k" }?.second ?: ""
-            return PairingLink(target, e2e && code.isNotEmpty(), code)
+            val pin = items.firstOrNull { it.first == "relayCertSha256" }?.second
+            if (pin != null) {
+                for (key in listOf("u", "k", "e2e", "relayCertSha256")) {
+                    if (items.count { it.first == key } != 1) return null
+                }
+            }
+            return runCatching { PairingLink(target, e2e && code.isNotEmpty(), code, pin) }.getOrNull()
         }
     }
 }
@@ -102,14 +112,15 @@ data class Pairing(
 
 /** The saved pairings and which one is on screen. */
 object PairingStore {
-    private data class Row(val id: String, val target: String, val e2e: Boolean, val pairedAt: Instant, val name: String?, val deviceId: String? = null, val noDisplay: Boolean = false) {
-        fun json() = JsonValue.of("id" to id, "target" to target, "e2e" to e2e, "pairedAt" to Iso.format(pairedAt), "name" to name, "deviceId" to deviceId, "noDisplay" to noDisplay)
+    private data class Row(val id: String, val target: String, val e2e: Boolean, val pairedAt: Instant, val name: String?, val deviceId: String? = null, val noDisplay: Boolean = false, val relayCertSha256: String? = null) {
+        fun json() = JsonValue.of("id" to id, "target" to target, "e2e" to e2e, "pairedAt" to Iso.format(pairedAt), "name" to name, "deviceId" to deviceId, "noDisplay" to noDisplay, "relayCertSha256" to relayCertSha256)
 
         companion object {
             fun from(j: JsonValue): Row? {
                 val id = j["id"]?.string ?: return null
                 val t = j["target"]?.string ?: return null
-                return Row(id, t, j["e2e"]?.bool ?: false, Iso.parse(j["pairedAt"]?.string) ?: Instant.now(), j["name"]?.string, j["deviceId"]?.string, j["noDisplay"]?.bool ?: false)
+                val pin = j["relayCertSha256"]?.takeUnless { it.isNull }?.let { it.string ?: return null }
+                return Row(id, t, j["e2e"]?.bool ?: false, Iso.parse(j["pairedAt"]?.string) ?: Instant.now(), j["name"]?.string, j["deviceId"]?.string, j["noDisplay"]?.bool ?: false, pin)
             }
         }
     }
@@ -131,20 +142,33 @@ object PairingStore {
         val target = try { URI(r.target) } catch (_: Throwable) { return@mapNotNull null }
         val code = if (r.e2e) Keychain.get(codeKey(r.id)) ?: "" else ""
         if (r.e2e && code.isEmpty()) return@mapNotNull null
-        Pairing(r.id, PairingLink(target, r.e2e, code), r.pairedAt, r.name, r.deviceId, r.noDisplay)
+        val link = runCatching { PairingLink(target, r.e2e, code, r.relayCertSha256) }.getOrNull() ?: return@mapNotNull null
+        Pairing(r.id, link, r.pairedAt, r.name, r.deviceId, r.noDisplay)
     }
 
     var activeId: String?
         get() = Defaults.string(ACTIVE_KEY)
         set(v) { if (v == null) Defaults.remove(ACTIVE_KEY) else Defaults.set(ACTIVE_KEY, v) }
 
-    fun save(link: PairingLink): Pairing {
+    internal fun previousForSave(pairings: List<Pairing>, link: PairingLink): Pairing? {
+        // A legacy link must not silently strip a pin, including when the
+        // same endpoint is written with a trailing slash or explicit :443.
+        if (link.relayCertificate == null) {
+            require(pairings.none { it.link.code == link.code && it.link.relayCertificate?.covers(link.target) == true }) {
+                "This pairing already trusts a specific certificate. To use system trust, forget the device first and pair again."
+            }
+        }
+        return pairings.firstOrNull { it.isSameMac(link) }
+    }
+
+    fun save(link: PairingLink, confirmedRelayCertSha256: String? = null): Pairing {
+        require(link.relayCertSha256 == confirmedRelayCertSha256) { "Confirm the relay certificate before pairing." }
         val all = rows().toMutableList()
-        val existing = loadAll().firstOrNull { it.isSameMac(link) }
+        val existing = previousForSave(loadAll(), link)
         val id = existing?.id ?: UUID.randomUUID().toString().uppercase()
         if (link.e2e) Keychain.set(link.code, codeKey(id)) else Keychain.remove(codeKey(id))
         val now = Instant.now()
-        val row = Row(id, link.target.toString(), link.e2e, now, existing?.name, existing?.deviceId, existing?.noDisplay ?: false)
+        val row = Row(id, link.target.toString(), link.e2e, now, existing?.name, existing?.deviceId, existing?.noDisplay ?: false, confirmedRelayCertSha256)
         val i = all.indexOfFirst { it.id == id }
         if (i >= 0) all[i] = row else all.add(row)
         write(all)

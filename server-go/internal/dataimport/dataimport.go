@@ -47,6 +47,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/providers"
 	"github.com/yetone/alma/server-go/internal/router"
+	"github.com/yetone/alma/server-go/internal/settings"
 )
 
 // Group is the route's kill-switch name.
@@ -811,6 +812,7 @@ func importedRelay(stored, imported any) any {
 	}
 	out := in.Clone()
 	cur, _ := jsonx.AsObject(stored)
+	settings.KeepLocalRelayTrust(out, cur)
 	if code, _ := cur.Val("connectCode").(string); cur != nil && code != "" {
 		for _, k := range []string{"connectCode", "retiredCodes"} {
 			if v, has := cur.Get(k); has {

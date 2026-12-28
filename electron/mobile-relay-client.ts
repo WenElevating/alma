@@ -1188,6 +1188,29 @@ export function generateConnectCode(): string {
     return randomBytes(32).toString('base64url');
 }
 
+/** Only the local certificate confirmation route can grant trust. Never import a pin. */
+export function keepLocalRelayTrust(target: unknown, stored?: unknown): void {
+    if (!target || typeof target !== 'object' || Array.isArray(target)) return;
+    const out = target as Record<string, unknown>;
+    const cur = stored as Record<string, unknown> | undefined;
+    const url = typeof out.serverUrl === 'string' ? out.serverUrl.replace(/\/+$/, '') : '';
+    if (
+        url &&
+        typeof cur?.serverUrl === 'string' &&
+        cur.serverUrl.replace(/\/+$/, '') === url &&
+        cur.relayCertServerUrl === url &&
+        typeof cur.relayCertSha256 === 'string' &&
+        cur.relayCertSha256
+    ) {
+        out.relayCertSha256 = cur.relayCertSha256;
+        out.relayCertServerUrl = url;
+        out.e2eEncryption = true;
+    } else {
+        delete out.relayCertSha256;
+        delete out.relayCertServerUrl;
+    }
+}
+
 /**
  * The mobileRelay settings a backup import leaves: the backup's relay settings, never its pairing.
  * The relay serves one computer per code, so a code carried over from the backup's computer made
@@ -1197,6 +1220,7 @@ export function generateConnectCode(): string {
 export function importedRelay(stored: unknown, imported: unknown): unknown {
     if (!imported || typeof imported !== 'object' || Array.isArray(imported)) return imported;
     const out: Record<string, unknown> = { ...(imported as Record<string, unknown>) };
+    keepLocalRelayTrust(out, stored);
     const cur = stored && typeof stored === 'object' ? (stored as Record<string, unknown>) : null;
     if (cur && typeof cur.connectCode === 'string' && cur.connectCode) {
         for (const k of ['connectCode', 'retiredCodes']) {

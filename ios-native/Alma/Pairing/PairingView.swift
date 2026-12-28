@@ -10,6 +10,8 @@ struct PairingView: View {
     /// and hands back once paired.
     var onDone: (() -> Void)?
     @State private var scanning = false
+    @State private var scanned: String?
+    @State private var pending: PairingLink?
     @State private var pasting = false
     @State private var pasted = ""
     @State private var error: String?
@@ -68,8 +70,11 @@ struct PairingView: View {
             }
         }
         .background(Theme.Surface.background)
-        .fullScreenCover(isPresented: $scanning) {
-            QRScannerView(onCode: { code in scanning = false; apply(code) }, onCancel: { scanning = false })
+        .fullScreenCover(isPresented: $scanning, onDismiss: {
+            // Present the trust alert only after the camera has gone away.
+            if let code = scanned { scanned = nil; apply(code) }
+        }) {
+            QRScannerView(onCode: { code in scanned = code; scanning = false }, onCancel: { scanning = false })
         }
         .alert("Paste pairing link", isPresented: $pasting) {
             TextField("alma://connect?…", text: $pasted)
@@ -78,9 +83,10 @@ struct PairingView: View {
             Button("Connect") { apply(pasted); pasted = "" }
             Button("Cancel", role: .cancel) { pasted = "" }
         }
-        .alert("Couldn't pair", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button("OK") { error = nil }
-        } message: { Text(error ?? "") }
+        .pairingFailure($error)
+        .pairingConfirmation($pending) { link, certificate in
+            connect(link, confirming: certificate)
+        }
     }
 
     private func apply(_ raw: String) {
@@ -89,12 +95,49 @@ struct PairingView: View {
             Haptics.notify(.error)
             return
         }
+        if link.relayCertificate != nil { pending = link; return }
+        connect(link, confirming: nil)
+    }
+
+    private func connect(_ link: PairingLink, confirming certificate: RelayCertificate?) {
         do {
-            try app.pair(with: link)
+            try app.pair(with: link, confirming: certificate)
             Haptics.notify(.success)
             onDone?()
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+}
+
+extension View {
+    func pairingFailure(_ reason: Binding<String?>) -> some View {
+        let showing = Binding(get: { reason.wrappedValue != nil }, set: { if !$0 { reason.wrappedValue = nil } })
+        return alert("Couldn't pair", isPresented: showing, presenting: reason.wrappedValue) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { Text(verbatim: $0) }
+    }
+
+    /// The button uses the exact link presented, even if another deep link
+    /// arrives while the user compares the fingerprint with their computer.
+    func pairingConfirmation(_ pending: Binding<PairingLink?>, onConfirm: @escaping (PairingLink, RelayCertificate?) -> Void) -> some View {
+        let title: LocalizedStringKey = pending.wrappedValue?.relayCertificate == nil ? "Connect Alma to this computer?" : "Trust this relay certificate?"
+        let showing = Binding(get: { pending.wrappedValue != nil }, set: { if !$0 { pending.wrappedValue = nil } })
+        return alert(title, isPresented: showing, presenting: pending.wrappedValue) { link in
+            if let pin = link.relayCertificate {
+                Button("Trust and Connect") { onConfirm(link, pin) }
+            } else {
+                Button("Connect") { onConfirm(link, nil) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { link in
+            if let pin = link.relayCertificate {
+                let warning = String(localized: "Check this address and SHA-256 fingerprint on your computer. Trust only if both match. This applies only to this encrypted pairing.")
+                let lines = stride(from: 0, to: 64, by: 16).map { String(pin.sha256.dropFirst($0).prefix(16)) }
+                Text(verbatim: "\(warning)\n\n\(pin.address)\n\n\(lines.joined(separator: "\n"))")
+            } else {
+                Text(verbatim: "\(link.host)\n\(link.e2e ? String(localized: "End-to-end encrypted.") : String(localized: "Not end-to-end encrypted."))")
+            }
         }
     }
 }

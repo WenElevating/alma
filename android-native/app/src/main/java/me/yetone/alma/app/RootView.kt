@@ -38,6 +38,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.runtime.snapshotFlow
 import me.yetone.alma.design.*
 import me.yetone.alma.pairing.PairingView
+import me.yetone.alma.pairing.RelayCertificateAlert
 import me.yetone.alma.support.AppUpdate
 import me.yetone.alma.support.Haptics
 import me.yetone.alma.support.sharedStateMapOf
@@ -133,14 +134,25 @@ fun RootView(app: AppModel) {
                 onDismiss = { unpairedIntent = false },
             )
         }
+        var pairingError by remember { mutableStateOf<String?>(null) }
+        pairingError?.let { message ->
+            IosAlert("Couldn't pair", message, listOf(AlertButton("OK")), onDismiss = { pairingError = null })
+        }
         app.pendingPairingLink?.let { l ->
+            fun connect(pin: String? = null) {
+                runCatching { app.pair(l, pin) }.onFailure { pairingError = me.yetone.alma.support.ErrorText.of(it, "Couldn't pair") }
+            }
+            if (l.relayCertificate != null) {
+                RelayCertificateAlert(l, onDismiss = { app.pendingPairingLink = null }) { pin -> connect(pin) }
+                return@let
+            }
             IosAlert(
                 title = "Connect Alma to this computer?",
                 message = "${l.host}\n${if (l.e2e) "End-to-end encrypted." else "Not end-to-end encrypted."}",
                 buttons = listOf(
                     AlertButton("Cancel", AlertButton.Role.Cancel) { app.pendingPairingLink = null },
                     AlertButton("Connect") {
-                        runCatching { app.pair(l) }
+                        connect()
                         app.pendingPairingLink = null
                     },
                 ),

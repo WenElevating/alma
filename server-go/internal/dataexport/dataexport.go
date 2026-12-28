@@ -599,6 +599,12 @@ func storedSettings(db *sql.DB) (any, error) {
 	if err != nil {
 		return nil, errDefer // Node warns and exports {}
 	}
+	// Certificate approval belongs to this machine, not the backup.
+	st, _ := jsonx.AsObject(parsed)
+	if relay, ok := jsonx.AsObject(st.Val("mobileRelay")); ok {
+		relay.Delete("relayCertSha256")
+		relay.Delete("relayCertServerUrl")
+	}
 	return parsed, nil
 }
 

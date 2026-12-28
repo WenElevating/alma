@@ -138,6 +138,9 @@
 "Computer screen" = "电脑屏幕";
 "Connect" = "连接";
 "Connect Alma to this computer?" = "要把 Alma 连接到这台电脑吗？";
+"Trust this relay certificate?" = "信任此中继证书？";
+"Trust and Connect" = "信任并连接";
+"Check this address and SHA-256 fingerprint on your computer. Trust only if both match. This applies only to this encrypted pairing." = "请与电脑上显示的地址和 SHA-256 指纹逐一核对。两者完全一致时才可信任。信任仅适用于本次加密配对。";
 "Connected" = "已连接";
 "Connected · Direct" = "已连接 · 直连";
 "Connected · Local network" = "已连接 · 局域网直连";
@@ -178,6 +181,7 @@
 "Couldn't load the subagent" = "无法加载子 Agent";
 "Couldn't open" = "无法打开";
 "Couldn't pair" = "无法配对";
+"This link omits the trusted relay certificate. To use system trust, forget this device in Settings and pair again." = "此链接缺少已信任的中继证书指纹。若要改用系统信任，请先在设置中忘记此设备，再重新配对。";
 "Couldn't reach the computer" = "无法连接到电脑";
 "Couldn't save" = "无法保存";
 "Couldn't send" = "无法发送";

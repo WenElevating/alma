@@ -513,3 +513,8 @@
 "Allow in Chat" = "本对话允许";
 "Couldn't stop the agent" = "没能停止 Agent";
 "Download updates on Wi-Fi" = "Wi-Fi 下自动下载更新";
+"Trust this relay certificate?" = "信任此中继证书？";
+"Check this SHA-256 fingerprint on your computer. Cancel if it differs." = "请与电脑上显示的 SHA-256 指纹核对。如不一致，请取消。";
+"Trust applies only to this pairing. Forget the device to revoke it." = "仅对此次配对生效。移除设备即可撤销信任。";
+"Trust and Connect" = "信任并连接";
+"This pairing already trusts a specific certificate. To use system trust, forget the device first and pair again." = "此配对已信任指定证书。如需改用系统信任，请先移除该设备再重新配对。";

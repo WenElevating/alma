@@ -57,8 +57,11 @@ struct AlmaApp: App {
                 .background(WindowAppearanceAnchor())
                 .onAppear {
                     #if DEBUG
-                    // Pair a simulator run without the confirm alert: ALMA_DEV_PAIR=<alma://connect link>.
-                    if let raw = ProcessInfo.processInfo.environment["ALMA_DEV_PAIR"], let link = PairingLink.parse(raw) { try? app.pair(with: link) }
+                    // Simulator shortcuts cannot silently opt into private certificate trust.
+                    if let raw = ProcessInfo.processInfo.environment["ALMA_DEV_PAIR"], let link = PairingLink.parse(raw) {
+                        if link.relayCertificate != nil { app.pendingPairingLink = link }
+                        else { try? app.pair(with: link) }
+                    }
                     if let url = URL(string: DevFlags.openURL), !DevFlags.openURL.isEmpty {
                         Task { @MainActor in
                             try? await Task.sleep(for: .seconds(2))
@@ -85,7 +88,8 @@ struct AlmaApp: App {
                 .onChange(of: appearance) { _, raw in Appearance.apply(raw) }
                 .onOpenURL { url in
                     if let link = PairingLink.parse(url.absoluteString) {
-                        app.pendingPairingLink = link
+                        // A second URL must not replace the link being confirmed.
+                        if app.pendingPairingLink == nil { app.pendingPairingLink = link }
                     } else if url.scheme == "alma", url.host == "share" {
                         app.takeShares()
                     } else if let action = AlmaWidgetAction.parse(url) {

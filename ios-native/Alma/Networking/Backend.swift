@@ -268,10 +268,10 @@ final class RelayBackend: Backend, @unchecked Sendable {
     var displayName: String { host }
     var isEncrypted: Bool { true }
 
-    init(origin: URL, code: String, identity: BackendIdentity? = nil) {
+    init(link: PairingLink, identity: BackendIdentity? = nil) {
         self.identity = identity
-        tunnel = RelayTunnel(origin: origin, code: code)
-        host = origin.host ?? origin.absoluteString
+        tunnel = RelayTunnel(origin: link.target, code: link.code, relayCertificate: link.relayCertificate)
+        host = link.host
     }
 
     private let shutDown = Flag()

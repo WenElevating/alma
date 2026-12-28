@@ -30,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.TimeoutCancellationException
+import me.yetone.alma.pairing.PairingLink
 import me.yetone.alma.support.JsonValue
 import me.yetone.alma.support.Log
 import java.net.URI
@@ -126,7 +127,10 @@ class ResponseAcks {
 enum class MissedPong { Closed, Busy, AskAgain }
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class RelayTunnel(private val origin: URI, private val code: String) {
+class RelayTunnel(pairing: PairingLink) {
+    private val origin = pairing.target
+    private val code = pairing.code
+    private val relayCertificate = pairing.relayCertificate
     private val actor = Dispatchers.Default.limitedParallelism(1)
     private val scope = CoroutineScope(SupervisorJob() + actor)
 
@@ -1245,7 +1249,8 @@ class RelayTunnel(private val origin: URI, private val code: String) {
     private suspend fun handshake(url: URI, route: TunnelRoute, timeoutMs: Long, net: NetworkSnapshot?): Link {
         // The Mac's LAN address means nothing over cellular: bind to the local network.
         val address = if (route == TunnelRoute.Relay) relayAddress(url) else null
-        val ws = WsLink(url, if (route == TunnelRoute.Direct) net?.network?.socketFactory else null, address)
+        val factory = if (route == TunnelRoute.Direct) net?.network?.socketFactory else relayCertificate?.webSocketFactory(url)
+        val ws = WsLink(url, factory, address)
         return handshake(ws, route, timeoutMs, net) {
             ws.connect()
             try {

@@ -253,6 +253,27 @@ func TestImportSettingsFresh(t *testing.T) {
 	}
 }
 
+func TestImportRelayCertificateConsent(t *testing.T) {
+	r, db := setup(t)
+	const backup = `{"data":{"settings":{"mobileRelay":{"serverUrl":"https://r","relayCertSha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","relayCertServerUrl":"https://r","e2eEncryption":false}}}}`
+	restore := func() string {
+		t.Helper()
+		routetest.Obj(t, r, "POST", "/api/data/import", backup, 200)
+		return rows(t, db, `SELECT settings_data FROM app_settings`)
+	}
+	if got := restore(); got != `{"mobileRelay":{"serverUrl":"https://r","e2eEncryption":false}}` {
+		t.Errorf("inherited trust on fresh import: %s", got)
+	}
+	exec(t, db, `UPDATE app_settings SET settings_data = '{"mobileRelay":{"serverUrl":"https://r","relayCertSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","relayCertServerUrl":"https://r","connectCode":"mine"}}'`)
+	if got := restore(); !strings.Contains(got, strings.Repeat("a", 64)) || !strings.Contains(got, `"relayCertServerUrl":"https://r"`) || !strings.Contains(got, `"e2eEncryption":true`) {
+		t.Errorf("lost local approval: %s", got)
+	}
+	exec(t, db, `UPDATE app_settings SET settings_data = replace(settings_data, 'https://r', 'https://other')`)
+	if got := restore(); strings.Contains(got, "relayCert") {
+		t.Errorf("carried approval to another relay: %s", got)
+	}
+}
+
 // A backup's relay pairing never comes along (Discord: Freedom): this
 // computer keeps its own code, or gets a fresh one.
 func TestImportSettingsRelayPairing(t *testing.T) {

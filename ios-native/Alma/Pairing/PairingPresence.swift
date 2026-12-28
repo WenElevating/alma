@@ -81,11 +81,12 @@ enum PairingPresenceProbe {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout
-        let session = URLSession(configuration: config)
+        guard let session = try? RelayCertificate.session(configuration: config, url: url, certificate: link.relayCertificate) else { return (nil, nil) }
         defer { session.finishTasksAndInvalidate() }
         do {
             let (data, resp) = try await session.data(for: req)
             let http = resp as? HTTPURLResponse
+            if link.relayCertificate != nil, let status = http?.statusCode, (300..<400).contains(status) { return (nil, nil) }
             let state = classify(e2e: link.e2e, status: http?.statusCode, offlineHeader: http?.value(forHTTPHeaderField: offlineHeader) != nil)
             return (state, !link.e2e && state == .online ? MacIdentity(healthBody: data) : nil)
         } catch {

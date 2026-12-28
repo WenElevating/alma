@@ -347,7 +347,7 @@ final class AppModel {
         }
         pendingIntent = IntentInbox.takeEarly()
         #if DEBUG
-        if pairing == nil, let dev = ProcessInfo.processInfo.environment["ALMA_DEV_BASE_URL"], let link = PairingLink.parse("alma://connect?u=\(dev)") {
+        if pairing == nil, let dev = ProcessInfo.processInfo.environment["ALMA_DEV_BASE_URL"], let link = PairingLink.parse("alma://connect?u=\(dev)"), link.relayCertificate == nil {
             pairing = Pairing(id: "dev", link: link, pairedAt: Date())
         }
         if let id = ProcessInfo.processInfo.environment["ALMA_DEV_SWITCH"] {
@@ -366,8 +366,8 @@ final class AppModel {
     // MARK: Pairing
 
     /// Pair with a Mac (again, if it is already on the list) and show it.
-    func pair(with link: PairingLink) throws {
-        let p = try PairingStore.save(link)
+    func pair(with link: PairingLink, confirming certificate: RelayCertificate? = nil) throws {
+        let p = try PairingStore.save(link, confirming: certificate)
         pairings = PairingStore.loadAll()
         switchTo(p.id, force: true)
     }
@@ -469,12 +469,7 @@ final class AppModel {
         guard let pairing else { return }
         if backend != nil { return }
         let pairingId = pairing.id
-        let identity = BackendIdentity(deviceId: DeviceIdentity.id(for: pairing.link)) { [weak self] in
-            Task { @MainActor in self?.removedByMac(pairingId) }
-        }
-        let b: any Backend = pairing.link.e2e
-            ? RelayBackend(origin: pairing.link.target, code: pairing.link.code, identity: identity)
-            : DirectBackend(base: pairing.link.target, identity: identity)
+        let b = makeBackend(pairing)
         backend = b
         route = nil
         road = nil
@@ -638,7 +633,7 @@ final class AppModel {
             Task { @MainActor in self?.removedByMac(pairingId) }
         }
         return pairing.link.e2e
-            ? RelayBackend(origin: pairing.link.target, code: pairing.link.code, identity: identity)
+            ? RelayBackend(link: pairing.link, identity: identity)
             : DirectBackend(base: pairing.link.target, identity: identity)
     }
 

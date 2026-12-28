@@ -4,6 +4,7 @@ struct RootView: View {
     @AppEnvironment private var app
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var unpairedIntent = false
+    @State private var pairingError: String?
 
     private func takeUnpairedIntent(_ p: PendingIntent?) {
         guard p != nil, app.pairing == nil else { return }
@@ -120,17 +121,11 @@ struct RootView: View {
         } message: {
             Text(IntentWords.connectFirstDetail)
         }
-        .alert("Connect Alma to this computer?", isPresented: Binding(get: { app.pendingPairingLink != nil }, set: { if !$0 { app.pendingPairingLink = nil } })) {
-            Button("Connect") {
-                if let l = app.pendingPairingLink { try? app.pair(with: l) }
-                app.pendingPairingLink = nil
-            }
-            Button("Cancel", role: .cancel) { app.pendingPairingLink = nil }
-        } message: {
-            if let l = app.pendingPairingLink {
-                Text(verbatim: "\(l.host)\n\(l.e2e ? String(localized: "End-to-end encrypted.") : String(localized: "Not end-to-end encrypted."))")
-            }
+        .pairingConfirmation($app.pendingPairingLink) { link, certificate in
+            do { try app.pair(with: link, confirming: certificate) }
+            catch { pairingError = error.localizedDescription }
         }
+        .pairingFailure($pairingError)
     }
 }
 

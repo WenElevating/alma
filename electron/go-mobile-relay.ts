@@ -20,6 +20,7 @@ export interface GoMobileRelayConfig {
     serverUrl: string;
     connectCode: string;
     registrationKey?: string;
+    relayCertSha256?: string;
     e2eEncryption: boolean;
     deviceName: string;
     retiredCodes: string[];

@@ -2,7 +2,7 @@
 // same link is what the user pastes when the camera route isn't available.
 //
 //   plaintext: alma://connect?u=<https relay connect URL>
-//   encrypted: alma://connect?u=<relay origin>&k=<connect code>&e2e=1
+//   encrypted: alma://connect?u=<relay origin>&k=<connect code>&e2e=1[&relayCertSha256=<hex>]
 
 import CryptoKit
 import Foundation
@@ -12,6 +12,7 @@ struct PairingLink: Equatable, Sendable {
     let target: URL
     let e2e: Bool
     let code: String
+    var relayCertificate: RelayCertificate?
 
     var host: String { target.host ?? target.absoluteString }
 
@@ -28,7 +29,17 @@ struct PairingLink: Equatable, Sendable {
               scheme == "https" || scheme == "http" else { return nil }
         let e2e = items.first(where: { $0.name == "e2e" })?.value == "1"
         let code = items.first(where: { $0.name == "k" })?.value ?? ""
-        return PairingLink(target: target, e2e: e2e && !code.isEmpty, code: code)
+        let pins = items.filter { $0.name == "relayCertSha256" }
+        var link = PairingLink(target: target, e2e: e2e && !code.isEmpty, code: code)
+        if !pins.isEmpty {
+            guard pins.count == 1, let hash = pins[0].value, link.e2e,
+                  !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  ["u", "k", "e2e"].allSatisfy({ key in items.filter { $0.name == key }.count == 1 }),
+                  URL(string: u, encodingInvalidCharacters: false) == target,
+                  let certificate = RelayCertificate(origin: target, sha256: hash) else { return nil }
+            link.relayCertificate = certificate
+        }
+        return link
     }
 }
 
@@ -88,6 +99,12 @@ struct Pairing: Equatable, Sendable, Identifiable {
 
 /// The saved pairings and which one is on screen.
 enum PairingStore {
+    struct MissingRelayCertificate: LocalizedError {
+        var errorDescription: String? {
+            String(localized: "This link omits the trusted relay certificate. To use system trust, forget this device in Settings and pair again.")
+        }
+    }
+
     private struct Row: Codable {
         let id: String
         let target: String
@@ -96,6 +113,7 @@ enum PairingStore {
         var name: String?
         var deviceId: String?
         var noDisplay: Bool?
+        var relayCertSha256: String?
     }
 
     private static let listKey = "pairings.v2"
@@ -119,7 +137,12 @@ enum PairingStore {
             guard let target = URL(string: row.target) else { return nil }
             let code = row.e2e ? (Keychain.get(codeKey(row.id)) ?? "") : ""
             if row.e2e && code.isEmpty { return nil }
-            return Pairing(id: row.id, link: PairingLink(target: target, e2e: row.e2e, code: code), pairedAt: row.pairedAt, name: row.name, deviceId: row.deviceId, noDisplay: row.noDisplay ?? false)
+            var link = PairingLink(target: target, e2e: row.e2e, code: code)
+            if let hash = row.relayCertSha256 {
+                guard row.e2e, let pin = RelayCertificate(origin: target, sha256: hash) else { return nil }
+                link.relayCertificate = pin
+            }
+            return Pairing(id: row.id, link: link, pairedAt: row.pairedAt, name: row.name, deviceId: row.deviceId, noDisplay: row.noDisplay ?? false)
         }
     }
 
@@ -129,9 +152,16 @@ enum PairingStore {
     }
 
     /// Saves a link, reusing the row of a Mac already paired with it.
-    static func save(_ link: PairingLink) throws -> Pairing {
-        var all = rows()
+    static func save(_ link: PairingLink, confirming certificate: RelayCertificate? = nil) throws -> Pairing {
+        guard link.relayCertificate == certificate else { throw URLError(.userAuthenticationRequired) }
+        if let certificate {
+            guard link.e2e, !link.code.isEmpty,
+                  RelayCertificate(origin: link.target, sha256: certificate.sha256) == certificate else { throw URLError(.badURL) }
+        }
         let existing = loadAll().first { $0.isSameMac(as: link) }
+        // A stale QR code must not remove a previous trust decision.
+        if certificate == nil, existing?.link.relayCertificate != nil { throw MissingRelayCertificate() }
+        var all = rows()
         let id = existing?.id ?? UUID().uuidString
         if link.e2e {
             try Keychain.set(link.code, for: codeKey(id))
@@ -139,7 +169,7 @@ enum PairingStore {
             Keychain.remove(codeKey(id))
         }
         let now = Date()
-        let row = Row(id: id, target: link.target.absoluteString, e2e: link.e2e, pairedAt: now, name: existing?.name, deviceId: existing?.deviceId, noDisplay: existing?.noDisplay ?? false)
+        let row = Row(id: id, target: link.target.absoluteString, e2e: link.e2e, pairedAt: now, name: existing?.name, deviceId: existing?.deviceId, noDisplay: existing?.noDisplay ?? false, relayCertSha256: certificate?.sha256)
         if let i = all.firstIndex(where: { $0.id == id }) { all[i] = row } else { all.append(row) }
         write(all)
         return Pairing(id: id, link: link, pairedAt: now, name: existing?.name, deviceId: existing?.deviceId, noDisplay: existing?.noDisplay ?? false)

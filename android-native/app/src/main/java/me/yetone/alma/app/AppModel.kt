@@ -198,6 +198,7 @@ class AppModel {
     var threadLabels by mutableStateOf<List<me.yetone.alma.chat.ThreadLabel>>(emptyList()); private set
 
     var pendingPairingLink by mutableStateOf<PairingLink?>(null)
+    internal var reviewingScannedRelay = false
 
     /** The conversation on screen; its notifications stay silent, and
      *  opening it reads its new reply. */
@@ -478,7 +479,7 @@ class AppModel {
         // emulator keeps its real pairing across runs, so here it wins).
         // Never persisted. DEBUG only, via DevFlags.
         me.yetone.alma.support.DevFlags.env("ALMA_DEV_BASE_URL")?.let { dev ->
-            PairingLink.parse("alma://connect?u=$dev")?.let {
+            PairingLink.parse("alma://connect?u=$dev")?.takeIf { it.relayCertificate == null }?.let {
                 // Like an unpaired simulator: only the dev Mac is listed.
                 pairings = emptyList()
                 pairing = Pairing("dev", it, java.time.Instant.now())
@@ -499,8 +500,8 @@ class AppModel {
 
     // Pairing
 
-    fun pair(link: PairingLink) {
-        val p = PairingStore.save(link)
+    fun pair(link: PairingLink, confirmedRelayCertSha256: String? = null) {
+        val p = PairingStore.save(link, confirmedRelayCertSha256)
         pairings = PairingStore.loadAll()
         switchTo(p.id, force = true)
     }
@@ -605,7 +606,7 @@ class AppModel {
     fun connect() {
         val pairing = pairing ?: return
         if (backend != null) return
-        val b: Backend = if (pairing.link.e2e) RelayBackend(pairing.link.target, pairing.link.code) else DirectBackend(pairing.link.target)
+        val b: Backend = if (pairing.link.e2e) RelayBackend(pairing.link) else DirectBackend(pairing.link.target)
         backend = b
         me.yetone.alma.chat.LiveTranslator.attach(b)
         route = null
@@ -757,7 +758,7 @@ class AppModel {
         }
         for (p in peerPairings) {
             if (next[p.id] != null) continue
-            val b: Backend = if (p.link.e2e) RelayBackend(p.link.target, p.link.code) else DirectBackend(p.link.target)
+            val b: Backend = if (p.link.e2e) RelayBackend(p.link) else DirectBackend(p.link.target)
             val model = AgentsModel(b, scope, me.yetone.alma.agents.AgentCache.forPairing(p.id), p.id)
             peerBackends[p.id] = b
             next[p.id] = model
@@ -1326,7 +1327,7 @@ class AppModel {
         val current = pairings.firstOrNull { it.id == id } ?: return
         for (old in PairingStore.superseded(current, pairings)) {
             scope.launch {
-                val replaced = runCatching { RelayTunnel(old.link.target, old.link.code).probeReplaced() }.getOrDefault(false)
+                val replaced = runCatching { RelayTunnel(old.link).probeReplaced() }.getOrDefault(false)
                 if (!replaced) return@launch
                 if (pairings.none { it.id == old.id } || pairing?.id == old.id) return@launch
                 Log.app.info("pairing ${old.id} was replaced by $id (same computer, new code); dropping it")

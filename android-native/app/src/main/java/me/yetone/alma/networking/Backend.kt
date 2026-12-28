@@ -13,6 +13,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import me.yetone.alma.pairing.PairingLink
 import me.yetone.alma.relay.RelayError
 import me.yetone.alma.relay.RelayResponseHead
 import me.yetone.alma.relay.RelayTunnel
@@ -318,9 +319,9 @@ class DirectSocket(client: OkHttpClient, url: String) : BackendSocket {
 
 // MARK: - Relay
 
-class RelayBackend(origin: URI, code: String) : Backend {
-    val tunnel = RelayTunnel(origin, code)
-    val host: String = origin.host ?: origin.toString()
+class RelayBackend(link: PairingLink) : Backend {
+    val tunnel = RelayTunnel(link)
+    val host: String = link.host
     override val displayName: String get() = host
     override val isEncrypted: Boolean get() = true
 
