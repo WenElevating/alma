@@ -20,6 +20,27 @@ describe('managed ACP session', () => {
         expect(prompt).toEqual([{ role: 'user', content: [{ type: 'text', text: 'System: this is literally my input\n你好' }] }]);
         expect(() => nativeTurn(null)).toThrow();
     });
+    it('passes original image file parts as base64 data URLs to native ACP input', () => {
+        const prompt = nativeTurn({
+            role: 'user',
+            parts: [
+                { type: 'text', text: '看这张图' },
+                { type: 'file', mediaType: 'image/png', filename: 'shot.png', data: 'data:image/png;base64,QUJD' },
+            ],
+        });
+        expect(prompt).toEqual([
+            {
+                role: 'user',
+                content: [
+                    { type: 'text', text: '看这张图' },
+                    { type: 'file', mediaType: 'image/png', data: 'data:image/png;base64,QUJD', filename: 'shot.png' },
+                ],
+            },
+        ]);
+        expect(() => nativeTurn({ role: 'user', parts: [{ type: 'file', mediaType: 'application/pdf', data: 'data:application/pdf;base64,QQ==' }] })).toThrow(
+            'Unsupported native input'
+        );
+    });
     it('fences the final SDK input and refuses automatic replay', async () => {
         const received = vi.fn(async (args: unknown) => args);
         const model = { doStream: received };

@@ -49,6 +49,10 @@ function part(input: Partial<AlmaPart> & { type: string }): AlmaPart {
         mediaType: input.mediaType ?? '',
         url: input.url ?? '',
         filename: input.filename ?? '',
+        attachmentId: input.attachmentId ?? '',
+        bytes: input.bytes ?? 0,
+        width: input.width ?? 0,
+        height: input.height ?? 0,
         parentToolCallId: input.parentToolCallId ?? '',
     };
 }
@@ -62,6 +66,34 @@ test('用户消息投影为带宿主 id 的 user/message', () => {
     assert.deepEqual(record.event.data, {
         id: 'u-1',
         content: [{ type: 'text', text: '你好' }],
+        source: { kind: 'user' },
+    });
+});
+
+test('网关上传的图片 part 投影为带引用的 image block', () => {
+    const id = `sha256:${'a'.repeat(64)}`;
+    const projected = projectMessage(
+        row(
+            'user',
+            [
+                part({ type: 'text', text: '看图' }),
+                part({ type: 'file', mediaType: 'image/png', filename: 'shot.png', attachmentId: id, bytes: 123, width: 640, height: 480 }),
+            ],
+            'u-img',
+            2_100
+        )
+    );
+    assert.deepEqual(projected.records[0]!.event.data, {
+        id: 'u-img',
+        content: [
+            { type: 'text', text: '看图' },
+            {
+                type: 'image',
+                width: 640,
+                height: 480,
+                attachment: { attachmentId: id, mediaType: 'image/png', bytes: 123, width: 640, height: 480, name: 'shot.png' },
+            },
+        ],
         source: { kind: 'user' },
     });
 });

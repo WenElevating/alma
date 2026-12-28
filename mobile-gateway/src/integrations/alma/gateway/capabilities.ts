@@ -12,10 +12,7 @@
 
 /** M1 明确不宣告的 `mobile.v1` 能力位。 */
 export const ALMA_UNAVAILABLE_CAPABILITIES: readonly string[] = [
-    // 附件与图片：M1 不代理图片上传/下载，也不提供工作区图片根目录。
-    'attachment-images',
-    'prompt-attachments',
-    'session-attachment-images',
+    // 工作区图片根目录暂不提供（会话图片上传与回读已由附件网关支持）。
     'workspace-images',
     'workspace-relative-images',
     // 目录推送：没有 directory 端口，手机回退到列表轮询。

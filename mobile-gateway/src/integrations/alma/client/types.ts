@@ -107,6 +107,13 @@ export interface AlmaPart {
     url: string;
     /** 文件名（file part）。 */
     filename: string;
+    /** 网关上传时写入的规范附件 id（`sha256:<hex>`）；桌面自带图片可能没有。 */
+    attachmentId: string;
+    /** 图片字节数；未知为 0。 */
+    bytes: number;
+    /** 图片宽高；未知为 0。 */
+    width: number;
+    height: number;
     /** 子智能体归属工具调用 id。 */
     parentToolCallId: string;
 }
@@ -157,6 +164,39 @@ export interface AlmaModelCapabilities {
     acpEffortLevels: string[];
 }
 
+/** Alma 图片上传结果（`POST /api/attachments/image`）。 */
+export interface AlmaUploadedImage {
+    /** 可直接写进消息 file part 的本机 URL。 */
+    url: string;
+    /** 落盘文件名（gallery cache 下的内容寻址名）。 */
+    filename: string;
+    /** 归一后的媒体类型。 */
+    mediaType: string;
+    /** 图片宽高（像素）；解码失败时为 0。 */
+    width: number;
+    height: number;
+    /** 磁盘路径（仅本机；不外传）。 */
+    filePath?: string;
+}
+
+/** Alma 最近一轮 assistant usage（`context-usage` 的可选派生字段）。 */
+export interface AlmaLastUsage {
+    /** 本轮输入 token。 */
+    inputTokens?: number;
+    /** 本轮输出 token。 */
+    outputTokens?: number;
+    /** 命中缓存的输入 token。 */
+    cachedInputTokens?: number;
+    /** 思考 token。 */
+    reasoningTokens?: number;
+    /** 解码速度（token/s）。 */
+    tokensPerSecond?: number;
+    /** 首 token 延迟。 */
+    timeToFirstTokenMs?: number;
+    /** 解码阶段耗时。 */
+    streamingDurationMs?: number;
+}
+
 /** Alma 上下文用量（`GET /api/threads/:id/context-usage`）。 */
 export interface AlmaContextUsage {
     /** 使用百分比。 */
@@ -165,6 +205,8 @@ export interface AlmaContextUsage {
     totalTokens: number;
     /** 上下文窗口。 */
     contextWindow: number;
+    /** 最近一轮 assistant usage；老宿主没有。 */
+    lastUsage?: AlmaLastUsage;
 }
 
 /** Alma 手动压缩结果（`POST /api/threads/:id/compact`）。 */
@@ -371,6 +413,10 @@ export function parsePart(value: unknown): AlmaPart {
         mediaType: str(part.mediaType),
         url: str(part.url),
         filename: str(part.filename),
+        attachmentId: str(part.attachmentId),
+        bytes: num(part.bytes),
+        width: num(part.width),
+        height: num(part.height),
         parentToolCallId: str(part.parentToolCallId),
     };
 }

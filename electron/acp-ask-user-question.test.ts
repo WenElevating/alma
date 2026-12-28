@@ -76,3 +76,107 @@ describe('Claude AskUserQuestion elicitation', () => {
         expect(buildElicitationResponseContent(parsed, [{ selected: [], custom: 'DuckDB' }])).toEqual({ question_0_custom: 'DuckDB' });
     });
 });
+
+// @agentclientprotocol/codex-acp 2.x request_user_input_async: a form whose
+// question texts are the property titles (no options may be present), with an
+// optional <id>_note companion field for free text and async delivery metadata.
+const codexAsyncRequest = {
+    mode: 'form',
+    message: '你希望谁收到用户写的问题？',
+    requestedSchema: {
+        type: 'object',
+        description: 'Codex keeps working while you answer. Your answer continues the conversation.',
+        properties: {
+            question_0: {
+                type: 'string',
+                title: '你希望谁收到用户写的问题？',
+                description: '反馈去向',
+                oneOf: [
+                    { const: 'paired', title: '配对的 Alma 桌面', description: '方便我自己集中排查' },
+                    { const: 'dev', title: '开发者统一收件', description: '能收到不同用户的反馈' },
+                    { const: 'None of the above', title: 'None of the above', description: 'Provide a different answer in the note field.' },
+                ],
+                _meta: { codex: { isOther: true, isSecret: false } },
+            },
+            question_0_note: {
+                type: 'string',
+                title: 'Additional answer or note',
+                _meta: { codex: { questionId: 'question_0', role: 'user_note', isSecret: false } },
+            },
+        },
+    },
+    _meta: { codex: { delivery: 'async' } },
+};
+
+describe('Codex async request_user_input elicitation', () => {
+    it('parses options, note field, header and descriptions', () => {
+        const parsed = parseAskUserQuestionElicitation(codexAsyncRequest)!;
+        expect(parsed.source).toBe('codex');
+        expect(parsed.questions[0]).toMatchObject({ header: '反馈去向', question: '你希望谁收到用户写的问题？', allowCustomAnswer: true });
+        expect(parsed.questions[0].options).toEqual([
+            { label: '配对的 Alma 桌面', description: '方便我自己集中排查' },
+            { label: '开发者统一收件', description: '能收到不同用户的反馈' },
+        ]);
+        expect(parsed.customFieldKeys).toEqual(['question_0_note']);
+    });
+
+    it('sends a selected option const or the typed note to its own field', () => {
+        const parsed = parseAskUserQuestionElicitation(codexAsyncRequest)!;
+        expect(buildElicitationResponseContent(parsed, [{ selected: ['配对的 Alma 桌面'] }])).toEqual({ question_0: 'paired' });
+        expect(buildElicitationResponseContent(parsed, [{ selected: [], custom: '只在本地分析' }])).toEqual({ question_0_note: '只在本地分析' });
+    });
+
+    it('accepts a free-text-only Codex question and answers its own field', () => {
+        const freeText = {
+            mode: 'form',
+            message: '项目目录是？',
+            requestedSchema: {
+                type: 'object',
+                properties: {
+                    question_0: {
+                        type: 'string',
+                        title: '项目目录是？',
+                        description: '',
+                        _meta: { codex: { isOther: false, isSecret: true } },
+                    },
+                },
+            },
+            _meta: { codex: { delivery: 'async' } },
+        };
+        const parsed = parseAskUserQuestionElicitation(freeText)!;
+        expect(parsed.source).toBe('codex');
+        expect(parsed.questions[0]).toMatchObject({ header: '', question: '项目目录是？', allowCustomAnswer: true, isSecret: true, options: [] });
+        expect(buildElicitationResponseContent(parsed, [{ selected: [], custom: 'D:/proj' }])).toEqual({ question_0: 'D:/proj' });
+    });
+
+    it('gives each question its own title in a multi-question async form', () => {
+        const multi = {
+            mode: 'form',
+            message: '第一个问题？ (+1 more)',
+            requestedSchema: {
+                type: 'object',
+                properties: {
+                    question_0: { type: 'string', title: '第一个问题？', _meta: { codex: { isOther: false } } },
+                    question_1: {
+                        type: 'string',
+                        title: '第二个问题？',
+                        oneOf: [{ const: 'a', title: '选 A' }],
+                        _meta: { codex: { isOther: false } },
+                    },
+                },
+            },
+            _meta: { codex: { delivery: 'async' } },
+        };
+        const parsed = parseAskUserQuestionElicitation(multi)!;
+        expect(parsed.questions.map(q => q.question)).toEqual(['第一个问题？', '第二个问题？']);
+    });
+
+    it('still declines a generic free-text MCP form without Codex metadata', () => {
+        expect(
+            parseAskUserQuestionElicitation({
+                mode: 'form',
+                requestedSchema: { type: 'object', properties: { name: { type: 'string', title: 'Your name' } } },
+            })
+        ).toBeNull();
+    });
+});

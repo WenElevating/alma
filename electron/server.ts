@@ -19187,6 +19187,7 @@ Write it in the same language as the user's message (or the agent's reply if the
             // (pre-compaction usage is stale and reflects the old, larger context)
             let totalTokens: number | undefined;
             let usageMessageId: string | undefined;
+            let lastUsage: Record<string, unknown> | undefined;
 
             // Find the index of the latest compaction indicator
             let lastCompactionIndex = -1;
@@ -19207,6 +19208,9 @@ Write it in the same language as the user's message (or the agent's reply if the
                 if (msg.metadata?.isCompacted) continue;
                 if (msg.metadata?.isCompactionIndicator) continue;
                 const usage = msg.metadata?.usage;
+                if (msg.message.role === 'assistant' && usage && lastUsage === undefined && typeof usage === 'object') {
+                    lastUsage = usage as Record<string, unknown>;
+                }
                 // A finished turn that reported no input tokens (an ACP agent
                 // records only timings) ends the search: its context is the
                 // newest, and an older turn's count would stay frozen under
@@ -19243,12 +19247,28 @@ Write it in the same language as the user's message (or the agent's reply if the
             }
 
             const usagePercent = contextWindow > 0 ? (totalTokens / contextWindow) * 100 : 0;
+            const usageStats: Record<string, number> = {};
+            if (lastUsage) {
+                for (const key of [
+                    'inputTokens',
+                    'outputTokens',
+                    'cachedInputTokens',
+                    'reasoningTokens',
+                    'tokensPerSecond',
+                    'timeToFirstTokenMs',
+                    'streamingDurationMs',
+                ] as const) {
+                    const value = lastUsage[key];
+                    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) usageStats[key] = value;
+                }
+            }
 
             res.json({
                 threadId,
                 usagePercent: Math.round(usagePercent * 10) / 10,
                 totalTokens,
                 contextWindow,
+                ...(Object.keys(usageStats).length > 0 ? { lastUsage: usageStats } : {}),
                 // Mid-turn compaction (prepareStep) fires at the lower of the
                 // threshold and window − this reserve; the gauge shows that line.
                 outputReserve: gaugeOutputReserve(capabilities.maxOutputTokens),
@@ -34748,9 +34768,54 @@ ${memoryList}`;
                 this.broadcastThreadSync('generation_error', { threadId, error: '请确认当前会话的 Agent 设置' });
                 return;
             }
-            if (mode === 'native') return runNativeTurn(threadId, userMessage, execute);
+            if (mode === 'native') {
+                const nativeInput = await this.resolveNativeTurnInput(userMessage);
+                return runNativeTurn(threadId, nativeInput, execute);
+            }
         }
         return execute();
+    }
+
+    /**
+     * Native ACP turns receive the user's original input only, but ACP image
+     * blocks need inline data. Resolve this server's image URLs here; any
+     * unsupported part is left for nativeTurn to reject.
+     */
+    private async resolveNativeTurnInput(
+        userMessage: { role: UIMessage['role']; parts: UIMessage['parts'] } | null
+    ): Promise<{ role: string; parts: { type: string; text?: string; mediaType?: string; url?: string; data?: string; filename?: string }[] } | null> {
+        if (!userMessage) return null;
+        const parts: { type: string; text?: string; mediaType?: string; url?: string; data?: string; filename?: string }[] = [];
+        for (const raw of userMessage.parts) {
+            const part = raw as unknown as { type?: unknown; text?: unknown; mediaType?: unknown; url?: unknown; filename?: unknown };
+            if (part.type === 'file' && typeof part.mediaType === 'string' && part.mediaType.startsWith('image/') && typeof part.url === 'string') {
+                let url = part.url.startsWith('data:') ? part.url : await this.inlineLocalFileUrl(part.url, part.mediaType);
+                if (!url && part.url.includes('/api/gallery/cache/')) {
+                    // The attachment may have been uploaded through the Go server,
+                    // whose URL names its public port rather than this process's.
+                    const filename = decodeURIComponent(part.url.split('/api/gallery/cache/')[1]?.split(/[?#]/)[0] ?? '');
+                    if (filename && !filename.includes('/') && !filename.includes('\\') && filename !== '..') {
+                        try {
+                            const bytes = await fs.promises.readFile(path.join(this.galleryCacheDir, filename));
+                            url = `data:${part.mediaType};base64,${bytes.toString('base64')}`;
+                        } catch {
+                            /* missing cache file */
+                        }
+                    }
+                }
+                if (url) {
+                    parts.push({
+                        type: 'file',
+                        mediaType: part.mediaType,
+                        data: url,
+                        ...(typeof part.filename === 'string' && part.filename ? { filename: part.filename } : {}),
+                    });
+                    continue;
+                }
+            }
+            parts.push(raw as unknown as { type: string; text?: string; mediaType?: string; url?: string; data?: string; filename?: string });
+        }
+        return { role: userMessage.role, parts };
     }
 
     private async generateChatResponseInSession(

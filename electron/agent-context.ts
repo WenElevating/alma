@@ -28,11 +28,25 @@ export function agentMode(metadata: unknown): AgentMode | undefined {
 }
 
 /** Build from the submitted input, before Alma enriches history, never by stripping text prefixes. */
-export function nativeTurn(input: { role: string; parts: readonly { type: string; text?: string }[] } | null) {
+export function nativeTurn(input: {
+    role: string;
+    parts: readonly { type: string; text?: string; mediaType?: string; url?: string; data?: string; filename?: string }[];
+} | null) {
     if (input?.role !== 'user' || !input.parts.length) throw new Error('Original user input required');
     const content = input.parts.map(part => {
-        if (part.type !== 'text' || typeof part.text !== 'string') throw new Error('Unsupported native input');
-        return { type: 'text' as const, text: part.text };
+        if (part.type === 'text' && typeof part.text === 'string') return { type: 'text' as const, text: part.text };
+        // ACP providers take images as base64 data URLs (acp-ai-provider maps
+        // this file part to an ACP image block). The server resolves local
+        // gallery-cache URLs before this runs.
+        if (part.type === 'file' && typeof part.mediaType === 'string' && part.mediaType.startsWith('image/') && typeof part.data === 'string' && part.data) {
+            return {
+                type: 'file' as const,
+                mediaType: part.mediaType,
+                data: part.data,
+                ...(typeof part.filename === 'string' && part.filename ? { filename: part.filename } : {}),
+            };
+        }
+        throw new Error('Unsupported native input');
     });
     return [{ role: 'user' as const, content }];
 }

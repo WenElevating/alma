@@ -149,21 +149,27 @@ func parseElicitationOptions(src []any) ([]QuestionOption, map[string]string) {
 		}
 		title, _ := r.str("title")
 		var desc, preview string
-		descSet := false
+		metaDescSet := false
 		if meta, ok := asRec(r.get("_meta")); ok {
 			if d, ok := asRec(meta.get(optionMetaKey)); ok {
-				desc, descSet = d.str("description")
+				desc, metaDescSet = d.str("description")
 				preview, _ = d.str("preview")
+			}
+		}
+		// Codex puts the description on the option itself.
+		if !metaDescSet {
+			if direct, ok := r.str("description"); ok && direct != "" {
+				desc = direct
 			}
 		}
 		// Claude: "label — description". Any other title is the option's
 		// display name and the agent wants the const back (Discord: tovelo).
 		if title != "" && title != label {
 			if rest, ok := strings.CutPrefix(title, label+" — "); ok {
-				if !descSet {
+				if !metaDescSet {
 					desc = rest
 				}
-			} else if !descSet && !hasLabel(out, title) {
+			} else if !metaDescSet && !hasLabel(out, title) {
 				values[title] = label
 				label = title
 			}
@@ -182,6 +188,14 @@ func hasLabel(opts []QuestionOption, label string) bool {
 	return false
 }
 
+func codexFieldMetaOf(p jrec) (jrec, bool) {
+	meta, ok := asRec(p.get("_meta"))
+	if !ok {
+		return jrec{}, false
+	}
+	return asRec(meta.get("codex"))
+}
+
 // ParseElicitation is parseAskUserQuestionElicitation: nil for an
 // elicitation that is not AskUserQuestion-shaped.
 func ParseElicitation(request any) *ParsedQuestion {
@@ -198,21 +212,89 @@ func ParseElicitation(request any) *ParsedQuestion {
 		return nil
 	}
 	type entry struct {
-		key  string
-		prop jrec
+		key      string
+		prop     jrec
+		codex    jrec
+		hasCodex bool
 	}
-	var questions []entry
-	freeText := map[string]bool{}
+	requestHasCodex := false
+	if meta, ok := asRec(req.get("_meta")); ok {
+		if _, ok := asRec(meta.get("codex")); ok {
+			requestHasCodex = true
+		}
+	}
+	all := make([]entry, 0, len(props.keys()))
+	codexForm := requestHasCodex
 	for _, k := range props.keys() {
 		p, ok := asRec(props.get(k))
 		if !ok {
 			continue
 		}
-		if enumOptionSource(p) != nil {
-			questions = append(questions, entry{k, p})
+		cx, has := codexFieldMetaOf(p)
+		if has {
+			codexForm = true
 		}
-		if isFreeText(p) {
-			freeText[k] = true
+		all = append(all, entry{k, p, cx, has})
+	}
+
+	// Codex's isOther note field (`question_0_note`, or `_meta.codex.role =
+	// user_note`) belongs to its question rather than forming a second card.
+	notes := map[string]string{}
+	noteKeys := map[string]bool{}
+	if codexForm {
+		for _, e := range all {
+			if !e.hasCodex {
+				continue
+			}
+			role, _ := e.codex.str("role")
+			qid, _ := e.codex.str("questionId")
+			if role == "user_note" && qid != "" {
+				notes[qid] = e.key
+				noteKeys[e.key] = true
+			}
+		}
+		for _, e := range all {
+			if !strings.HasSuffix(e.key, "_note") || noteKeys[e.key] {
+				continue
+			}
+			base := strings.TrimSuffix(e.key, "_note")
+			if _, ok := notes[base]; ok {
+				continue
+			}
+			exists := false
+			for _, x := range all {
+				if x.key == base {
+					exists = true
+					break
+				}
+			}
+			if exists {
+				notes[base] = e.key
+				noteKeys[e.key] = true
+			}
+		}
+	}
+
+	var questions []entry
+	freeText := map[string]bool{}
+	for _, e := range all {
+		if isFreeText(e.prop) {
+			freeText[e.key] = true
+		}
+		if enumOptionSource(e.prop) != nil {
+			questions = append(questions, e)
+			continue
+		}
+		if !codexForm || noteKeys[e.key] {
+			continue
+		}
+		if e.hasCodex {
+			role, _ := e.codex.str("role")
+			if role != "user_note" {
+				questions = append(questions, e)
+			}
+		} else if requestHasCodex && isFreeText(e.prop) {
+			questions = append(questions, e)
 		}
 	}
 	if len(questions) == 0 {
@@ -220,33 +302,73 @@ func ParseElicitation(request any) *ParsedQuestion {
 	}
 	single := len(questions) == 1
 	message, _ := req.str("message")
-	out := &ParsedQuestion{Source: "claude", Kind: "elicitation", Questions: []QuestionItem{}, FieldKeys: []string{}, CustomFieldKeys: []*string{}, OptionValues: []map[string]string{}}
+	source := "claude"
+	if codexForm {
+		source = "codex"
+	}
+	out := &ParsedQuestion{Source: source, Kind: "elicitation", Questions: []QuestionItem{}, FieldKeys: []string{}, CustomFieldKeys: []*string{}, OptionValues: []map[string]string{}}
 	for _, q := range questions {
-		header, _ := q.prop.str("title")
+		title, _ := q.prop.str("title")
 		desc, _ := q.prop.str("description")
-		// Claude's free-text sibling is key_custom, agy's key_other.
 		var customKey *string
-		for _, suffix := range []string{"_custom", "_other"} {
-			if freeText[q.key+suffix] {
-				k := q.key + suffix
+		var header, question string
+		var opts []QuestionOption
+		var values map[string]string
+		allowCustom := false
+		var secret *bool
+		if codexForm {
+			if note, ok := notes[q.key]; ok {
+				k := note
 				customKey = &k
-				break
 			}
+			// Names format: title is the prompt, description is its header.
+			header = desc
+			question = firstNonEmpty(title, message, q.key)
+			allowCustom = customKey != nil || enumOptionSource(q.prop) == nil || boolField(q.codex, "isOther", "is_other")
+			if boolField(q.codex, "isSecret", "is_secret") {
+				b := true
+				secret = &b
+			}
+			if src := enumOptionSource(q.prop); src != nil {
+				opts, values = parseElicitationOptions(src)
+			} else {
+				opts, values = []QuestionOption{}, map[string]string{}
+			}
+			if customKey != nil {
+				filtered := make([]QuestionOption, 0, len(opts))
+				for _, o := range opts {
+					if o.Label == "None of the above" && strings.Contains(strings.ToLower(o.Description), "note field") {
+						continue
+					}
+					filtered = append(filtered, o)
+				}
+				opts = filtered
+			}
+		} else {
+			header = title
+			// Claude's free-text sibling is key_custom, agy's key_other.
+			for _, suffix := range []string{"_custom", "_other"} {
+				if freeText[q.key+suffix] {
+					k := q.key + suffix
+					customKey = &k
+					break
+				}
+			}
+			question = firstNonEmpty(desc, message, header)
+			if single {
+				question = firstNonEmpty(message, desc, header)
+			}
+			// agy titles each field with the whole question; its message is only
+			// "The agent has 2 questions.".
+			if customKey != nil && strings.HasSuffix(*customKey, "_other") && desc == "" {
+				question, header = header, ""
+			}
+			opts, values = parseElicitationOptions(enumOptionSource(q.prop))
+			allowCustom = customKey != nil || len(freeText) > 0
 		}
-		question := firstNonEmpty(desc, message, header)
-		if single {
-			question = firstNonEmpty(message, desc, header)
-		}
-		// agy titles each field with the whole question; its message is only
-		// "The agent has 2 questions.".
-		if customKey != nil && strings.HasSuffix(*customKey, "_other") && desc == "" {
-			question, header = header, ""
-		}
-		opts, values := parseElicitationOptions(enumOptionSource(q.prop))
 		out.Questions = append(out.Questions, QuestionItem{
 			Header: header, Question: question, MultiSelect: isMultiSelect(q.prop),
-			AllowCustomAnswer: customKey != nil || len(freeText) > 0,
-			Options:           opts,
+			AllowCustomAnswer: allowCustom, IsSecret: secret, Options: opts,
 		})
 		out.FieldKeys = append(out.FieldKeys, q.key)
 		out.CustomFieldKeys = append(out.CustomFieldKeys, customKey)

@@ -13,6 +13,8 @@ export interface AlmaQueueItem {
     device: string;
     revision: number;
     mode: string;
+    /** JSON-encoded extra Alma userMessage parts (uploaded images), or `[]`. */
+    parts: string;
 }
 
 /** One SQLite writer per host. Every transition is a conditional, durable statement. */
@@ -27,15 +29,23 @@ export class AlmaQueue {
       PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS prompts (
         itemId TEXT PRIMARY KEY, sessionId TEXT NOT NULL, text TEXT NOT NULL,
-        state TEXT NOT NULL, device TEXT NOT NULL, revision INTEGER NOT NULL, mode TEXT NOT NULL
+        state TEXT NOT NULL, device TEXT NOT NULL, revision INTEGER NOT NULL, mode TEXT NOT NULL,
+        parts TEXT NOT NULL DEFAULT '[]'
       );
       CREATE INDEX IF NOT EXISTS pending ON prompts(sessionId,state);
     `);
+        try {
+            this.#db.exec("ALTER TABLE prompts ADD COLUMN parts TEXT NOT NULL DEFAULT '[]'");
+        } catch {
+            /* Existing databases already have the column. */
+        }
     }
 
     /** Reserve an immutable identity before the first socket write. */
-    add(sessionId: string, id: string, text: string, state: Delivery, mode: string, ctx?: AuthenticatedDeviceContext): void {
-        this.#db.prepare('INSERT INTO prompts VALUES (?,?,?,?,?,?,?)').run(id, sessionId, text, state, ctx?.device_id ?? '', ctx?.revision ?? 0, mode);
+    add(sessionId: string, id: string, text: string, state: Delivery, mode: string, ctx?: AuthenticatedDeviceContext, parts = '[]'): void {
+        this.#db
+            .prepare('INSERT INTO prompts (itemId,sessionId,text,state,device,revision,mode,parts) VALUES (?,?,?,?,?,?,?,?)')
+            .run(id, sessionId, text, state, ctx?.device_id ?? '', ctx?.revision ?? 0, mode, parts);
     }
 
     /** Read by both keys so a different thread cannot confirm a command. */

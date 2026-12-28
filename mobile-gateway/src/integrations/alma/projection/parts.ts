@@ -26,6 +26,7 @@ const TOOL_NAMES: Record<string, string> = {
     WebFetch: 'web_fetch',
     Task: 'subagent',
     AskUserQuestion: 'ask_user_question',
+    request_user_input: 'ask_user_question',
     TodoWrite: 'todo_write',
     ExitPlanMode: 'exit_plan_mode',
 };
@@ -112,6 +113,26 @@ function hasToolResult(part: AlmaPart, text: string | null): boolean {
     return part.state === 'output-available' || part.state === 'output-error' || part.state === 'permission-denied';
 }
 
+/** 图片 file part → 原始图片块；没有网关上传元数据的桌面图片先不投影。 */
+function imageBlock(part: AlmaPart): Record<string, unknown> | null {
+    if (part.type !== 'file' || !part.mediaType.startsWith('image/')) return null;
+    if (!/^sha256:[0-9a-f]{64}$/u.test(part.attachmentId)) return null;
+    if (part.bytes <= 0 || part.width <= 0 || part.height <= 0) return null;
+    return {
+        type: 'image',
+        width: part.width,
+        height: part.height,
+        attachment: {
+            attachmentId: part.attachmentId,
+            mediaType: part.mediaType,
+            bytes: part.bytes,
+            width: part.width,
+            height: part.height,
+            ...(part.filename === '' ? {} : { name: part.filename }),
+        },
+    };
+}
+
 /**
  * 把一条 Alma 消息投影为 RawRecord 列表。
  *
@@ -126,7 +147,15 @@ export function projectMessage(message: AlmaMessageRow): ProjectedMessage {
     const messageId = hostMessageId(message);
     const time = message.timestamp;
     if (message.role === 'user') {
-        const content = message.parts.filter(part => part.type === 'text' && part.text !== '').map(part => ({ type: 'text', text: part.text }));
+        const content: Record<string, unknown>[] = [];
+        for (const part of message.parts) {
+            if (part.type === 'text' && part.text !== '') {
+                content.push({ type: 'text', text: part.text });
+                continue;
+            }
+            const image = imageBlock(part);
+            if (image !== null) content.push(image);
+        }
         if (content.length === 0) return { messageId, records: [], time };
         const data: Record<string, unknown> = {
             id: messageId,

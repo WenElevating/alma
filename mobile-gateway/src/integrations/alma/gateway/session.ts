@@ -35,7 +35,7 @@ import {
     type UsageOverviewResult,
     type Workspace,
 } from '../../../../protocol/src/index.ts';
-import type { HistoryOptions, RawFollowFrame, RawPage, SessionGateway, SessionDetailProjection } from '../../../sessions/ports.ts';
+import type { HistoryOptions, RawFollowFrame, RawPage, RawRecord, SessionGateway, SessionDetailProjection } from '../../../sessions/ports.ts';
 import { currentRequestScope, type LogRequestScope } from '../../../diagnostics/request-scope.ts';
 import { AlmaHttpError } from '../client/http.ts';
 import type { AlmaModel, AlmaThread } from '../client/types.ts';
@@ -55,6 +55,7 @@ import {
     workspaceIdOf,
 } from '../mapping/session.ts';
 import type { AlmaApprovalGateway } from './approvals.ts';
+import type { AlmaAttachmentGateway } from './attachments.ts';
 import type { AlmaQuestionGateway } from './questions.ts';
 import { AlmaQueue, type AlmaQueueItem, type Delivery } from './queue.ts';
 import type { AlmaRuntime } from './runtime.ts';
@@ -67,6 +68,8 @@ export interface AlmaSessionGatewayOptions {
     approvals: AlmaApprovalGateway;
     /** 提问网关（待决计数）。 */
     questions: AlmaQuestionGateway;
+    /** 图片附件网关（上传回执兑换与文件读取）。 */
+    attachments?: AlmaAttachmentGateway;
     deliveryPath?: string;
     ackTimeoutMs?: number;
     /** 诊断日志。 */
@@ -111,6 +114,18 @@ function untitled(thread: AlmaThread): boolean {
     return (thread.title === 'New Chat' || thread.title === '新会话') && !thread.metadata.titleByUser && thread.metadata.autoTitle == null;
 }
 
+/** Parse the JSON-encoded extra userMessage parts stored with a queue item. */
+function queueExtraParts(value: unknown): Record<string, unknown>[] {
+    if (typeof value !== 'string' || value === '' || value === '[]') return [];
+    try {
+        const parsed: unknown = JSON.parse(value);
+        if (!Array.isArray(parsed)) return [];
+        return parsed.filter((part): part is Record<string, unknown> => typeof part === 'object' && part !== null && !Array.isArray(part));
+    } catch {
+        return [];
+    }
+}
+
 export class AlmaSessionGateway implements SessionGateway {
     /** 共享运行时。 */
     readonly #runtime: AlmaRuntime;
@@ -118,6 +133,8 @@ export class AlmaSessionGateway implements SessionGateway {
     readonly #approvals: AlmaApprovalGateway;
     /** 提问网关。 */
     readonly #questions: AlmaQuestionGateway;
+    /** 图片附件网关；宿主未启用附件时省略。 */
+    readonly #attachments: AlmaAttachmentGateway | undefined;
     /** 待发队列。 */
     readonly #queue: AlmaQueue;
     readonly #ackTimeout: number;
@@ -181,6 +198,7 @@ export class AlmaSessionGateway implements SessionGateway {
         this.#runtime = options.runtime;
         this.#approvals = options.approvals;
         this.#questions = options.questions;
+        this.#attachments = options.attachments;
         this.#log = options.log ?? (() => {});
         this.#queue = new AlmaQueue(options.deliveryPath ?? ':memory:');
         this.#ackTimeout = options.ackTimeoutMs ?? 15_000;
@@ -521,7 +539,8 @@ export class AlmaSessionGateway implements SessionGateway {
      * 发送 prompt。
      *
      * 空闲线程直接通过 `/ws/threads` 发送 `generate_response`；运行中线程按 mode
-     * 入适配器队列或发送 `steer_generation`。附件在 M1 不支持。
+     * 入适配器队列或发送 `steer_generation`。图片附件先兑换成会话作用域的
+     * Alma file part，再随消息一起发送。
      *
      * @param request - prompt 请求。
      * @returns 已受理。
@@ -538,8 +557,7 @@ export class AlmaSessionGateway implements SessionGateway {
     ): Promise<{ accepted: true; delivery: Delivery }> {
         const id = request.request_id || randomUUID();
         const sid = request.session_id;
-        if (request.attachments?.length) return fail('UNSUPPORTED_OPERATION');
-        if (!request.text.trim()) return fail('INVALID_REQUEST');
+        if (!request.text.trim() && !request.attachments?.length) return fail('INVALID_REQUEST');
         let thread = await this.#runtime.threadRow(sid);
         if (!thread) return fail('SESSION_NOT_FOUND');
         if (context) this.#authorize?.(context, workspaceIdOf(thread));
@@ -562,9 +580,36 @@ export class AlmaSessionGateway implements SessionGateway {
         }
         const shouldQueue = request.mode === 'queue' && (thread.isGenerating || this.#queue.pending(sid).length > 0 || this.#runTokens.has(sid));
         if (!shouldQueue && !this.#runtime.connected) return fail('UNAVAILABLE');
+        // Redeem receipts only after the request is accepted as a new one, so a
+        // repeated command_id never consumes its images twice.
+        const imageParts: Record<string, unknown>[] = [];
+        if (request.attachments?.length) {
+            if (this.#attachments === undefined) return fail('UNSUPPORTED_OPERATION');
+            if (
+                request.attachments.some(
+                    attachment => !attachment || typeof attachment.receipt_id !== 'string' || !this.#attachments!.hasReceipt(sid, attachment.receipt_id)
+                )
+            ) {
+                return fail('INVALID_REQUEST');
+            }
+            for (const attachment of request.attachments) {
+                const image = this.#attachments.redeem(sid, attachment.receipt_id);
+                if (image === undefined) return fail('INVALID_REQUEST');
+                imageParts.push({
+                    type: 'file',
+                    filename: image.name ?? image.filename,
+                    mediaType: image.mediaType,
+                    url: image.url,
+                    attachmentId: image.attachmentId,
+                    bytes: image.bytes,
+                    width: image.width,
+                    height: image.height,
+                });
+            }
+        }
         // Start materializing before dispatch. A quick generation_error may precede the first follow.
         if (!shouldQueue) await this.#runtime.logFor(sid);
-        this.#queue.add(sid, id, request.text, 'queued', request.mode, context);
+        this.#queue.add(sid, id, request.text, 'queued', request.mode, context, JSON.stringify(imageParts));
         if (shouldQueue) return { accepted: true, delivery: 'queued' };
         await this.#deliver(thread, this.#queue.get(sid, id)!, thread.isGenerating);
         return { accepted: true, delivery: 'confirmed' };
@@ -609,7 +654,8 @@ export class AlmaSessionGateway implements SessionGateway {
         this.#waiting.set(id, finish);
         const timer = setTimeout(finish, this.#ackTimeout);
         try {
-            if (!this.#sendPromptFrame(steer ? 'steer_generation' : 'generate_response', thread, id, item.text)) {
+            const extraParts = queueExtraParts(item.parts);
+            if (!this.#sendPromptFrame(steer ? 'steer_generation' : 'generate_response', thread, id, item.text, extraParts)) {
                 throw new Error('OUTCOME_UNKNOWN');
             }
             this.#ensureRunToken(thread.id);
@@ -875,6 +921,21 @@ export class AlmaSessionGateway implements SessionGateway {
         yield* log.follow(signal);
     }
 
+    /**
+     * Read one immutable event by seq for attachment reference validation.
+     *
+     * @param address - session address.
+     * @param seq - event seq.
+     * @param signal - abort signal.
+     * @returns raw record, or null when not found.
+     */
+    async readEvent(address: SessionAddress, seq: number, signal: AbortSignal): Promise<RawRecord | null> {
+        if (address.kind !== 'session' || !Number.isSafeInteger(seq) || seq <= 0) return null;
+        const log = await this.#runtime.logFor(address.session_id, signal);
+        const page = await log.readHistory({ before_seq: seq + 1, through_seq: seq }, signal);
+        return page.records.find(record => record.event.seq === seq) ?? null;
+    }
+
     /** Lookup is read-only at Alma. Missing evidence never authorizes a retry. */
     async promptDelivery(id: string, sid: string): Promise<Delivery | undefined> {
         const item = this.#queue.get(sid, id);
@@ -975,11 +1036,20 @@ export class AlmaSessionGateway implements SessionGateway {
      * @param text - 消息正文。
      * @returns 已写出返回 true。
      */
-    #sendPromptFrame(type: 'generate_response' | 'steer_generation', thread: AlmaThread, requestId: string, text: string): boolean {
+    #sendPromptFrame(
+        type: 'generate_response' | 'steer_generation',
+        thread: AlmaThread,
+        requestId: string,
+        text: string,
+        extraParts: readonly Record<string, unknown>[] = []
+    ): boolean {
+        const parts: Record<string, unknown>[] = [];
+        if (text !== '' || extraParts.length === 0) parts.push({ type: 'text', text });
+        parts.push(...extraParts);
         const data: Record<string, unknown> = {
             threadId: thread.id,
             traceId: this.#traces.get(thread.id)?.context.trace_id ?? requestId,
-            userMessage: { role: 'user', parts: [{ type: 'text', text }] },
+            userMessage: { role: 'user', parts },
             userMessageMetadata: { optimisticId: requestId },
         };
         if (thread.model !== null) data.model = thread.model;

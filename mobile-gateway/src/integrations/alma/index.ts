@@ -12,6 +12,7 @@ import { AlmaHttpClient } from './client/http.ts';
 import type { AlmaSocketLike } from './client/ws.ts';
 import { normalizeAlmaConfig, type AlmaAdapterConfig } from './config.ts';
 import { AlmaApprovalGateway } from './gateway/approvals.ts';
+import { AlmaAttachmentGateway } from './gateway/attachments.ts';
 import { ALMA_UNAVAILABLE_CAPABILITIES } from './gateway/capabilities.ts';
 import { AlmaCompactionGateway } from './gateway/compaction.ts';
 import { AlmaQuestionGateway } from './gateway/questions.ts';
@@ -34,6 +35,8 @@ export interface AlmaGatewaysOptions {
     questionSocket?: AlmaSocketLike;
     /** 可选的 prompt journal 持久化。 */
     deliveryPath?: string;
+    /** 上传图片的内容寻址目录；省略时只存内存。 */
+    attachmentsDir?: string;
     ackTimeoutMs?: number;
     /** 审批/提问兜底轮询间隔（毫秒）；默认 1000；0 关闭轮询（测试用）。 */
     pollIntervalMs?: number;
@@ -55,6 +58,8 @@ export interface AlmaGateways {
     approvals: AlmaApprovalGateway;
     /** 提问网关。 */
     questions: AlmaQuestionGateway;
+    /** 图片附件网关。 */
+    attachments: AlmaAttachmentGateway;
     /** 压缩网关。 */
     compaction: AlmaCompactionGateway;
     /** 关闭所有网关与 socket；可重复调用。 */
@@ -88,10 +93,16 @@ export function createAlmaGateways(options: AlmaGatewaysOptions): AlmaGateways {
         ...(options.questionSocket === undefined ? {} : { socket: options.questionSocket }),
     });
     const compaction = new AlmaCompactionGateway(runtime);
+    const attachments = new AlmaAttachmentGateway({
+        http: runtime.http,
+        ...(options.attachmentsDir === undefined ? {} : { storeDir: options.attachmentsDir }),
+        ...(options.now === undefined ? {} : { now: options.now }),
+    });
     const session = new AlmaSessionGateway({
         runtime,
         approvals,
         questions,
+        attachments,
         ...(options.deliveryPath === undefined ? {} : { deliveryPath: options.deliveryPath }),
         ...(options.ackTimeoutMs === undefined ? {} : { ackTimeoutMs: options.ackTimeoutMs }),
         ...(options.log === undefined ? {} : { log: options.log }),
@@ -111,6 +122,7 @@ export function createAlmaGateways(options: AlmaGatewaysOptions): AlmaGateways {
         session,
         approvals,
         questions,
+        attachments,
         compaction,
         async close() {
             if (closed) return;

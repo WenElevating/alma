@@ -18,6 +18,7 @@ import type {
     AlmaThread,
     AlmaThreadDetail,
     AlmaTodoItem,
+    AlmaUploadedImage,
     AlmaWorkspace,
 } from './types.ts';
 import {
@@ -343,10 +344,78 @@ export class AlmaHttpClient {
         const path = `/api/threads/${encodeURIComponent(threadId)}/context-usage?model=${encodeURIComponent(model)}`;
         const value = await this.request<unknown>('GET', path, undefined, signal);
         const row = obj(value);
+        const rawUsage = row.lastUsage !== null && typeof row.lastUsage === 'object' ? (row.lastUsage as Record<string, unknown>) : undefined;
+        const optionalNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined);
+        let lastUsage: AlmaContextUsage['lastUsage'];
+        if (rawUsage !== undefined) {
+            const parsed: NonNullable<AlmaContextUsage['lastUsage']> = {};
+            for (const key of [
+                'inputTokens',
+                'outputTokens',
+                'cachedInputTokens',
+                'reasoningTokens',
+                'tokensPerSecond',
+                'timeToFirstTokenMs',
+                'streamingDurationMs',
+            ] as const) {
+                const number = optionalNum(rawUsage[key]);
+                if (number !== undefined) parsed[key] = number;
+            }
+            if (Object.keys(parsed).length > 0) lastUsage = parsed;
+        }
         return {
             usagePercent: num(row.usagePercent),
             totalTokens: num(row.totalTokens),
             contextWindow: num(row.contextWindow),
+            ...(lastUsage === undefined ? {} : { lastUsage }),
+        };
+    }
+
+    /**
+     * 上传图片字节到 Alma 的 gallery cache。
+     *
+     * @param bytes - 图片原始字节。
+     * @param mediaType - 声明的图片媒体类型。
+     * @param signal - 取消信号。
+     * @returns Alma 归一后的图片信息。
+     * @throws AlmaHttpError 非 2xx、超时、取消或网络失败。
+     */
+    async uploadImage(bytes: Uint8Array, mediaType: string, signal?: AbortSignal): Promise<AlmaUploadedImage> {
+        const url = `${this.baseUrl}/api/attachments/image`;
+        const timeout = AbortSignal.timeout(30_000);
+        const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+        let response: Response;
+        try {
+            response = await this.#fetch(url, {
+                method: 'POST',
+                headers: { 'content-type': mediaType, accept: 'application/json' },
+                body: Buffer.from(bytes),
+                signal: combined,
+            });
+        } catch (error) {
+            if (timeout.aborted) throw new AlmaHttpError('Alma image upload timed out', 0, 'TIMEOUT');
+            if (signal?.aborted === true) throw new AlmaHttpError('Alma image upload aborted', 0, 'ABORTED');
+            throw new AlmaHttpError(error instanceof Error ? error.message : 'Alma image upload failed', 0, 'NETWORK');
+        }
+        const text = await response.text();
+        let parsed: unknown;
+        try {
+            parsed = text === '' ? undefined : JSON.parse(text);
+        } catch {
+            parsed = text.length <= 200 ? text : `${text.slice(0, 200)}…`;
+        }
+        if (!response.ok) {
+            const record = obj(parsed);
+            throw new AlmaHttpError(str(record.error) || `Alma HTTP ${response.status}`, response.status, str(record.code) || undefined, parsed);
+        }
+        const row = obj(parsed);
+        return {
+            url: str(row.url),
+            filename: str(row.filename),
+            mediaType: str(row.mediaType),
+            width: num(row.width),
+            height: num(row.height),
+            ...(typeof row.filePath === 'string' && row.filePath ? { filePath: row.filePath } : {}),
         };
     }
 

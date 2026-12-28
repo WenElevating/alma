@@ -7,6 +7,7 @@
  *
  * @module dsh-remote/test/alma/fake-alma
  */
+import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
@@ -79,6 +80,7 @@ export interface FakeAlmaState {
     questions: FakeQuestion[];
     todos: Record<string, { content: string; status: string }[]>;
     contextUsage: Record<string, { usagePercent: number; totalTokens: number; contextWindow: number }>;
+    uploads: { filename: string; mediaType: string; bytes: number }[];
     compact: { success: boolean; compactedCount: number; savedTokens: number; code?: string; error?: string };
 }
 
@@ -169,6 +171,7 @@ export function defaultFakeAlmaState(): FakeAlmaState {
         contextUsage: {
             't-1': { usagePercent: 12.5, totalTokens: 16000, contextWindow: 128000 },
         },
+        uploads: [],
         compact: { success: true, compactedCount: 3, savedTokens: 1200 },
     };
 }
@@ -251,6 +254,26 @@ export async function startFakeAlma(initial?: Partial<FakeAlmaState>): Promise<F
         const url = new URL(request.url ?? '/', 'http://127.0.0.1');
         const path = url.pathname;
         const method = request.method ?? 'GET';
+        if (method === 'POST' && path === '/api/attachments/image') {
+            const chunks: Buffer[] = [];
+            for await (const chunk of request) chunks.push(Buffer.from(chunk as Uint8Array));
+            const bytes = Buffer.concat(chunks);
+            const mediaType =
+                String(request.headers['content-type'] || '')
+                    .split(';')[0]!
+                    .trim() || 'image/png';
+            const ext = mediaType === 'image/png' ? 'png' : mediaType === 'image/webp' ? 'webp' : mediaType === 'image/gif' ? 'gif' : 'jpg';
+            const filename = `upload-${createHash('sha256').update(bytes).digest('hex').slice(0, 16)}.${ext}`;
+            state.uploads.push({ filename, mediaType, bytes: bytes.length });
+            sendJson(response, 200, {
+                url: `${baseUrl}/api/gallery/cache/${filename}`,
+                filename,
+                mediaType,
+                width: 640,
+                height: 480,
+            });
+            return;
+        }
         if (method === 'GET' && path === '/api/health') {
             sendJson(response, 200, { status: 'ok', name: 'Fake Alma', deviceId: 'fake-device', instanceId: 'fake-instance', version: '0.4.0' });
             return;

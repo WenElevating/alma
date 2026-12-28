@@ -682,6 +682,43 @@ func storedUsage(rows []effRow, msgs []any) (float64, string, bool, error) {
 	return 0, "", false, nil
 }
 
+var usageStatKeys = []string{
+	"inputTokens", "outputTokens", "cachedInputTokens", "reasoningTokens",
+	"tokensPerSecond", "timeToFirstTokenMs", "streamingDurationMs",
+}
+
+// latestUsageStats is the last assistant usage record's numeric fields for
+// the mobile stats projection; nil when the thread has none.
+func latestUsageStats(rows []effRow) *jsonx.Object {
+	for i := len(rows) - 1; i >= 0; i-- {
+		meta := rows[i].meta
+		if jsonx.Truthy(meta.Val("isCompacted")) || jsonx.Truthy(meta.Val("isCompactionIndicator")) {
+			continue
+		}
+		if rows[i].role != "assistant" {
+			continue
+		}
+		usage, ok := jsonx.AsObject(meta.Val("usage"))
+		if !ok {
+			continue
+		}
+		out := jsonx.NewObject()
+		n := 0
+		for _, k := range usageStatKeys {
+			if v, has := usage.Get(k); has {
+				if f, ok := v.(float64); ok && f >= 0 {
+					out.Set(k, f)
+					n++
+				}
+			}
+		}
+		if n > 0 {
+			return out
+		}
+	}
+	return nil
+}
+
 // latestUsageMessageID returns the DB row id of the latest valid stored-usage
 // assistant row on rows (matching server.ts latestUsageMessageId).
 func latestUsageMessageID(rows []effRow) string {
@@ -912,12 +949,16 @@ func (s *Service) contextUsage(w http.ResponseWriter, r *http.Request, _ []byte,
 	reserve, hasReserve := -1.0, false
 	compact, hasCompact := 0.0, false
 	own, hasOwn := 0.0, false
+	var lastUsage *jsonx.Object
 	reply := func(percent, total, window float64) {
 		out := jsonx.NewObject()
 		out.Set("threadId", id)
 		out.Set("usagePercent", percent)
 		out.Set("totalTokens", total)
 		out.Set("contextWindow", window)
+		if lastUsage != nil {
+			out.Set("lastUsage", lastUsage)
+		}
 		if hasReserve { // Node's outputReserve: where mid-turn compaction really fires
 			out.Set("outputReserve", reserve)
 		}
@@ -942,6 +983,7 @@ func (s *Service) contextUsage(w http.ResponseWriter, r *http.Request, _ []byte,
 	if err != nil {
 		return err
 	}
+	lastUsage = latestUsageStats(rows)
 	var gauge *jsonx.Object
 	ctx := r.Context()
 	gaugeWhy := ""

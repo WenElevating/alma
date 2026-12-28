@@ -192,6 +192,10 @@ const presetNames: Record<string, string> = {
     'read-only': '仅可查看',
     'workspace-write': '工作区内修改',
     'danger-full-access': '完全权限',
+    // Codex ACP session modes.
+    agent: '自动审查',
+    'agent-full-access': '完全权限',
+    'external-sandbox': '宿主沙箱',
     auto: '自动审查 EXP',
     build: '修改前询问',
     guarded: '自主执行',
@@ -333,11 +337,51 @@ export function toQuestionCard(request: AlmaQuestionRequest, askedAt: number): U
  * 把 Alma 上下文用量映射为线上统计块。
  *
  * @param usage - Alma 上下文用量。
- * @returns 只含 context 的统计块；窗口无效时返回 undefined。
+ * @returns 至少有一块内容时返回统计块；窗口无效且没有最近一轮用量时省略。
  */
-export function toWireStats(usage: AlmaContextUsage): { context: { used: number; window: number; percent: number } } | undefined {
-    if (!Number.isFinite(usage.contextWindow) || usage.contextWindow <= 0) return undefined;
-    const used = Math.max(0, Math.round(usage.totalTokens));
-    const percent = Math.min(100, Math.max(0, Math.round(usage.usagePercent * 10) / 10));
-    return { context: { used, window: Math.round(usage.contextWindow), percent } };
+export function toWireStats(usage: AlmaContextUsage):
+    | {
+          speed?: { tok_per_second: number; decode_ms: number; decode_tokens: number };
+          tokens?: { uncached_input: number; cache_read: number; cache_write: number; output: number };
+          context?: { used: number; window: number; percent: number };
+          time?: { llm_ms?: number; ttft_ms?: number; ttft_steps?: number };
+      }
+    | undefined {
+    const window = Number.isFinite(usage.contextWindow) && usage.contextWindow > 0 ? Math.round(usage.contextWindow) : 0;
+    const used = Number.isFinite(usage.totalTokens) ? Math.max(0, Math.round(usage.totalTokens)) : 0;
+    const rawPercent = usage.usagePercent > 0 ? usage.usagePercent : window > 0 ? (used / window) * 100 : 0;
+    const percent = Math.min(100, Math.max(0, Math.round(rawPercent * 10) / 10));
+    const last = usage.lastUsage;
+    const speed =
+        last?.tokensPerSecond !== undefined && last.tokensPerSecond > 0
+            ? {
+                  tok_per_second: Math.round(last.tokensPerSecond),
+                  decode_ms: Math.max(0, Math.round(last.streamingDurationMs ?? 0)),
+                  decode_tokens: Math.max(0, Math.round(last.outputTokens ?? 0)),
+              }
+            : undefined;
+    const tokens =
+        last !== undefined && (last.inputTokens !== undefined || last.outputTokens !== undefined || last.cachedInputTokens !== undefined)
+            ? {
+                  uncached_input: Math.max(0, Math.round((last.inputTokens ?? 0) - (last.cachedInputTokens ?? 0))),
+                  cache_read: Math.max(0, Math.round(last.cachedInputTokens ?? 0)),
+                  cache_write: 0,
+                  output: Math.max(0, Math.round(last.outputTokens ?? 0)),
+              }
+            : undefined;
+    const time =
+        last !== undefined && (last.streamingDurationMs !== undefined || last.timeToFirstTokenMs !== undefined)
+            ? {
+                  ...(last.streamingDurationMs !== undefined ? { llm_ms: Math.max(0, Math.round(last.streamingDurationMs)) } : {}),
+                  ...(last.timeToFirstTokenMs !== undefined ? { ttft_ms: Math.max(0, Math.round(last.timeToFirstTokenMs)), ttft_steps: 1 } : {}),
+              }
+            : undefined;
+    const context = window > 0 ? { used, window, percent } : undefined;
+    if (context === undefined && speed === undefined && tokens === undefined && time === undefined) return undefined;
+    return {
+        ...(context === undefined ? {} : { context }),
+        ...(speed === undefined ? {} : { speed }),
+        ...(tokens === undefined ? {} : { tokens }),
+        ...(time === undefined ? {} : { time }),
+    };
 }

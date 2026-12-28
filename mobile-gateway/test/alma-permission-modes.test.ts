@@ -13,3 +13,13 @@ test('ZCode ACP 会话模式映射为中文权限预设', () => {
         { value: 'yolo', name: '完全权限' },
     ]);
 });
+
+test('Codex ACP 会话模式映射为中文权限预设', () => {
+    assert.deepEqual(toPermissionCatalog(['read-only', 'workspace-write', 'agent', 'agent-full-access', 'external-sandbox']).options, [
+        { value: 'read-only', name: '仅可查看' },
+        { value: 'workspace-write', name: '工作区内修改' },
+        { value: 'agent', name: '自动审查' },
+        { value: 'agent-full-access', name: '完全权限' },
+        { value: 'external-sandbox', name: '宿主沙箱' },
+    ]);
+});

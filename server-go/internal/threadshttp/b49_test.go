@@ -214,11 +214,11 @@ func TestB49ContextUsage(t *testing.T) {
 	}
 
 	exec(t, db, `UPDATE chat_messages SET metadata = '{"usage":{"inputTokens":100,"outputTokens":20,"cachedInputTokens":300}}' WHERE id = 'a'`)
-	if got := get(p+"?model=a:b", 200); got != `{"threadId":"t","usagePercent":42,"totalTokens":420,"contextWindow":1000}` {
+	if got := get(p+"?model=a:b", 200); got != `{"threadId":"t","usagePercent":42,"totalTokens":420,"contextWindow":1000,"lastUsage":{"inputTokens":100,"outputTokens":20,"cachedInputTokens":300}}` {
 		t.Fatalf("usage: %s", got)
 	}
 	exec(t, db, `UPDATE chat_messages SET metadata = '{"usage":{"inputTokens":123,"outputTokens":0}}' WHERE id = 'a'`)
-	if got := get(p+"?model=a:b", 200); got != `{"threadId":"t","usagePercent":12.3,"totalTokens":123,"contextWindow":1000}` {
+	if got := get(p+"?model=a:b", 200); got != `{"threadId":"t","usagePercent":12.3,"totalTokens":123,"contextWindow":1000,"lastUsage":{"inputTokens":123,"outputTokens":0}}` {
 		t.Fatalf("usage: %s", got)
 	}
 

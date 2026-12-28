@@ -84,7 +84,7 @@ const getBooleanField = (value: Record<string, unknown>, camelCaseKey: string, s
  */
 const OPTION_META_KEY = '_claude/askUserQuestionOption';
 
-type EnumOptionLike = { const: string; title?: string; _meta?: Record<string, unknown> };
+type EnumOptionLike = { const: string; title?: string; description?: string; _meta?: Record<string, unknown> };
 
 const isEnumOption = (value: unknown): value is EnumOptionLike => isRecord(value) && typeof value.const === 'string';
 
@@ -104,8 +104,6 @@ const getEnumOptionSource = (prop: Record<string, unknown>): unknown[] | null =>
     return null;
 };
 
-const isQuestionProperty = (prop: unknown): prop is Record<string, unknown> => isRecord(prop) && getEnumOptionSource(prop) !== null;
-
 const isFreeTextProperty = (prop: unknown): boolean => isRecord(prop) && prop.type === 'string' && !Array.isArray(prop.oneOf) && !Array.isArray(prop.enum);
 
 const isMultiSelectProperty = (prop: Record<string, unknown>): boolean => prop.type === 'array' || isRecord(prop.items);
@@ -120,6 +118,17 @@ function parseOptionMetaDetail(meta: unknown): { description?: string; preview?:
     };
 }
 
+const getCodexMeta = (meta: unknown): Record<string, unknown> | null => {
+    if (!isRecord(meta)) return null;
+    const codex = meta.codex;
+    return isRecord(codex) ? codex : null;
+};
+
+function getCodexFieldMeta(prop: unknown): Record<string, unknown> | null {
+    if (!isRecord(prop)) return null;
+    return getCodexMeta(prop._meta);
+}
+
 function parseElicitationOptions(source: unknown[]): { options: AskUserQuestionOption[]; values: Record<string, string> } {
     const options: AskUserQuestionOption[] = [];
     const values: Record<string, string> = {};
@@ -132,6 +141,10 @@ function parseElicitationOptions(source: unknown[]): { options: AskUserQuestionO
         const value = entry.const;
         const title = typeof entry.title === 'string' ? entry.title : '';
         const metaDetail = parseOptionMetaDetail(entry._meta);
+        // Codex puts the description on the option itself; Claude encodes it as
+        // `${label} — ${description}` in the enum title or under `_meta`.
+        const directDescription =
+            isRecord(entry) && typeof entry.description === 'string' && entry.description.trim() !== '' ? entry.description : undefined;
         // Claude encodes an option's description as `${label} — ${description}` in
         // the enum title (bare label when there is no description); prefer its
         // structured `_meta` fields. Any other title is the option's display name,
@@ -139,7 +152,7 @@ function parseElicitationOptions(source: unknown[]): { options: AskUserQuestionO
         // "1", "2", … and anything else reads to it as "User Skipped" (Discord: tovelo).
         const separator = `${value} — `;
         let label = value;
-        let description = metaDetail.description;
+        let description = metaDetail.description ?? directDescription;
         if (title && title !== value) {
             if (title.startsWith(separator)) description ??= title.slice(separator.length);
             else if (metaDetail.description !== undefined) description ??= title;
@@ -166,9 +179,10 @@ function customSiblingKey(key: string, freeTextKeys: Set<string>): string | null
 }
 
 /**
- * Parse an ACP form elicitation produced by Claude's AskUserQuestion tool. Returns
- * `null` for elicitations that are not AskUserQuestion-shaped (url mode, or a form
- * with no enum-backed question fields) so callers can decline them.
+ * Parse an ACP form elicitation produced by Claude's AskUserQuestion tool, an
+ * agy ask_question form, or Codex's request_user_input / async questions. Returns
+ * `null` for elicitations that are not question-shaped (url mode, or a generic
+ * MCP form we can't render) so callers can decline them.
  */
 export function parseAskUserQuestionElicitation(request: unknown): AskUserQuestionParsed | null {
     if (!isRecord(request) || request.mode !== 'form') return null;
@@ -177,7 +191,41 @@ export function parseAskUserQuestionElicitation(request: unknown): AskUserQuesti
     if (!isRecord(schema) || !isRecord(schema.properties)) return null;
 
     const entries = Object.entries(schema.properties);
-    const questionEntries = entries.filter(([, prop]) => isQuestionProperty(prop));
+    const requestCodex = isRecord(request._meta) ? getCodexMeta(request._meta) : null;
+    const hasCodexProps = entries.some(([, prop]) => getCodexFieldMeta(prop) !== null);
+    const codexForm = requestCodex !== null || hasCodexProps;
+    // Codex's isOther note field (`question_0_note`, or any field whose
+    // `_meta.codex.role` is `user_note`) belongs to its question, not to a card.
+    const codexNotes = new Map<string, string>();
+    for (const [key, prop] of entries) {
+        const meta = getCodexFieldMeta(prop);
+        const questionId = typeof meta?.questionId === 'string' ? meta.questionId : '';
+        if (meta?.role === 'user_note' && questionId) codexNotes.set(questionId, key);
+    }
+    const noteKeys = new Set(codexNotes.values());
+    if (codexForm) {
+        for (const [key] of entries) {
+            if (!key.endsWith('_note')) continue;
+            const questionKey = key.slice(0, -'_note'.length);
+            if (!noteKeys.has(key) && !codexNotes.has(questionKey) && entries.some(([k]) => k === questionKey)) {
+                codexNotes.set(questionKey, key);
+                noteKeys.add(key);
+            }
+        }
+    }
+
+    const isQuestionEntry = ([key, prop]: [string, unknown]): boolean => {
+        if (!isRecord(prop)) return false;
+        if (getEnumOptionSource(prop) !== null) return true;
+        if (!codexForm || noteKeys.has(key)) return false;
+        const meta = getCodexFieldMeta(prop);
+        if (meta?.role === 'user_note') return false;
+        // Codex's form builder marks every question field with metadata; its
+        // async question text may be free-form (no oneOf).
+        if (meta !== null) return true;
+        return requestCodex !== null && isFreeTextProperty(prop);
+    };
+    const questionEntries = entries.filter(isQuestionEntry);
     if (questionEntries.length === 0) return null;
 
     const freeTextKeys = new Set(entries.filter(([, prop]) => isFreeTextProperty(prop)).map(([key]) => key));
@@ -192,36 +240,63 @@ export function parseAskUserQuestionElicitation(request: unknown): AskUserQuesti
     for (const [key, prop] of questionEntries) {
         if (!isRecord(prop)) continue;
         const source = getEnumOptionSource(prop);
-        if (!source) continue;
+        if (!source && !codexForm) continue;
         const title = typeof prop.title === 'string' ? prop.title : '';
         const description = typeof prop.description === 'string' ? prop.description : '';
-        // Claude emits a sibling `${key}_custom` free-text field per question, agy `${key}_other`.
-        const customKey = customSiblingKey(key, freeTextKeys);
-        // agy titles each field with the whole question and puts only "The agent
-        // has 2 questions." on the request; Claude titles it with a short header chip.
-        const titleIsQuestion = customKey?.endsWith('_other') === true && !description;
-        const header = titleIsQuestion ? '' : title;
-        // A single-question form carries the prompt on the request `message`;
-        // multi-question forms carry each prompt in the field `description`.
-        const question = titleIsQuestion ? title : single ? message || description || title : description || message || title;
-        const { options, values } = parseElicitationOptions(source);
+        const codexMeta = getCodexFieldMeta(prop);
+        let customKey: string | null;
+        let header: string;
+        let question: string;
+        if (codexForm) {
+            // Codex async questions: title is the question text, description is
+            // the short header (often empty), and `_note` is the free-text answer.
+            customKey = codexNotes.get(key) ?? null;
+            header = description;
+            question = title || message || key;
+        } else {
+            // Claude emits a sibling `${key}_custom`, agy `${key}_other`.
+            customKey = customSiblingKey(key, freeTextKeys);
+            // agy titles each field with the whole question and puts only "The agent
+            // has 2 questions." on the request; Claude titles it with a short header chip.
+            const titleIsQuestion = customKey?.endsWith('_other') === true && !description;
+            header = titleIsQuestion ? '' : title;
+            // A single-question form carries the prompt on the request `message`;
+            // multi-question forms carry each prompt in the field `description`.
+            question = titleIsQuestion ? title : single ? message || description || title : description || message || title;
+        }
+        const parsedOptions: { options: AskUserQuestionOption[]; values: Record<string, string> } = source
+            ? parseElicitationOptions(source)
+            : { options: [], values: {} };
+        // Codex adds a synthetic "None of the above" choice when options allow a
+        // free-text note; the phone has its own custom answer field for that.
+        if (codexForm && customKey) {
+            parsedOptions.options = parsedOptions.options.filter(
+                option => !(option.label === 'None of the above' && /note field/iu.test(option.description ?? ''))
+            );
+        }
+        const allowCustomAnswer =
+            codexForm
+                ? customKey !== null || source === null || codexMeta?.isOther === true || codexMeta?.is_other === true
+                : customKey !== null || freeTextKeys.size > 0;
+        const isSecret = codexForm && (codexMeta?.isSecret === true || codexMeta?.is_secret === true);
 
         questions.push({
             header,
             question,
             multiSelect: isMultiSelectProperty(prop),
-            allowCustomAnswer: customKey !== null || freeTextKeys.size > 0,
-            options,
+            allowCustomAnswer,
+            ...(isSecret ? { isSecret: true } : {}),
+            options: parsedOptions.options,
         });
         fieldKeys.push(key);
         customFieldKeys.push(customKey);
-        optionValues.push(values);
+        optionValues.push(parsedOptions.values);
     }
 
     if (questions.length === 0) return null;
 
     return {
-        source: 'claude',
+        source: codexForm ? 'codex' : 'claude',
         kind: 'elicitation',
         questions,
         fieldKeys,
@@ -239,12 +314,6 @@ const getClaudeCodeMeta = (meta: unknown): Record<string, unknown> | null => {
     if (!isRecord(meta)) return null;
     const claudeCode = meta.claudeCode;
     return isRecord(claudeCode) ? claudeCode : null;
-};
-
-const getCodexMeta = (meta: unknown): Record<string, unknown> | null => {
-    if (!isRecord(meta)) return null;
-    const codex = meta.codex;
-    return isRecord(codex) ? codex : null;
 };
 
 const isUniqueNonEmpty = (

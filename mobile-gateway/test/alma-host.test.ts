@@ -240,9 +240,7 @@ test('Alma host 核心闭环：配对 → hello → follow → 审批/提问 →
         assert.equal(hello.value!.major, 1);
         const caps = new Set(hello.value!.capabilities);
         for (const absent of [
-            'prompt-attachments',
             'attachment-images',
-            'session-attachment-images',
             'session-directory-stream',
             'session-directory-v2',
             'workspace-browse',
@@ -268,6 +266,8 @@ test('Alma host 核心闭环：配对 → hello → follow → 审批/提问 →
             'cursor-ack',
             'approval-count',
             'prompt-queue',
+            'prompt-attachments',
+            'session-attachment-images',
             'user-question-answer',
             'session-compact',
             'session-stats',
@@ -527,6 +527,73 @@ test('Alma full grant, explicit ask, master switch and revocation', async t => {
     const devices = await rpc<{ items: { device_id: string }[] }>(base, 'devices', ownerToken);
     await rpc(base, 'revokeDevice', ownerToken, { device_id: devices.value!.items[0].device_id });
     assert.equal((await status()).value!.active, false);
+});
+
+test('Alma host uploads an image and carries it into prompt parts', async t => {
+    const { fake, base, instance, deviceToken } = await startPairedHost();
+    t.after(async () => {
+        await instance.close();
+        await fake.close();
+    });
+    const hello = await rpc<{ capabilities: string[]; attachments?: { max_image_bytes: number; media_types: string[] } }>(base, 'hello', deviceToken, {
+        supported_protocols: [{ major: 1, minor: WIRE_MINOR }],
+    });
+    assert.equal(hello.value?.attachments?.max_image_bytes, 8 * 1024 * 1024);
+    assert.equal(hello.value?.attachments?.media_types.includes('image/png'), true);
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZVZsAAAAASUVORK5CYII=', 'base64');
+    const upload = await fetch(`${base}/dsh-remote/uploads/v1/images?session_id=t-1&media_type=image%2Fpng&name=shot.png`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${deviceToken}`, 'content-type': 'image/png', 'content-length': String(png.length) },
+        body: png,
+    });
+    const uploaded = (await upload.json()) as {
+        ok?: boolean;
+        receipt_id?: string;
+        image?: { attachment_id: string; media_type: string; bytes: number; width: number; height: number; name?: string };
+    };
+    assert.equal(upload.status, 200, JSON.stringify(uploaded));
+    assert.equal(uploaded.ok, true);
+    assert.equal(uploaded.image?.media_type, 'image/png');
+    assert.equal(uploaded.image?.bytes, png.length);
+    assert.equal(uploaded.image?.width, 640);
+    assert.equal(uploaded.image?.name, 'shot.png');
+    assert.equal(fake.state.uploads.length, 1);
+
+    const prompt = await rpc<{ state?: string }>(base, 'prompt', deviceToken, {
+        command_id: 'att-1',
+        session_id: 't-1',
+        text: '看图',
+        mode: 'queue',
+        attachments: [{ receipt_id: uploaded.receipt_id }],
+    });
+    assert.equal(prompt.ok, true, JSON.stringify(prompt));
+    assert.equal(prompt.value?.state, 'accepted');
+    const frame = await eventually(async () => {
+        const found = fake.threadReceived.find(
+            item =>
+                (item as { type?: string }).type === 'generate_response' &&
+                (item as { data?: { userMessage?: { parts?: unknown[] } } }).data?.userMessage?.parts?.length === 2
+        );
+        return found ?? null;
+    });
+    const parts = (frame as { data: { userMessage: { parts: Record<string, unknown>[] } } }).data.userMessage.parts;
+    assert.equal(parts[0]!.type, 'text');
+    assert.equal(parts[1]!.type, 'file');
+    assert.equal(parts[1]!.mediaType, 'image/png');
+    assert.match(String(parts[1]!.attachmentId), /^sha256:[0-9a-f]{64}$/);
+    assert.equal(parts[1]!.bytes, png.length);
+    assert.equal(parts[1]!.width, 640);
+    assert.equal(parts[1]!.height, 480);
+    assert.match(String(parts[1]!.url), /\/api\/gallery\/cache\/upload-/);
+
+    const reused = await rpc(base, 'prompt', deviceToken, {
+        command_id: 'att-2',
+        session_id: 't-1',
+        text: '再看',
+        mode: 'queue',
+        attachments: [{ receipt_id: uploaded.receipt_id }],
+    });
+    assert.equal((reused.value as { state?: string } | undefined)?.state, 'rejected', JSON.stringify(reused));
 });
 
 test('Only full control over all workspaces can discover or invoke local folder management', async t => {

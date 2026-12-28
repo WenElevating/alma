@@ -43,6 +43,8 @@ export interface AlmaHostOptions {
     questionSocket?: AlmaSocketLike;
     /** 审批/提问兜底轮询间隔（毫秒）。 */
     pollIntervalMs?: number;
+    /** 上传图片的内容寻址目录；省略时只存内存。 */
+    attachmentsDir?: string;
     /** 诊断日志。 */
     log?: (message: string) => void;
     /** 时间源；测试可注入固定时钟。 */
@@ -87,6 +89,11 @@ export async function openAlmaHost(options: AlmaHostOptions): Promise<AlmaHost> 
         ...(options.questionSocket === undefined ? {} : { questionSocket: options.questionSocket }),
         ...(options.pollIntervalMs === undefined ? {} : { pollIntervalMs: options.pollIntervalMs }),
         deliveryPath: databasePath === ':memory:' ? databasePath : databasePath + '.delivery.sqlite',
+        ...(options.attachmentsDir !== undefined
+            ? { attachmentsDir: options.attachmentsDir }
+            : databasePath === ':memory:'
+              ? {}
+              : { attachmentsDir: join(dirname(databasePath), 'mobile-attachments') }),
         log,
         ...(options.now === undefined ? {} : { now: options.now }),
     });
@@ -112,6 +119,11 @@ export async function assembleAlmaHost(host: AlmaHost, options: AlmaAssemblyOpti
         hostRuntimeStatus: () => (host.gateways.runtime.connected ? 'connected' : 'recovering'),
         promptDelivery: (id, sid) => host.gateways.session.promptDelivery(id, sid),
         unavailableCapabilities: [...ALMA_UNAVAILABLE_CAPABILITIES],
+        lazy: {
+            attachmentReader: () => host.gateways.attachments,
+            imageUploader: () => host.gateways.attachments,
+            uploadLimits: () => host.gateways.attachments.limits,
+        },
     });
     host.gateways.session.bindDiagnostics((phase, context, ms) => {
         const failed = ['failed', 'unconfirmed', 'disconnected'].includes(phase);
