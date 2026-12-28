@@ -535,3 +535,68 @@ test('ACP load recreates an unpersisted ZCode session under the same ACP id', as
     const update = client.notifications.find(item => item.method === 'session/update');
     assert.equal(update?.params.sessionId, 'old-id');
 });
+
+test('ACP forwards ACP image blocks as ZCode session/send image attachments', async t => {
+    const { host, client } = bridge(t);
+    await client.request('session/new', {});
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64');
+    const active = client.request('session/prompt', {
+        sessionId: 'new-1',
+        prompt: [
+            { type: 'text', text: '看图' },
+            { type: 'image', mimeType: 'image/png', data: png },
+            { type: 'image', mimeType: 'image/jpeg', data: 'not base64!' },
+        ],
+    });
+    const send = await host.waitFor(frame => frame.method === 'session/send');
+    assert.equal(send.params?.content, '看图');
+    assert.deepEqual(send.params?.attachments, [
+        {
+            type: 'image',
+            filename: 'image-1.png',
+            mimeType: 'image/png',
+            sizeBytes: 4,
+            content: `data:image/png;base64,${png}`,
+        },
+    ]);
+    host.push('session/event', { seq: 1, sessionId: 'new-1', type: 'turn.completed', payload: { response: '看到了' } });
+    assert.deepEqual(await active, { stopReason: 'end_turn' });
+});
+
+test('ACP accepts an image-only prompt and sends empty text with attachments', async t => {
+    const { host, client } = bridge(t);
+    await client.request('session/new', {});
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff]).toString('base64');
+    const active = client.request('session/prompt', {
+        sessionId: 'new-1',
+        prompt: [{ type: 'image', mimeType: 'image/jpeg', data: jpeg }],
+    });
+    const send = await host.waitFor(frame => frame.method === 'session/send');
+    assert.equal(send.params?.content, '');
+    assert.deepEqual(send.params?.attachments, [
+        {
+            type: 'image',
+            filename: 'image-1.jpg',
+            mimeType: 'image/jpeg',
+            sizeBytes: 3,
+            content: `data:image/jpeg;base64,${jpeg}`,
+        },
+    ]);
+    host.push('session/event', { seq: 1, sessionId: 'new-1', type: 'turn.completed', payload: { response: '收到图片' } });
+    assert.deepEqual(await active, { stopReason: 'end_turn' });
+});
+
+test('ACP rejects a prompt with neither text nor valid images and omits attachments when absent', async t => {
+    const { host, client } = bridge(t);
+    await client.request('session/new', {});
+    await assert.rejects(
+        client.request('session/prompt', { sessionId: 'new-1', prompt: [{ type: 'resource_link', uri: 'file:///tmp/a' }] }),
+        /Prompt text or image is required/
+    );
+    const active = client.request('session/prompt', { sessionId: 'new-1', prompt: [{ type: 'text', text: '只有文字' }] });
+    const send = await host.waitFor(frame => frame.method === 'session/send');
+    assert.equal(send.params?.content, '只有文字');
+    assert.equal(Object.hasOwn(send.params!, 'attachments'), false);
+    host.push('session/event', { seq: 1, sessionId: 'new-1', type: 'turn.completed', payload: { response: '好' } });
+    assert.deepEqual(await active, { stopReason: 'end_turn' });
+});

@@ -36,6 +36,64 @@ export function extractPromptText(prompt: unknown): string {
     return parts.join('');
 }
 
+/** ZCode `session/send` 接受的一张图片附件。 */
+export interface ZcodePromptImageAttachment {
+    type: 'image';
+    filename: string;
+    mimeType: string;
+    sizeBytes: number;
+    content: string;
+}
+
+const IMAGE_EXTENSIONS: Record<string, string> = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/webp': 'webp',
+    'image/gif': 'gif',
+};
+
+function imageExtension(mimeType: string): string {
+    const known = IMAGE_EXTENSIONS[mimeType.toLowerCase()];
+    if (known !== undefined) return known;
+    const subtype = mimeType
+        .toLowerCase()
+        .split('/')[1]
+        ?.replace(/[^a-z0-9.+-]/gu, '');
+    return subtype !== undefined && subtype !== '' ? subtype : 'img';
+}
+
+/**
+ * 从 ACP prompt 内容块中提取图片附件，转成 ZCode `session/send` 的 attachments。
+ *
+ * ACP image block 形如 `{type:'image', mimeType, data(base64)}`（由 acp-ai-provider
+ * 从 Alma 的 file part 生成）；ZCode 需要 `content` 为 data URL 的图片项。
+ *
+ * @param prompt - ACP `session/prompt` 的 `prompt` 数组。
+ * @returns 可发送给 ZCode 的图片附件；畸形块被忽略。
+ */
+export function extractPromptAttachments(prompt: unknown): ZcodePromptImageAttachment[] {
+    if (!Array.isArray(prompt)) return [];
+    const attachments: ZcodePromptImageAttachment[] = [];
+    for (const raw of prompt) {
+        const block = obj(raw);
+        if (str(block.type) !== 'image') continue;
+        const mimeType = str(block.mimeType);
+        if (!/^image\/[a-z0-9.+-]+$/iu.test(mimeType)) continue;
+        const data = typeof block.data === 'string' ? block.data : '';
+        if (data === '' || !/^[A-Za-z0-9+/]+={0,2}$/u.test(data)) continue;
+        const bytes = Buffer.from(data, 'base64');
+        if (bytes.length === 0) continue;
+        attachments.push({
+            type: 'image',
+            filename: `image-${attachments.length + 1}.${imageExtension(mimeType)}`,
+            mimeType,
+            sizeBytes: bytes.length,
+            content: `data:${mimeType};base64,${data}`,
+        });
+    }
+    return attachments;
+}
+
 /**
  * 把 ZCode 的 provider/model 编码为 ACP 的单一 modelId。
  *

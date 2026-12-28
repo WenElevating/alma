@@ -16,6 +16,7 @@ import { JsonRpcConnection, JsonRpcError } from './jsonrpc.ts';
 import {
     assistantTextFromCompleted,
     encodeModelId,
+    extractPromptAttachments,
     extractPromptText,
     parseModelId,
     permissionOutcomeToZcode,
@@ -347,7 +348,8 @@ export class ZcodeAcpServer {
         if (sessionId === '' || !this.#sessions.has(sessionId)) throw new JsonRpcError(-32602, 'Unknown session');
         if (this.#pendingPrompts.has(sessionId)) throw new JsonRpcError(-32603, 'Session already has an active prompt');
         const text = extractPromptText(params.prompt);
-        if (text.trim() === '') throw new JsonRpcError(-32602, 'Prompt text is required');
+        const attachments = extractPromptAttachments(params.prompt);
+        if (text.trim() === '' && attachments.length === 0) throw new JsonRpcError(-32602, 'Prompt text or image is required');
         const server = this.#appServer;
         if (server === null) throw new JsonRpcError(-32603, 'ZCode app-server is not running');
         const zcodeId = this.#sessions.get(sessionId)!.zcodeId;
@@ -369,11 +371,17 @@ export class ZcodeAcpServer {
                 streamedText: '',
             };
             this.#pendingPrompts.set(sessionId, pending);
-            void server.request('session/send', { sessionId: zcodeId, content: text }).catch(error => {
-                if (this.#pendingPrompts.get(sessionId) === pending && !pending.cancelling) {
-                    this.#rejectPrompt(sessionId, error instanceof Error ? error : new Error('session/send failed'), true);
-                }
-            });
+            void server
+                .request('session/send', {
+                    sessionId: zcodeId,
+                    content: text,
+                    ...(attachments.length === 0 ? {} : { attachments }),
+                })
+                .catch(error => {
+                    if (this.#pendingPrompts.get(sessionId) === pending && !pending.cancelling) {
+                        this.#rejectPrompt(sessionId, error instanceof Error ? error : new Error('session/send failed'), true);
+                    }
+                });
         });
     }
 
