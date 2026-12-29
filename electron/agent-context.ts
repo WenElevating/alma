@@ -146,6 +146,23 @@ export async function setPermission(model: AcpLanguageModelLike, value: string) 
     return state;
 }
 
+/**
+ * Re-apply the permission a conversation already confirmed to a live session that reports a
+ * different one. A recreated or resumed agent session falls back to its default (ZCode returns
+ * to `build` after compaction), which must not fail every later turn. A session that already
+ * agrees is left alone; a value the agent no longer offers is reported as-is, never substituted.
+ */
+export async function restoreAgentPermission(model: AcpLanguageModelLike, saved: unknown) {
+    const state = permissionState(model);
+    if (typeof saved !== 'string' || state.current === saved || !state.options.includes(saved)) return state;
+    try {
+        return await setPermission(model, saved);
+    } catch (error) {
+        console.warn(`[ACP] Could not restore session permission "${saved}":`, error);
+        return permissionState(model);
+    }
+}
+
 /** A send owns one immutable input. Retries after dispatch must reconcile instead of double-running tools. */
 const currentInput = new AsyncLocalStorage<{ thread: string; prompt: ReturnType<typeof nativeTurn>; sent: boolean }>();
 

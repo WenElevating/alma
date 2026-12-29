@@ -156,15 +156,18 @@ export function toAcpModes(current?: string): { currentModeId: string; available
 /**
  * 把 ZCode 工具名映射为 ACP 的 tool kind（用于界面图标分类）。
  *
+ * 大小写与下划线不敏感：ZCode 用 `WebFetch` / `ApplyPatch`，其它 agent 用
+ * `web_fetch` / `apply_patch`。
+ *
  * @param toolName - ZCode 工具名。
  * @returns ACP kind：read/edit/execute/search/other 等。
  */
 export function toolKind(toolName: string): string {
-    const name = toolName.toLowerCase();
-    if (name === 'bash' || name === 'powershell' || name === 'exec_command' || name === 'write_stdin') return 'execute';
-    if (name === 'read' || name === 'read_image') return 'read';
-    if (name === 'write' || name === 'edit' || name === 'apply_patch' || name === 'notebookedit') return 'edit';
-    if (name === 'glob' || name === 'grep' || name === 'web_search' || name === 'web_fetch') return 'search';
+    const name = toolName.toLowerCase().replace(/_/gu, '');
+    if (name === 'bash' || name === 'powershell' || name === 'execommand' || name === 'writestdin') return 'execute';
+    if (name === 'read' || name === 'readimage') return 'read';
+    if (name === 'write' || name === 'edit' || name === 'applypatch' || name === 'notebookedit') return 'edit';
+    if (name === 'glob' || name === 'grep' || name === 'websearch' || name === 'webfetch') return 'search';
     return 'other';
 }
 
@@ -292,50 +295,165 @@ export function questionOutcomeToZcode(response: unknown, isPlan: boolean): Reco
 }
 
 /**
- * 把 ZCode `tool.updated` 事件映射为 ACP `session/update` 的工具更新。
+ * 把 ZCode `tool.updated` / `permission.resolved` 事件映射为 ACP `session/update` 的工具更新。
+ *
+ * 真实 ZCode 的 `tool.updated` 按 `kind` 区分：`scheduled` 登记调用（参数可能被省略，
+ * 见 `toolInputFromEvent`）、`result` 带 `{success, content}`、`error` 带错误对象、
+ * `batch` 只是汇总。登记与收尾都可能先到；旧的 `status`/`output` 形状仍然支持。
  *
  * @param event - ZCode 事件。
  * @param seen - 已发送过 `tool_call` 的 callId 集合（原地更新）。
+ * @param inputs - `toolInputFromEvent` 累积的工具参数；缺省只能用事件自带的 input。
  * @returns ACP update；不是工具事件或缺少 callId 返回 null。
  */
-export function toolUpdateFromEvent(event: ZcodeEvent, seen: Set<string>): Record<string, unknown> | null {
-    if (event.type !== 'tool.updated') return null;
+export function toolUpdateFromEvent(event: ZcodeEvent, seen: Set<string>, inputs?: ReadonlyMap<string, StreamedToolInput>): Record<string, unknown> | null {
     const payload = obj(event.payload);
     const toolCallId = str(payload.toolCallId);
     if (toolCallId === '') return null;
-    const toolName = str(payload.toolName) || 'Tool';
-    const output = payload.output ?? payload.result;
-    const status = str(payload.status);
-    const isError = payload.isError === true || status === 'error' || status === 'failed';
-    const finished = (output !== undefined && output !== null) || isError || status === 'completed' || status === 'done';
+    if (event.type === 'permission.resolved') {
+        // 被拒绝的调用不一定再有工具结果；把已登记的调用收尾为失败。
+        if (str(payload.decision) !== 'deny' || !seen.has(toolCallId)) return null;
+        return { sessionUpdate: 'tool_call_update', toolCallId, status: 'failed', ...toolContent(str(payload.reason) || 'Permission denied') };
+    }
+    if (event.type !== 'tool.updated') return null;
+    const kind = str(payload.kind);
+    const streamed = inputs?.get(toolCallId);
+    const toolName = str(payload.toolName) || str(streamed?.toolName) || 'Tool';
+    let text = '';
+    let failed = false;
+    let terminal = false;
+    if (kind === 'result') {
+        terminal = true;
+        const result = obj(payload.result);
+        failed = result.success === false;
+        text = toolResultText(result);
+    } else if (kind === 'error') {
+        terminal = true;
+        failed = true;
+        text = toolErrorText(obj(payload.error));
+    } else if (kind === '') {
+        // 旧形状：没有 kind，用 status / output 表示状态。
+        const output = payload.output ?? payload.result;
+        const status = str(payload.status);
+        failed = payload.isError === true || status === 'error' || status === 'failed';
+        terminal = (output !== undefined && output !== null) || failed || status === 'completed' || status === 'done';
+        if (output !== undefined && output !== null) text = typeof output === 'string' ? output : stringify(output);
+    }
     if (!seen.has(toolCallId)) {
         seen.add(toolCallId);
+        const input = streamed?.input ?? payload.input ?? payload.arguments ?? streamed?.raw ?? {};
         return {
             sessionUpdate: 'tool_call',
             toolCallId,
             title: toolName,
             kind: toolKind(toolName),
-            status: finished ? (isError ? 'failed' : 'completed') : 'in_progress',
-            rawInput: payload.input ?? payload.arguments ?? {},
-            ...(finished && output !== undefined ? { rawOutput: output } : {}),
+            status: !terminal ? 'in_progress' : failed ? 'failed' : 'completed',
+            rawInput: input,
+            ...(terminal && text !== '' ? { rawOutput: text } : {}),
         };
     }
-    if (!finished) return null;
-    let text = '';
-    if (typeof output === 'string') text = output;
-    else if (output !== undefined && output !== null) {
-        try {
-            text = JSON.stringify(output);
-        } catch {
-            text = String(output);
-        }
-    }
+    if (!terminal) return null;
     return {
         sessionUpdate: 'tool_call_update',
         toolCallId,
-        status: isError ? 'failed' : 'completed',
-        ...(text === '' ? {} : { content: [{ type: 'content', content: { type: 'text', text: text.length <= 8_000 ? text : `${text.slice(0, 8_000)}…` } }] }),
+        status: failed ? 'failed' : 'completed',
+        ...toolContent(text),
     };
+}
+
+/** 工具参数在 `model.streaming` 里按 callId 累积的中间状态。 */
+export interface StreamedToolInput {
+    toolName: string;
+    /** `tool_input_delta` 拼出的原始 JSON 文本。 */
+    raw: string;
+    /** 完整参数：`tool_call` 事件给的 `input`，或 deltas 的解析结果。 */
+    input?: unknown;
+}
+
+/**
+ * 从 `model.streaming` 累积工具参数。
+ *
+ * ZCode 先流式发出 `tool_input_start/delta/end` 和带完整 `input` 的 `tool_call`，之后的
+ * `tool.updated` scheduled 事件会省略参数（`inputOmitted: true, inputRef: "model_stream"`），
+ * 所以 `rawInput` 只能从这里取。
+ *
+ * @param event - ZCode 事件。
+ * @param inputs - 按 callId 累积的状态（原地更新）。
+ */
+export function toolInputFromEvent(event: ZcodeEvent, inputs: Map<string, StreamedToolInput>): void {
+    if (event.type !== 'model.streaming') return;
+    const payload = obj(event.payload);
+    const toolCallId = str(payload.toolCallId);
+    if (toolCallId === '') return;
+    const kind = str(payload.kind);
+    if (kind === 'tool_input_delta') {
+        const current = inputs.get(toolCallId) ?? { toolName: str(payload.toolName), raw: '' };
+        current.raw += str(payload.delta);
+        inputs.set(toolCallId, current);
+        return;
+    }
+    if (kind !== 'tool_input_start' && kind !== 'tool_input_end' && kind !== 'tool_call') return;
+    const current = inputs.get(toolCallId) ?? { toolName: str(payload.toolName), raw: '' };
+    if (current.toolName === '') current.toolName = str(payload.toolName);
+    if (payload.input !== undefined) current.input = payload.input;
+    else if (current.input === undefined && current.raw !== '') {
+        try {
+            current.input = JSON.parse(current.raw);
+        } catch {
+            current.input = current.raw;
+        }
+    }
+    inputs.set(toolCallId, current);
+}
+
+/** 工具结果文本的 ACP content 块；空文本不带 content。 */
+function toolContent(text: string): Record<string, unknown> {
+    return text === '' ? {} : { content: [{ type: 'content', content: { type: 'text', text: text.length <= 8_000 ? text : `${text.slice(0, 8_000)}…` } }] };
+}
+
+/**
+ * 从 ZCode 工具结果里取可读文本。
+ *
+ * `result.content` 可能是字符串、内容块数组或对象；没有 content 时退回 error / message，
+ * 都没有再整体 JSON（老形状）。
+ */
+export function toolResultText(result: Record<string, unknown>): string {
+    for (const key of ['content', 'error', 'message', 'stderr', 'output']) {
+        const value = result[key];
+        if (value !== undefined && value !== null) return contentText(value);
+    }
+    return Object.keys(result).length === 0 ? '' : stringify(result);
+}
+
+/** ZCode `tool.updated` error 的错误对象：message 为主，带 detail 或底层原因。 */
+function toolErrorText(error: Record<string, unknown>): string {
+    const detail = str(error.detail) || str(error.underlyingErrorDetail);
+    const cause = str(error.underlyingErrorMessage);
+    return [str(error.message) || 'Tool failed', detail, cause === detail ? '' : cause].filter(Boolean).join('\n');
+}
+
+/**
+ * 把内容归一为纯文本：字符串原样，数组逐项换行拼接，`{text}` / `{content: {text}}`
+ * 这类内容块取文本，其它对象退回 JSON。
+ */
+export function contentText(value: unknown): string {
+    if (typeof value === 'string') return value;
+    if (Array.isArray(value)) return value.map(contentText).filter(Boolean).join('\n');
+    if (value !== null && typeof value === 'object') {
+        const record = value as Record<string, unknown>;
+        if (typeof record.text === 'string') return record.text;
+        if (record.content !== undefined) return contentText(record.content);
+        return stringify(record);
+    }
+    return value === undefined || value === null ? '' : String(value);
+}
+
+function stringify(value: unknown): string {
+    try {
+        return JSON.stringify(value) ?? '';
+    } catch {
+        return String(value);
+    }
 }
 
 /**

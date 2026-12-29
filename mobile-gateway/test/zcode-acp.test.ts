@@ -505,6 +505,125 @@ test('ACP streams ZCode reasoning and answer chunks without duplicating the comp
     ]);
 });
 
+test('ACP carries streamed tool input and readable results for real ZCode tool events', async t => {
+    const { host, client } = bridge(t);
+    const created = (await client.request('session/new', { cwd: '/tmp/demo', mcpServers: [] })) as { sessionId: string };
+    const toolUpdates = () =>
+        client.notifications
+            .filter(item => item.method === 'session/update')
+            .map(item => item.params.update as Record<string, unknown>)
+            .filter(update => update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update');
+    const textChunks = () =>
+        client.notifications
+            .filter(item => item.method === 'session/update')
+            .map(item => item.params.update as { sessionUpdate: string })
+            .filter(update => update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk');
+
+    const turn = client.request('session/prompt', { sessionId: created.sessionId, prompt: [{ type: 'text', text: '跑一下' }] });
+    await host.waitFor(frame => frame.method === 'session/send' && frame.params!.content === '跑一下');
+    let seq = 0;
+    const push = (type: string, payload: Record<string, unknown>) =>
+        host.push('session/event', { seq: ++seq, sessionId: created.sessionId, turnId: 't1', type, timestamp: seq, payload });
+    push('turn.started', { input: '跑一下' });
+    // Bash：参数先在 model.streaming 里流式到达，scheduled 事件只剩 inputOmitted。
+    push('model.streaming', { assistantMessageId: 'a1', kind: 'tool_input_start', toolCallId: 'c1', toolName: 'Bash', delta: '', done: false });
+    push('model.streaming', { assistantMessageId: 'a1', kind: 'tool_input_delta', toolCallId: 'c1', delta: '{"command":"git status' });
+    push('model.streaming', { assistantMessageId: 'a1', kind: 'tool_input_delta', toolCallId: 'c1', delta: '","cwd":"/tmp/demo"}' });
+    push('model.streaming', { assistantMessageId: 'a1', kind: 'tool_input_end', toolCallId: 'c1', delta: '', done: true });
+    push('model.streaming', {
+        assistantMessageId: 'a1',
+        kind: 'tool_call',
+        toolCallId: 'c1',
+        toolName: 'Bash',
+        input: { command: 'git status', cwd: '/tmp/demo' },
+        done: true,
+    });
+    push('tool.updated', { toolCallId: 'c1', toolName: 'Bash', kind: 'scheduled', inputOmitted: true, inputRef: 'model_stream', inputByteLength: 40 });
+    push('tool.updated', { toolCallId: 'c1', kind: 'started', startedAt: 1 });
+    push('tool.updated', { toolCallId: 'c1', kind: 'progress', elapsedMs: 5, stdoutTail: 'On branch main' });
+    push('tool.updated', {
+        toolCallId: 'c1',
+        kind: 'result',
+        result: { success: true, content: 'On branch main\nnothing to commit', perf: { wallMs: 12 } },
+        duration: 12,
+    });
+    push('tool.updated', { toolCallId: 'c1', kind: 'scheduled', toolName: 'Bash', input: { command: 'ls' } });
+    push('tool.updated', { kind: 'batch', toolCallIds: ['c1'], successCount: 1, errorCount: 0 });
+    // Write：只有 deltas、没有 tool_call 事件，参数从 deltas 解析；result.success=false 记为失败。
+    push('model.streaming', { assistantMessageId: 'a1', kind: 'tool_input_start', toolCallId: 'c2', toolName: 'Write' });
+    push('model.streaming', { assistantMessageId: 'a1', kind: 'tool_input_delta', toolCallId: 'c2', delta: '{"file_path":"/tmp/demo/a.txt","content":"hi"}' });
+    push('model.streaming', { assistantMessageId: 'a1', kind: 'tool_input_end', toolCallId: 'c2' });
+    push('tool.updated', { toolCallId: 'c2', kind: 'scheduled', inputOmitted: true, inputRef: 'model_stream' });
+    push('tool.updated', { toolCallId: 'c2', kind: 'error', error: { type: 'EACCES', message: 'permission denied', detail: 'open /tmp/demo/a.txt' } });
+    // 被拒绝的调用：permission.resolved deny 收尾，不再有结果。
+    push('model.streaming', { assistantMessageId: 'a1', kind: 'tool_call', toolCallId: 'c3', toolName: 'WebFetch', input: { url: 'https://example.com' } });
+    push('tool.updated', { toolCallId: 'c3', toolName: 'WebFetch', kind: 'scheduled', inputOmitted: true });
+    push('permission.resolved', { requestId: 'perm-1', toolCallId: 'c3', decision: 'deny', reason: 'User declined' });
+    // 没经过 scheduled 的结果：单条终态 tool_call 带文本输出。
+    push('tool.updated', { toolCallId: 'c4', toolName: 'Read', kind: 'result', result: { success: true, content: 'file body' }, duration: 1 });
+    push('turn.completed', { response: '完成', resultType: 'success' });
+    assert.deepEqual(await turn, { stopReason: 'end_turn' });
+    await eventually(() => (toolUpdates().length >= 7 ? true : null));
+    assert.deepEqual(toolUpdates(), [
+        {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'c1',
+            title: 'Bash',
+            kind: 'execute',
+            status: 'in_progress',
+            rawInput: { command: 'git status', cwd: '/tmp/demo' },
+        },
+        {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'c1',
+            status: 'completed',
+            content: [{ type: 'content', content: { type: 'text', text: 'On branch main\nnothing to commit' } }],
+        },
+        {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'c2',
+            title: 'Write',
+            kind: 'edit',
+            status: 'in_progress',
+            rawInput: { file_path: '/tmp/demo/a.txt', content: 'hi' },
+        },
+        {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'c2',
+            status: 'failed',
+            content: [{ type: 'content', content: { type: 'text', text: 'permission denied\nopen /tmp/demo/a.txt' } }],
+        },
+        {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'c3',
+            title: 'WebFetch',
+            kind: 'search',
+            status: 'in_progress',
+            rawInput: { url: 'https://example.com' },
+        },
+        {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'c3',
+            status: 'failed',
+            content: [{ type: 'content', content: { type: 'text', text: 'User declined' } }],
+        },
+        {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'c4',
+            title: 'Read',
+            kind: 'read',
+            status: 'completed',
+            rawInput: {},
+            rawOutput: 'file body',
+        },
+    ]);
+    // 工具参数的流式片段不会当成正文或思考泄漏出去。
+    assert.deepEqual(
+        textChunks().map(chunk => chunk.sessionUpdate),
+        ['agent_message_chunk']
+    );
+});
+
 test('ACP load recreates an unpersisted ZCode session under the same ACP id', async t => {
     const { host, client } = bridge(t);
     delete host.defaultResponses['session/resume'];

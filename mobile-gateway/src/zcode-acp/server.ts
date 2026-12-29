@@ -26,8 +26,10 @@ import {
     toAcpModes,
     toAcpPermissionRequest,
     toAcpQuestionRequest,
+    toolInputFromEvent,
     toolUpdateFromEvent,
     ACP_PROTOCOL_VERSION,
+    type StreamedToolInput,
 } from './mapping.ts';
 import { ZcodeAppServer, type ZcodeInteraction } from '../integrations/zcode/process.ts';
 import { parseEvent, parseModelSettings, parseSessionInfo, obj, str, type ZcodeModelSettings } from '../integrations/zcode/protocol.ts';
@@ -101,6 +103,8 @@ interface AcpSession {
 interface PendingPrompt {
     turnId?: string;
     seenTools: Set<string>;
+    /** 本轮流式到达的工具参数；scheduled 事件会省略它，只能从这里取。 */
+    toolInputs: Map<string, StreamedToolInput>;
     /** 本轮是否已流式发送过正文；完成后不再重发整段回答。 */
     sentText: boolean;
     /** 已流式发送的正文，用于在完成事件只带最终回答时补齐尚未发过的尾部。 */
@@ -367,6 +371,7 @@ export class ZcodeAcpServer {
                 timer,
                 cancelling: false,
                 seenTools: new Set<string>(),
+                toolInputs: new Map<string, StreamedToolInput>(),
                 sentText: false,
                 streamedText: '',
             };
@@ -525,6 +530,7 @@ export class ZcodeAcpServer {
         if (event.type === 'turn.started' && event.turnId) pending.turnId = event.turnId;
         if (event.turnId && pending.turnId && pending.turnId !== event.turnId) return;
         if (event.type === 'model.streaming') {
+            toolInputFromEvent(event, pending.toolInputs);
             const chunk = streamChunkFromEvent(event);
             if (chunk !== null) {
                 if (chunk.kind === 'reasoning') {
@@ -543,8 +549,8 @@ export class ZcodeAcpServer {
             }
             return;
         }
-        if (event.type === 'tool.updated') {
-            const update = toolUpdateFromEvent(event, pending.seenTools);
+        if (event.type === 'tool.updated' || event.type === 'permission.resolved') {
+            const update = toolUpdateFromEvent(event, pending.seenTools, pending.toolInputs);
             if (update !== null) this.#notifyUpdate(sessionId, update);
             return;
         }

@@ -385,7 +385,7 @@ import {
 import { isCodexAcpCommand, readCodexCatalog, withCodexCatalog } from './codex-model-catalog';
 import { acpMappedModelIds, resolveAcpProxyModel } from './acp-proxy-model';
 import { acpReplayBudgetBytes, acpReplayBudgetTokens, boundAcpReplayMessages } from './acp-replay-budget';
-import { agentMode, runNativeTurn, setPermission, permissionState, type AgentBinding } from './agent-context';
+import { agentMode, runNativeTurn, setPermission, permissionState, restoreAgentPermission, type AgentBinding } from './agent-context';
 import { DshDefaults, selectDshDefault } from './dsh-defaults';
 import { findThoughtLevelConfigOption, resolveAcpEffortValue } from './acp-session-model';
 import { extractTrailingAcpNotices, setAcpPendingNotices } from './acp-system-prompt';
@@ -14660,7 +14660,10 @@ Write it in the same language as the user's message (or the agent's reply if the
                     if (!rawModel.sessionId || (modelId !== 'default' && getAcpCurrentModel(rawModel) !== normalizedModelId))
                         throw new Error('Agent model not confirmed');
                     if (acpConfig.savedAgentSession && acpConfig.savedAgentSession !== rawModel.sessionId) throw new Error('Agent could not resume');
-                    const state = permissionState(rawModel);
+                    // A recreated or resumed session can fall back to the agent's default mode
+                    // (ZCode after compaction). Re-apply the permission this conversation already
+                    // confirmed; the checks below still reject a value the agent no longer offers.
+                    const state = await restoreAgentPermission(rawModel, agentMeta?.agentPermission);
                     if (agentMeta?.agentPermission && (state.current !== agentMeta.agentPermission || !state.options.includes(state.current)))
                         throw new Error('Agent permissions changed');
                     if (agentMeta?.agentEffort && findThoughtLevelConfigOption(rawModel.sessionResponse)?.currentValue !== agentMeta.agentEffort)

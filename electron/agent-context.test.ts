@@ -1,5 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
-import { protectNativeInput, runNativeTurn, agentMode, installAgentSession, nativeTurn, setPermission, permissionState, agentPreview } from './agent-context';
+import {
+    protectNativeInput,
+    runNativeTurn,
+    agentMode,
+    installAgentSession,
+    nativeTurn,
+    setPermission,
+    permissionState,
+    restoreAgentPermission,
+    agentPreview,
+} from './agent-context';
 
 describe('managed ACP session', () => {
     it('accepts only bounded text belonging to this live DSH session and omits other data', () => {
@@ -97,5 +107,37 @@ describe('managed ACP session', () => {
         expect(await setPermission(model, 'guarded')).toEqual({ options: ['build', 'guarded', 'plan', 'yolo'], current: 'guarded' });
         expect(write).toHaveBeenCalledWith({ sessionId: 's', modeId: 'guarded' });
         expect(permissionState(model).current).toBe('guarded');
+    });
+    it('re-applies the confirmed permission to a session that fell back to its default mode', async () => {
+        const modes = {
+            currentModeId: 'build',
+            availableModes: [
+                { id: 'build', name: 'Ask before changes' },
+                { id: 'guarded', name: 'Autonomous mode' },
+                { id: 'plan', name: 'Plan mode' },
+                { id: 'yolo', name: 'Full access' },
+            ],
+        };
+        const write = vi.fn(async () => ({}));
+        const model = { sessionId: 's', sessionResponse: { modes }, connection: { setSessionMode: write } };
+        expect(await restoreAgentPermission(model, 'guarded')).toEqual({ options: ['build', 'guarded', 'plan', 'yolo'], current: 'guarded' });
+        expect(write).toHaveBeenCalledWith({ sessionId: 's', modeId: 'guarded' });
+        // Already confirmed, never stored, or no longer offered: the live state is reported untouched.
+        write.mockClear();
+        expect((await restoreAgentPermission(model, 'guarded')).current).toBe('guarded');
+        expect((await restoreAgentPermission(model, undefined)).current).toBe('guarded');
+        expect((await restoreAgentPermission(model, 'removed')).current).toBe('guarded');
+        expect(write).not.toHaveBeenCalled();
+        // A rejected switch must not throw: the caller still validates and refuses the turn.
+        const reset = {
+            ...model,
+            sessionResponse: { modes: { ...modes, currentModeId: 'build' } },
+            connection: {
+                setSessionMode: vi.fn(async () => {
+                    throw new Error('mode rejected');
+                }),
+            },
+        };
+        expect((await restoreAgentPermission(reset, 'guarded')).current).toBe('build');
     });
 });
