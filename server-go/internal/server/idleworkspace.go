@@ -89,7 +89,7 @@ func (s *Server) idleProvision(ctx context.Context, db *sql.DB, threadID string,
 		ws, err = workspaces.CreateTemporary(ctx, db, s.cfg.DataDir)
 	} else {
 		hint := ""
-		if title.Valid && title.String != "" && title.String != "New Chat" {
+		if title.Valid && !threadshttp.UntitledTitle(title.String) {
 			hint = title.String
 		} else {
 			hint = idleMessageText(frame)

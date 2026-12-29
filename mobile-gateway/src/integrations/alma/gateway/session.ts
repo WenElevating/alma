@@ -111,7 +111,11 @@ function managed(thread: AlmaThread): boolean {
 }
 
 function untitled(thread: AlmaThread): boolean {
-    return (thread.title === 'New Chat' || thread.title === '新会话') && !thread.metadata.titleByUser && thread.metadata.autoTitle == null;
+    return (
+        (thread.title === 'New Chat' || thread.title === '新会话' || thread.title === '新对话') &&
+        !thread.metadata.titleByUser &&
+        thread.metadata.autoTitle == null
+    );
 }
 
 /** Parse the JSON-encoded extra userMessage parts stored with a queue item. */
@@ -159,7 +163,13 @@ export class AlmaSessionGateway implements SessionGateway {
     // ask Alma to name it after the first mobile message is actually saved.
     async #nameOldDraft(thread: AlmaThread, item: AlmaQueueItem): Promise<void> {
         const current = await this.#runtime.http.getThread(thread.id);
-        if (this.#closed || current.workspaceId !== thread.workspaceId || !untitled(current) || current.title !== '新会话') return;
+        if (
+            this.#closed ||
+            current.workspaceId !== thread.workspaceId ||
+            !untitled(current) ||
+            (current.title !== '新会话' && current.title !== '新对话')
+        )
+            return;
         if (current.messagesOffset || current.messages.find(m => m.role === 'user')?.metadata.optimisticId !== item.itemId) return;
         this.#rememberPreview(thread.id, item.text);
         await this.#runtime.http.request('POST', '/api/threads/' + encodeURIComponent(thread.id) + '/regenerate-title', {});

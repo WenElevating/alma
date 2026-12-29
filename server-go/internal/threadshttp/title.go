@@ -56,6 +56,19 @@ const (
 // TitleEnabled is false under ALMA_NODE_TITLE=1.
 func TitleEnabled() bool { return os.Getenv("ALMA_NODE_TITLE") != "1" }
 
+// UntitledTitle is the placeholder a thread carries before its auto title
+// names it: Alma's own "New Chat", plus the localized placeholders some
+// clients still send (the phone's 新对话; older mobile builds' 新会话).
+// A thread with one of these is still untitled, so the title generator may
+// replace it.
+func UntitledTitle(title string) bool {
+	switch title {
+	case "", "New Chat", "新会话", "新对话":
+		return true
+	}
+	return false
+}
+
 // Titles is the title generator's state (Node's threadTitleGeneration*
 // fields) and its dependencies.
 type Titles struct {
@@ -516,7 +529,7 @@ func (s *Service) FollowTitle(ctx context.Context, threadID string) {
 		return
 	}
 	title, _ := cur.Val("title").(string)
-	if title == "" || title == "New Chat" {
+	if UntitledTitle(title) {
 		return
 	}
 	meta, _ := jsonx.AsObject(cur.Val("metadata"))
@@ -670,7 +683,11 @@ func (s *Service) scheduleTitle(ctx context.Context, threadID string, msgs []any
 	}); err != nil {
 		return "thread"
 	}
-	if cur == nil || cur.Val("title") != "New Chat" {
+	if cur == nil {
+		return ""
+	}
+	curTitle, _ := cur.Val("title").(string)
+	if !UntitledTitle(curTitle) {
 		return ""
 	}
 	if t.inFlight[threadID] {
@@ -705,7 +722,7 @@ func (s *Service) scheduleTitle(ctx context.Context, threadID string, msgs []any
 
 	go func() {
 		ctx := context.Background()
-		title := s.generateTitle(ctx, db, job, "New Chat", false)
+		title := s.generateTitle(ctx, db, job, curTitle, false)
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		defer delete(t.inFlight, threadID)
@@ -734,8 +751,11 @@ func (s *Service) writeFallbackTitle(ctx context.Context, db *sql.DB, threadID, 
 	wrote := false
 	if err := writeTx(ctx, db, func(tx *sql.Tx) error {
 		cur, err := threadsTable.One(tx, `WHERE "id" = ?`, threadID)
-		if err != nil || cur == nil || cur.Val("title") != "New Chat" {
+		if err != nil || cur == nil {
 			return err
+		}
+		if curTitle, _ := cur.Val("title").(string); !UntitledTitle(curTitle) {
+			return nil
 		}
 		if err := writeTitle(tx, threadID, fb, 1); err != nil {
 			return err

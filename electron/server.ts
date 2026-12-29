@@ -564,7 +564,7 @@ import { computeThreadDiffStats, DIFF_STATS_CACHE_VERSION } from './thread-diff-
 import { DEFAULT_INTERVAL_MS, createLoop, decideLoopTick, describeInterval, isLoopActive, markFired, normalizeInterval, parseInterval, stopLoop, type LoopState } from './loop';
 import { createScheduledSend, decideScheduledSend, nextCheckDelay, readScheduledSend, type ScheduledSend } from './scheduledSend';
 import { parseModelString, extractModelId } from './model-utils';
-import { deriveThreadTitleFallback } from './thread-title';
+import { deriveThreadTitleFallback, isUntitledThreadTitle } from './thread-title';
 import { sniffImageMediaType, sniffImageMediaTypeFromBase64 } from './image-utils';
 import { ToolGroupSummaryManager, toolGroupSegmentKey } from './tool-group-summary';
 import { getProviderTypeById, getAIModelByProviderId, getUnifiedProvider } from './ai-model';
@@ -27109,8 +27109,12 @@ Do NOT use quotes around the title. Do NOT include any explanation, just output 
      * check: the model keeps the title unless the topic has clearly moved
      * on, and nothing is broadcast unless the name changes.
      */
-    private async generateThreadTitle(threadId: string, messages: UIMessage[], opts?: { from?: string; follow?: boolean }): Promise<string | null> {
-        const expected = opts?.from ?? 'New Chat';
+    private async generateThreadTitle(
+        threadId: string,
+        messages: UIMessage[],
+        opts?: { from?: string; follow?: boolean; expected?: string }
+    ): Promise<string | null> {
+        const expected = opts?.expected ?? opts?.from ?? 'New Chat';
         const follow = opts?.follow === true && opts.from !== undefined;
         // The title the generator wrote, and how many user turns it had
         // seen: a title still equal to autoTitle is the model's, not one a
@@ -27261,7 +27265,7 @@ Do NOT include any explanation, just output the title directly.${
             return;
         }
         const thread = databaseService.getThreadById(threadId);
-        if (!thread || thread.title === 'New Chat' || this.threadTitleGenerationInFlight.has(threadId)) return;
+        if (!thread || isUntitledThreadTitle(thread.title) || this.threadTitleGenerationInFlight.has(threadId)) return;
         const meta = (thread.metadata ?? {}) as { autoTitle?: unknown; autoTitleTurns?: unknown };
         if (meta.autoTitle !== thread.title) return;
         const turns = messages.filter(m => m.role === 'user' && !isRecoveryInjected(m)).length;
@@ -27321,7 +27325,7 @@ Do NOT include any explanation, just output the title directly.${
 
     private scheduleThreadTitleGenerationInNode(threadId: string, messages: UIMessage[], options?: { applyFallback?: boolean }): void {
         const thread = databaseService.getThreadById(threadId);
-        if (!thread || thread.title !== 'New Chat') return;
+        if (!thread || !isUntitledThreadTitle(thread.title)) return;
         if (this.threadTitleGenerationInFlight.has(threadId)) {
             if (options?.applyFallback !== false) this.threadTitleFallbackRequested.add(threadId);
             return;
@@ -27346,7 +27350,7 @@ Do NOT include any explanation, just output the title directly.${
         this.threadTitleGenerationAttempts.set(threadId, attempts + 1);
         this.threadTitleGenerationInFlight.add(threadId);
 
-        void this.generateThreadTitle(threadId, messages)
+        void this.generateThreadTitle(threadId, messages, { expected: thread.title })
             .then(title => {
                 const fallbackRequested = this.threadTitleFallbackRequested.delete(threadId);
                 if (title) {
@@ -27363,7 +27367,7 @@ Do NOT include any explanation, just output the title directly.${
                 // message as a deterministic fallback without another model call.
                 const fallback = deriveThreadTitleFallback(messages);
                 const current = databaseService.getThreadById(threadId);
-                if (fallback && current?.title === 'New Chat') {
+                if (fallback && current && isUntitledThreadTitle(current.title)) {
                     databaseService.updateThread(threadId, { title: fallback, metadata: { autoTitle: fallback, autoTitleTurns: 1 } });
                     this.broadcastThreadSync('title_generated', { id: threadId, title: fallback, isGeneratingTitle: false });
                     this.threadTitleGenerationAttempts.delete(threadId);
@@ -29060,7 +29064,7 @@ ${memoryList}`;
                 if (thread?.isIncognito) {
                     provisioned = databaseService.createTemporaryWorkspace();
                 } else {
-                    let hint = thread?.title && thread.title !== 'New Chat' ? thread.title : '';
+                    let hint = thread?.title && !isUntitledThreadTitle(thread.title) ? thread.title : '';
                     if (!hint && userMessage) {
                         try {
                             hint = this.extractTextFromUIMessage({

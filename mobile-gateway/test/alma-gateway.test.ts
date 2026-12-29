@@ -732,22 +732,24 @@ test('Only the first confirmed mobile prompt previews a title until Alma names t
     thread.metadata.titleByUser = true;
     assert.equal((await gateways.session.detail(thread.id)).title, 'New Chat');
 });
-test('an old mobile draft requests a title only for its first confirmed prompt', async t => {
-    const fake = await startFakeAlma();
-    const { gateways } = makeGateways(fake);
-    t.after(async () => {
-        await gateways.close();
-        await fake.close();
+for (const placeholder of ['新会话', '新对话']) {
+    test(`an old mobile draft (${placeholder}) requests a title only for its first confirmed prompt`, async t => {
+        const fake = await startFakeAlma();
+        const { gateways } = makeGateways(fake);
+        t.after(async () => {
+            await gateways.close();
+            await fake.close();
+        });
+        const thread = fake.state.threads[0]!;
+        thread.title = placeholder;
+        thread.messages[0]!.metadata = { optimisticId: 'cmd-legacy' };
+        assert.equal((await gateways.session.list())[0]!.title, '新会话');
+        await gateways.session.prompt({ session_id: thread.id, request_id: 'cmd-legacy', mode: 'queue', text: '旧会话第一条消息' });
+        for (let i = 0; i < 50 && thread.title === placeholder; i++) await delay(10);
+        assert.equal(thread.title, '自动生成的标题');
+        assert.equal((await gateways.session.detail(thread.id)).title, '自动生成的标题');
     });
-    const thread = fake.state.threads[0]!;
-    thread.title = '新会话';
-    thread.messages[0]!.metadata = { optimisticId: 'cmd-legacy' };
-    assert.equal((await gateways.session.list())[0]!.title, '新会话');
-    await gateways.session.prompt({ session_id: thread.id, request_id: 'cmd-legacy', mode: 'queue', text: '旧会话第一条消息' });
-    for (let i = 0; i < 50 && thread.title === '新会话'; i++) await delay(10);
-    assert.equal(thread.title, '自动生成的标题');
-    assert.equal((await gateways.session.detail(thread.id)).title, '自动生成的标题');
-});
+}
 test('a blank from a different workspace cannot override the selection', async t => {
     const fake = await startFakeAlma();
     const { gateways } = makeGateways(fake);
