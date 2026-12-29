@@ -96,6 +96,7 @@ func (s *Service) now() string {
 var (
 	apnsRe     = lazyre.New(`^[0-9a-f]{64,200}$`)
 	fcmChars   = lazyre.New(`^[A-Za-z0-9_:-]*$`)
+	umengRe    = lazyre.New(`^[A-Za-z0-9_-]{16,256}$`)
 	deviceIDRe = lazyre.New(`^[A-Za-z0-9-]{8,64}$`)
 	// loneSurrogate finds a \uD800-\uDFFF escape: JSON.parse keeps a lone
 	// surrogate that Go strings cannot hold.
@@ -108,12 +109,17 @@ func fcmToken(t string) bool {
 	return len(t) >= 100 && len(t) <= 4096 && fcmChars.MatchString(t)
 }
 
+// umengToken is isValidUmengToken: /^[A-Za-z0-9_-]{16,256}$/.
+func umengToken(t string) bool {
+	return len(t) >= 16 && len(t) <= 256 && umengRe.MatchString(t)
+}
+
 // device is one mobile_push_devices row as listMobilePushDevices maps it.
 type device struct {
-	token, platform, environment string
-	deviceID, deviceName         *string
-	appVersion                   *string
-	createdAt, updatedAt         string
+	token, platform, provider, environment string
+	deviceID, deviceName                   *string
+	appVersion                             *string
+	createdAt, updatedAt                   string
 	// notify is what the phone asked to be told (prefs.go); nil: everything, at once.
 	notify *Prefs
 }
@@ -134,10 +140,13 @@ type querier interface {
 
 // devices is listMobilePushDevices.
 func devices(ctx context.Context, q querier) ([]device, error) {
-	rows, err := q.QueryContext(ctx, `SELECT token, platform, environment, device_id, device_name, app_version, created_at, updated_at, notify_prefs FROM mobile_push_devices ORDER BY created_at`)
-	if err != nil && strings.Contains(err.Error(), "notify_prefs") {
+	rows, err := q.QueryContext(ctx, `SELECT token, platform, provider, environment, device_id, device_name, app_version, created_at, updated_at, notify_prefs FROM mobile_push_devices ORDER BY created_at`)
+	if err != nil && strings.Contains(err.Error(), "provider") {
 		// A database the migration hasn't reached yet (schema.go adds it).
-		rows, err = q.QueryContext(ctx, `SELECT token, platform, environment, device_id, device_name, app_version, created_at, updated_at, NULL FROM mobile_push_devices ORDER BY created_at`)
+		rows, err = q.QueryContext(ctx, `SELECT token, platform, NULL, environment, device_id, device_name, app_version, created_at, updated_at, notify_prefs FROM mobile_push_devices ORDER BY created_at`)
+	}
+	if err != nil && strings.Contains(err.Error(), "notify_prefs") {
+		rows, err = q.QueryContext(ctx, `SELECT token, platform, NULL, environment, device_id, device_name, app_version, created_at, updated_at, NULL FROM mobile_push_devices ORDER BY created_at`)
 	}
 	if err != nil {
 		return nil, err
@@ -145,11 +154,11 @@ func devices(ctx context.Context, q querier) ([]device, error) {
 	defer rows.Close()
 	var out []device
 	for rows.Next() {
-		var c [9]any
-		if err := rows.Scan(&c[0], &c[1], &c[2], &c[3], &c[4], &c[5], &c[6], &c[7], &c[8]); err != nil {
+		var c [10]any
+		if err := rows.Scan(&c[0], &c[1], &c[2], &c[3], &c[4], &c[5], &c[6], &c[7], &c[8], &c[9]); err != nil {
 			return nil, err
 		}
-		var p [9]*string
+		var p [10]*string
 		for i, v := range c {
 			s, ok := text(v)
 			if !ok {
@@ -158,14 +167,19 @@ func devices(ctx context.Context, q querier) ([]device, error) {
 			p[i] = s
 		}
 		// NOT NULL columns; a null would map differently in Node.
-		if p[0] == nil || p[6] == nil || p[7] == nil {
+		if p[0] == nil || p[7] == nil || p[8] == nil {
 			return nil, errDefer
 		}
 		env := "production"
-		if p[2] != nil && *p[2] == "development" {
+		if p[3] != nil && *p[3] == "development" {
 			env = "development"
 		}
-		out = append(out, device{token: *p[0], platform: storedPlatform(p[1], *p[0]), environment: env, deviceID: p[3], deviceName: p[4], appVersion: p[5], createdAt: *p[6], updatedAt: *p[7], notify: readPrefs(p[8])})
+		platform := storedPlatform(p[1], *p[0])
+		out = append(out, device{
+			token: *p[0], platform: platform, provider: storedProvider(platform, p[2]),
+			environment: env, deviceID: p[4], deviceName: p[5], appVersion: p[6],
+			createdAt: *p[7], updatedAt: *p[8], notify: readPrefs(p[9]),
+		})
 	}
 	return out, rows.Err()
 }
@@ -180,6 +194,21 @@ func storedPlatform(platform *string, token string) string {
 		return "android"
 	}
 	return "ios"
+}
+
+// storedProvider is storedPushProvider: the explicit column, else inferred
+// from the resolved platform (legacy rows).
+func storedProvider(platform string, provider *string) string {
+	if provider != nil {
+		switch *provider {
+		case "apns", "fcm", "umeng":
+			return *provider
+		}
+	}
+	if platform == "android" {
+		return "fcm"
+	}
+	return "apns"
 }
 
 func strOrNull(p *string) any {
@@ -219,6 +248,7 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request, _ []byte, _ bool)
 		o := jsonx.NewObject()
 		o.Set("token", tok)
 		o.Set("platform", d.platform)
+		o.Set("provider", d.provider)
 		o.Set("environment", d.environment)
 		o.Set("deviceId", strOrNull(d.deviceID))
 		o.Set("deviceName", strOrNull(d.deviceName))
@@ -317,12 +347,33 @@ func (s *Service) register(w http.ResponseWriter, r *http.Request, body []byte, 
 		httpx.Error(w, r, http.StatusBadRequest, "Unsupported platform")
 		return nil
 	}
+	providerVal, hasProvider := in.Get("provider")
+	if hasProvider {
+		if p, ok := providerVal.(string); !ok || (p != "apns" && p != "fcm" && p != "umeng") {
+			httpx.Error(w, r, http.StatusBadRequest, "Unsupported provider")
+			return nil
+		}
+	}
 	platform := "ios"
 	if pv == "android" {
 		platform = "android"
 	}
+	provider := "apns"
+	if platform == "android" {
+		provider = "fcm"
+	}
+	if p, ok := providerVal.(string); ok && hasProvider {
+		provider = p
+	}
+	if (provider == "apns" && platform != "ios") || (provider != "apns" && platform != "android") {
+		httpx.Error(w, r, http.StatusBadRequest, "Unsupported platform")
+		return nil
+	}
 	token, _ := in.Val("token").(string)
-	if (platform == "ios" && !apnsRe.MatchString(token)) || (platform == "android" && !fcmToken(token)) {
+	validToken := provider == "apns" && apnsRe.MatchString(token) ||
+		provider == "fcm" && fcmToken(token) ||
+		provider == "umeng" && umengToken(token)
+	if !validToken {
 		httpx.Error(w, r, http.StatusBadRequest, "Invalid device token")
 		return nil
 	}
@@ -422,18 +473,18 @@ func (s *Service) register(w http.ResponseWriter, r *http.Request, body []byte, 
 				prefs = d.notify
 			}
 		}
-		dev = device{token: token, platform: platform, environment: env, deviceID: deviceID, deviceName: name, appVersion: version, createdAt: createdAt, updatedAt: now, notify: prefs}
+		dev = device{token: token, platform: platform, provider: provider, environment: env, deviceID: deviceID, deviceName: name, appVersion: version, createdAt: createdAt, updatedAt: now, notify: prefs}
 		for _, d := range superseded {
 			if _, err := tx.ExecContext(r.Context(), `DELETE FROM mobile_push_devices WHERE token = ?`, d.token); err != nil {
 				return errDefer
 			}
 		}
-		if _, err := tx.ExecContext(r.Context(), `INSERT INTO mobile_push_devices (token, platform, environment, device_id, device_name, app_version, created_at, updated_at, notify_prefs)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(token) DO UPDATE SET platform = excluded.platform, environment = excluded.environment,
+		if _, err := tx.ExecContext(r.Context(), `INSERT INTO mobile_push_devices (token, platform, provider, environment, device_id, device_name, app_version, created_at, updated_at, notify_prefs)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(token) DO UPDATE SET platform = excluded.platform, provider = excluded.provider, environment = excluded.environment,
                    device_id = excluded.device_id, device_name = excluded.device_name, app_version = excluded.app_version,
                    created_at = excluded.created_at, updated_at = excluded.updated_at, notify_prefs = excluded.notify_prefs`,
-			dev.token, dev.platform, dev.environment, strOrNull(dev.deviceID), strOrNull(dev.deviceName), strOrNull(dev.appVersion), dev.createdAt, dev.updatedAt, writePrefs(dev.notify)); err != nil {
+			dev.token, dev.platform, dev.provider, dev.environment, strOrNull(dev.deviceID), strOrNull(dev.deviceName), strOrNull(dev.appVersion), dev.createdAt, dev.updatedAt, writePrefs(dev.notify)); err != nil {
 			return errDefer
 		}
 		if err := tx.Commit(); err != nil {
@@ -472,6 +523,9 @@ func normaliseToken(t string) string {
 		return l
 	}
 	if fcmToken(t) {
+		return t
+	}
+	if umengToken(t) {
 		return t
 	}
 	return ""

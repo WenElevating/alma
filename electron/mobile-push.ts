@@ -21,20 +21,24 @@
 // those to FCM with its service-account key instead of to APNs.
 
 import { createHash } from 'crypto';
-import type { Express, Request } from 'express';
+import type { Application, Express, Request } from 'express';
 import { isWholeNoOutputSentinel } from '../shared/lib/noOutputReply';
 import { DEFAULT_PUSH_PREFS, digestTitle, parsePushPrefs, type MobilePushPrefs } from './mobile-push-prefs';
+import type { UmengPushMessage, UmengPushSink } from './umeng-push';
 
 export type MobilePushEnvironment = 'production' | 'development';
 export type MobilePushPlatform = 'ios' | 'android';
+export type MobilePushProvider = 'apns' | 'fcm' | 'umeng';
 
 /** Alma's notification sound: its file in the iOS app bundle (Resources). */
 export const MOBILE_PUSH_SOUND = 'alma-chime.wav';
 
 export interface MobilePushDevice {
-    /** APNs device token (lowercase hex) or FCM registration token. Primary key. */
+    /** APNs device token (lowercase hex), FCM registration token, or Umeng deviceToken. Primary key. */
     token: string;
     platform: MobilePushPlatform;
+    /** How the notification travels. Missing on legacy rows: inferred from platform/token. */
+    provider?: MobilePushProvider;
     /** Which APNs host the relay must use for this token. */
     environment: MobilePushEnvironment;
     /**
@@ -233,11 +237,23 @@ export function isValidFcmToken(token: unknown): token is string {
     return typeof token === 'string' && /^[A-Za-z0-9_:-]{100,4096}$/.test(token);
 }
 
-/** Either kind of token, normalised the way it is stored (APNs hex lowercased). */
+/** An Umeng U-Push deviceToken: opaque, case-sensitive, ~43 chars of [A-Za-z0-9_-]. */
+export function isValidUmengToken(token: unknown): token is string {
+    return typeof token === 'string' && /^[A-Za-z0-9_-]{16,256}$/.test(token);
+}
+
+/** How one device's notification travels; legacy rows infer it from the platform. */
+export function providerOf(device: { platform: MobilePushPlatform; provider?: MobilePushProvider | null }): MobilePushProvider {
+    if (device.provider === 'apns' || device.provider === 'fcm' || device.provider === 'umeng') return device.provider;
+    return device.platform === 'android' ? 'fcm' : 'apns';
+}
+
+/** Any kind of token, normalised the way it is stored (APNs hex lowercased). */
 function normaliseToken(token: unknown): string | null {
     if (typeof token !== 'string') return null;
     if (isValidDeviceToken(token.toLowerCase())) return token.toLowerCase();
     if (isValidFcmToken(token)) return token;
+    if (isValidUmengToken(token)) return token;
     return null;
 }
 
@@ -287,6 +303,13 @@ function clamp(text: string, max: number): string {
     return s.length > max ? s.slice(0, max - 1).trimEnd() + '…' : s;
 }
 
+export interface MobilePushServiceOptions {
+    /** Umeng transport (see electron/umeng-push.ts); absent: Umeng devices are skipped. */
+    umeng?: UmengPushSink;
+    /** This computer's stable id (the same one /api/health serves), for notification taps. */
+    desktopId?: () => string | null;
+}
+
 export class MobilePushService {
     private counter = 0;
     private lastUnsupportedAt = 0;
@@ -294,11 +317,17 @@ export class MobilePushService {
     constructor(
         private readonly store: MobilePushStore,
         private readonly transport: MobilePushTransport,
-        private readonly now: () => Date = () => new Date()
+        private readonly now: () => Date = () => new Date(),
+        private readonly options: MobilePushServiceOptions = {}
     ) {}
 
     listDevices(): MobilePushDevice[] {
         return this.store.listMobilePushDevices();
+    }
+
+    /** True when Umeng sends can actually leave this desktop. */
+    get umengConfigured(): boolean {
+        return this.options.umeng?.configured === true;
     }
 
     /**
@@ -310,6 +339,7 @@ export class MobilePushService {
     registerDevice(input: {
         token: unknown;
         platform?: unknown;
+        provider?: unknown;
         environment?: unknown;
         deviceName?: unknown;
         appVersion?: unknown;
@@ -326,6 +356,7 @@ export class MobilePushService {
     private registerDeviceNow(input: {
         token: unknown;
         platform?: unknown;
+        provider?: unknown;
         environment?: unknown;
         deviceName?: unknown;
         appVersion?: unknown;
@@ -333,9 +364,17 @@ export class MobilePushService {
         notify?: unknown;
     }): MobilePushDevice {
         if (input.platform !== undefined && input.platform !== 'ios' && input.platform !== 'android') throw new Error('Unsupported platform');
+        if (input.provider !== undefined && input.provider !== 'apns' && input.provider !== 'fcm' && input.provider !== 'umeng') {
+            throw new Error('Unsupported provider');
+        }
         const platform: MobilePushPlatform = input.platform === 'android' ? 'android' : 'ios';
-        if (platform === 'ios' ? !isValidDeviceToken(input.token) : !isValidFcmToken(input.token)) throw new Error('Invalid device token');
-        const token = platform === 'ios' ? (input.token as string).toLowerCase() : (input.token as string);
+        const provider: MobilePushProvider = input.provider ?? (platform === 'android' ? 'fcm' : 'apns');
+        if ((provider === 'apns' && platform !== 'ios') || (provider !== 'apns' && platform !== 'android')) {
+            throw new Error('Unsupported platform');
+        }
+        const valid = provider === 'apns' ? isValidDeviceToken(input.token) : provider === 'fcm' ? isValidFcmToken(input.token) : isValidUmengToken(input.token);
+        if (!valid) throw new Error('Invalid device token');
+        const token = provider === 'apns' ? (input.token as string).toLowerCase() : (input.token as string);
         const deviceId = isValidDeviceId(input.deviceId) ? input.deviceId : null;
         if (this.isRevoked(deviceId) || this.revokedKeys().has(`token:${token}`)) throw new MobileDeviceRevokedError();
         const environment: MobilePushEnvironment = input.environment === 'development' ? 'development' : 'production';
@@ -360,6 +399,7 @@ export class MobilePushService {
         const device: MobilePushDevice = {
             token,
             platform,
+            provider,
             environment,
             deviceId: deviceId ?? existing?.deviceId ?? null,
             deviceName,
@@ -467,14 +507,38 @@ export class MobilePushService {
         const urgent = isUrgentPush(content);
         const now = this.now().getTime();
         const out: MobilePushNotification[] = [];
+        const umeng = new Map<string, { tokens: string[]; message: UmengPushMessage }>();
         for (const d of devices) {
             const prefs = d.notify ?? DEFAULT_PUSH_PREFS;
             const route = pushRoute(prefs, content);
             if (route === 'drop') continue;
             if (!urgent && prefs.batch > 0 && this.hold(d.token, prefs.batch, content, now)) continue;
+            if (providerOf(d) === 'umeng') {
+                const message = this.umengMessage(content, route === 'quiet');
+                const key = JSON.stringify(message);
+                const group = umeng.get(key);
+                if (group) group.tokens.push(d.token);
+                else umeng.set(key, { tokens: [d.token], message });
+                continue;
+            }
             out.push(this.build(d, content, route === 'quiet'));
         }
+        for (const group of umeng.values()) this.options.umeng?.enqueue(group.tokens, group.message);
         return this.sendFrame(out);
+    }
+
+    /** Provider-neutral message for Umeng (the payload is built in umeng-push.ts). */
+    private umengMessage(content: MobilePushContent, quiet: boolean): UmengPushMessage {
+        return {
+            title: clamp(content.title, TITLE_MAX) || 'Alma',
+            body: clamp(content.body, BODY_MAX),
+            kind: content.kind,
+            threadId: content.threadId,
+            data: content.data,
+            quiet,
+            mac: this.transport.pairingKey?.() ?? null,
+            desktopId: this.options.desktopId?.() ?? null,
+        };
     }
 
     private sendFrame(notifications: MobilePushNotification[]): MobilePushFrame | null {
@@ -525,7 +589,12 @@ export class MobilePushService {
         const kept = held.filter(c => pushRoute(prefs, c) !== 'drop');
         if (kept.length === 0) return;
         const quiet = !prefs.sound;
-        const n = kept.length === 1 ? this.build(d, kept[0], quiet) : this.build(d, digestContent(kept, prefs.lang), quiet, true);
+        const content = kept.length === 1 ? kept[0] : digestContent(kept, prefs.lang);
+        if (providerOf(d) === 'umeng') {
+            this.options.umeng?.enqueue([d.token], this.umengMessage(content, quiet));
+            return;
+        }
+        const n = kept.length === 1 ? this.build(d, content, quiet) : this.build(d, content, quiet, true);
         this.sendFrame([n]);
     }
 
@@ -609,6 +678,49 @@ export class MobilePushService {
             }
         }
     }
+}
+
+/** What the HTTP routes read from the running server. */
+export interface MobilePushRoutesHost {
+    getService(): MobilePushService | null;
+    /** The relay tunnel carrying APNs/FCM frames is connected. */
+    relayConnected(): boolean;
+}
+
+/** GET/POST/DELETE /api/mobile/push-devices (shared by server.ts and integration tests). */
+export function registerMobilePushRoutes(app: Application, host: MobilePushRoutesHost): void {
+    const pushCapable = (service: MobilePushService | null): boolean => host.relayConnected() || service?.umengConfigured === true;
+    app.get('/api/mobile/push-devices', (_req, res) => {
+        const service = host.getService();
+        res.json({
+            devices: (service?.listDevices() ?? []).map(({ notify: _notify, ...d }) => ({ ...d, token: d.token.slice(0, 8) })),
+            pushCapable: pushCapable(service),
+        });
+    });
+    app.post('/api/mobile/push-devices', (req, res) => {
+        try {
+            const service = host.getService();
+            if (!service) return res.status(503).json({ error: 'Push service not ready' });
+            const device = service.registerDevice({
+                token: req.body?.token,
+                platform: req.body?.platform,
+                provider: req.body?.provider,
+                environment: req.body?.environment,
+                deviceName: req.body?.deviceName,
+                appVersion: req.body?.appVersion,
+                deviceId: req.body?.deviceId ?? req.headers[MOBILE_DEVICE_HEADER],
+                notify: req.body?.notify,
+            });
+            console.info('[MobilePush] Device registered', { environment: device.environment, appVersion: device.appVersion });
+            res.json({ ok: true, environment: device.environment, pushCapable: pushCapable(service) });
+        } catch (error) {
+            if (error instanceof MobileDeviceRevokedError) return res.status(403).json({ error: 'device_revoked' });
+            res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
+        }
+    });
+    app.delete('/api/mobile/push-devices/:token', (req, res) => {
+        res.json({ ok: true, removed: host.getService()?.unregisterDevice(req.params.token) ?? false });
+    });
 }
 
 /** What the Go server needs from Node to serve /api/mobile/push-devices. */

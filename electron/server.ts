@@ -169,7 +169,8 @@ import {
 import { MobileRelayClient, generateConnectCode, importedRelay, keepLocalRelayTrust } from './mobile-relay-client';
 import { LanDirectServer, manualTailnetHosts } from './lan-direct-server';
 import { MobileClientPresence, RECENT_WINDOW_MS as MOBILE_PRESENCE_RECENT_WINDOW_MS, isPhoneRequest } from './mobile-client-presence';
-import { MOBILE_DEVICE_HEADER, MobileDeviceRevokedError, MobilePushService, registerMobilePushGoBridge } from './mobile-push';
+import { MOBILE_DEVICE_HEADER, MobilePushService, registerMobilePushGoBridge, registerMobilePushRoutes } from './mobile-push';
+import { loadUmengPushConfig, UmengPushDispatcher, umengPushEndpoint } from './umeng-push';
 import {
     boardHerdrHost,
     broadcastHerdrStepSummary,
@@ -6569,33 +6570,9 @@ export class APIServer {
         // and pushes through the relay when a reply lands while nobody is at
         // the Mac. `pushCapable` tells the phone whether a push can actually
         // travel: it needs a live relay tunnel, not a direct LAN connection.
-        this.app.get('/api/mobile/push-devices', (_req, res) => {
-            res.json({
-                devices: (mobilePush?.listDevices() ?? []).map(({ notify: _notify, ...d }) => ({ ...d, token: d.token.slice(0, 8) })),
-                pushCapable: this.mobileRelay?.getStatus().state === 'connected',
-            });
-        });
-        this.app.post('/api/mobile/push-devices', (req, res) => {
-            try {
-                if (!mobilePush) return res.status(503).json({ error: 'Push service not ready' });
-                const device = mobilePush.registerDevice({
-                    token: req.body?.token,
-                    platform: req.body?.platform,
-                    environment: req.body?.environment,
-                    deviceName: req.body?.deviceName,
-                    appVersion: req.body?.appVersion,
-                    deviceId: req.body?.deviceId ?? req.headers[MOBILE_DEVICE_HEADER],
-                    notify: req.body?.notify,
-                });
-                console.info('[MobilePush] Device registered', { environment: device.environment, appVersion: device.appVersion });
-                res.json({ ok: true, environment: device.environment, pushCapable: this.mobileRelay?.getStatus().state === 'connected' });
-            } catch (error) {
-                if (error instanceof MobileDeviceRevokedError) return res.status(403).json({ error: 'device_revoked' });
-                res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
-            }
-        });
-        this.app.delete('/api/mobile/push-devices/:token', (req, res) => {
-            res.json({ ok: true, removed: mobilePush?.unregisterDevice(req.params.token) ?? false });
+        registerMobilePushRoutes(this.app, {
+            getService: () => mobilePush,
+            relayConnected: () => this.mobileRelay?.getStatus().state === 'connected',
         });
         // Settings → Remote Access → remove a paired phone. Only the desktop
         // itself may do this: a phone reaches this server through the relay or
@@ -10285,11 +10262,20 @@ Write it in the same language as the user's message (or the agent's reply if the
         // the "push" frames the relay forwards to Apple. The transport is
         // whatever relay client is live at send time (the client is rebuilt
         // whenever the relay settings change).
-        mobilePush = new MobilePushService(databaseService, {
-            send: frame => this.mobileRelay?.push(frame) ?? false,
-            pairingKey: () => mobilePairingKey(this.readMobileRelaySettings().connectCode),
-            mute: leadChildPushMuted,
-        });
+        const mobileDataDir = app?.getPath ? app.getPath('userData') : process.cwd();
+        mobilePush = new MobilePushService(
+            databaseService,
+            {
+                send: frame => this.mobileRelay?.push(frame) ?? false,
+                pairingKey: () => mobilePairingKey(this.readMobileRelaySettings().connectCode),
+                mute: leadChildPushMuted,
+            },
+            () => new Date(),
+            {
+                umeng: new UmengPushDispatcher(loadUmengPushConfig(mobileDataDir), { endpoint: umengPushEndpoint() }),
+                desktopId: () => stableDeviceId(mobileDataDir),
+            }
+        );
         subscribeUserQuestions(event => {
             if (event.type !== 'show' || !event.request.threadId) return;
             const first = event.request.questions[0];
@@ -20936,7 +20922,7 @@ Write it in the same language as the user's message (or the agent's reply if the
             authorized,
             () => ({
                 ready: mobilePush !== null,
-                pushCapable: this.mobileRelay?.getStatus().state === 'connected',
+                pushCapable: this.mobileRelay?.getStatus().state === 'connected' || mobilePush?.umengConfigured === true,
             }),
             () => {
                 mobilePush?.dropRevokedCache();

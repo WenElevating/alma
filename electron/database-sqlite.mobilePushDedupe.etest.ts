@@ -36,6 +36,8 @@ describe('mobile_push_devices migration', () => {
         const rows = db.listMobilePushDevices();
         expect(rows.map(r => r.token).sort()).toEqual(['b'.repeat(64), 'c'.repeat(64), 'd'.repeat(64)]);
         expect(rows.every(r => r.deviceId === null)).toBe(true);
+        // Legacy rows without a provider column infer APNs.
+        expect(rows.every(r => r.provider === 'apns')).toBe(true);
 
         db.upsertMobilePushDevice({ ...rows[0], deviceId: '11111111-1111-4111-8111-111111111111' });
         expect(db.listMobilePushDevices().find(r => r.token === rows[0].token)?.deviceId).toBe('11111111-1111-4111-8111-111111111111');
@@ -59,5 +61,18 @@ describe('mobile_push_devices migration', () => {
         // A row stored as 'ios' (the column default) with an FCM token.
         db.upsertMobilePushDevice({ ...base, token: fcm + 'Z', platform: 'ios', createdAt: '2026-11-03T00:00:00.000Z', updatedAt: '2026-11-03T00:00:00.000Z' });
         expect(db.listMobilePushDevices().map(r => r.platform)).toEqual(['android', 'ios', 'android']);
+        expect(db.listMobilePushDevices().map(r => r.provider)).toEqual(['fcm', 'apns', 'fcm']);
+
+        const umeng = 'Artfws9cl-LCHHo0BDhcFCXavttflFE23wEfEgBG8Yks';
+        db.upsertMobilePushDevice({
+            ...base,
+            token: umeng,
+            platform: 'android',
+            provider: 'umeng',
+            deviceId: 'push-device-0001',
+            createdAt: '2026-11-04T00:00:00.000Z',
+            updatedAt: '2026-11-04T00:00:00.000Z',
+        });
+        expect(db.listMobilePushDevices().find(r => r.token === umeng)?.provider).toBe('umeng');
     });
 });

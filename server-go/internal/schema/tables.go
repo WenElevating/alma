@@ -1033,6 +1033,7 @@ func (m *migrator) createTables() {
             CREATE TABLE IF NOT EXISTS mobile_push_devices (
                 token TEXT PRIMARY KEY,
                 platform TEXT NOT NULL DEFAULT 'ios',
+                provider TEXT,
                 environment TEXT NOT NULL DEFAULT 'production',
                 device_name TEXT,
                 app_version TEXT,
@@ -1062,6 +1063,9 @@ func (m *migrator) createTables() {
 	// Migration: what the phone asked to be told (mobile-push-prefs.ts),
 	// as JSON; null on rows from before it: everything, at once.
 	m.try(func() { m.must(`ALTER TABLE mobile_push_devices ADD COLUMN notify_prefs TEXT`) })
+	// Migration: how the notification travels (apns | fcm | umeng). Old
+	// rows stay NULL and infer it from platform/token on read.
+	m.try(func() { m.must(`ALTER TABLE mobile_push_devices ADD COLUMN provider TEXT`) })
 	// Phones removed from Settings → Remote Access. `key` is
 	// `device:<id>` (that phone is refused on every request) or
 	// `token:<apns token>` (an old build: its token may not re-register).

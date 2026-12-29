@@ -19,6 +19,7 @@ import (
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/nooutput"
+	"github.com/yetone/alma/server-go/internal/umengpush"
 )
 
 // Sound is MOBILE_PUSH_SOUND, Alma's chime in the iOS app bundle.
@@ -70,6 +71,10 @@ type Sender struct {
 	// Mute drops a push before any phone is told (nil: none muted): a
 	// Lead child's, when Settings → Notifications mutes them.
 	Mute func(ctx context.Context, c Content) bool
+	// Umeng sends Umeng U-Push devices (nil: those devices are skipped).
+	Umeng *umengpush.Sender
+	// DesktopID is this computer's stable id (for notification taps).
+	DesktopID func() string
 
 	mu              sync.Mutex
 	counter         int
@@ -154,6 +159,12 @@ func (s *Sender) Notify(ctx context.Context, c Content) (*jsonx.Object, error) {
 	urgent := Urgent(c)
 	now := s.now()
 	notes := make([]any, 0, len(devs))
+	type umengGroup struct {
+		tokens []string
+		msg    umengpush.Message
+	}
+	var groups []*umengGroup
+	byKey := map[string]*umengGroup{}
 	for _, d := range devs {
 		p := d.prefs()
 		r := route(p, c)
@@ -163,9 +174,51 @@ func (s *Sender) Notify(ctx context.Context, c Content) (*jsonx.Object, error) {
 		if !urgent && p.Batch > 0 && s.hold(d.token, p.Batch, c, now) {
 			continue
 		}
+		if d.provider == "umeng" {
+			msg := s.umengMessage(c, r == "quiet")
+			keyBytes, _ := umengpush.Marshal(msg)
+			key := string(keyBytes)
+			g := byKey[key]
+			if g == nil {
+				g = &umengGroup{msg: msg}
+				byKey[key] = g
+				groups = append(groups, g)
+			}
+			g.tokens = append(g.tokens, d.token)
+			continue
+		}
 		notes = append(notes, s.build(d, c, r == "quiet", false))
 	}
+	for _, g := range groups {
+		if s.Umeng != nil {
+			s.Umeng.Enqueue(g.tokens, g.msg)
+		}
+	}
 	return s.sendFrame(notes), nil
+}
+
+// umengMessage is umengMessage: the provider-neutral Umeng notification.
+func (s *Sender) umengMessage(c Content, quiet bool) umengpush.Message {
+	title := cut(c.Title, titleMax)
+	if title == "" {
+		title = "Alma"
+	}
+	data := map[string]string{}
+	for _, kv := range c.Data {
+		data[kv[0]] = kv[1]
+	}
+	mac := ""
+	if s.PairingKey != nil {
+		mac = s.PairingKey()
+	}
+	desktopID := ""
+	if s.DesktopID != nil {
+		desktopID = s.DesktopID()
+	}
+	return umengpush.Message{
+		Title: title, Body: cut(c.Body, bodyMax), Kind: c.Kind, ThreadID: c.ThreadID,
+		Data: data, Quiet: quiet, Mac: mac, DesktopID: desktopID,
+	}
 }
 
 func (s *Sender) sendFrame(notes []any) *jsonx.Object {
@@ -262,11 +315,23 @@ func (s *Sender) flush(token string, st *digestState) {
 		if len(kept) == 0 {
 			return
 		}
+		var content Content
+		if len(kept) == 1 {
+			content = kept[0]
+		} else {
+			content = digestContent(kept, p.Lang)
+		}
+		if d.provider == "umeng" {
+			if s.Umeng != nil {
+				s.Umeng.Enqueue([]string{d.token}, s.umengMessage(content, !p.Sound))
+			}
+			return
+		}
 		var n *jsonx.Object
 		if len(kept) == 1 {
-			n = s.build(d, kept[0], !p.Sound, false)
+			n = s.build(d, content, !p.Sound, false)
 		} else {
-			n = s.build(d, digestContent(kept, p.Lang), !p.Sound, true)
+			n = s.build(d, content, !p.Sound, true)
 		}
 		s.sendFrame([]any{n})
 		return

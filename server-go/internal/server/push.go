@@ -24,6 +24,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/mobilerelay"
 	"github.com/yetone/alma/server-go/internal/nooutput"
 	"github.com/yetone/alma/server-go/internal/router"
+	"github.com/yetone/alma/server-go/internal/umengpush"
 	"github.com/yetone/alma/server-go/internal/xmas"
 )
 
@@ -50,6 +51,16 @@ func (s *Server) newPushSender() *mobilepush.Sender {
 			return mobilepush.PairingKey(mobilerelay.ConnectCode(st))
 		},
 		Mute: s.leadChildPushMuted,
+		Umeng: &umengpush.Sender{
+			Config:   umengpush.LoadConfig(s.cfg.DataDir),
+			Endpoint: umengpush.EndpointFromEnv(),
+		},
+		DesktopID: func() string {
+			if s.Health == nil {
+				return ""
+			}
+			return s.Health.DeviceID()
+		},
 	}
 }
 
@@ -63,10 +74,12 @@ func (s *Server) pushedFrame(frame *jsonx.Object) {
 }
 
 // pushStatus is go-bridge(mobile-push)'s status: Node always has its
-// push service; a push can travel while the relay socket is connected.
+// push service; a push can travel while the relay socket is connected or
+// the Umeng sender is configured.
 func (s *Server) pushStatus(ctx context.Context) (mobilepush.Status, error) {
 	if s.Push != nil && s.Relay != nil {
-		return mobilepush.Status{Ready: true, PushCapable: s.Relay.Status().State == "connected"}, nil
+		capable := s.Relay.Status().State == "connected" || (s.Push.Umeng != nil && s.Push.Umeng.Configured())
+		return mobilepush.Status{Ready: true, PushCapable: capable}, nil
 	}
 	ready, capable, err := s.Bridge.MobilePushStatus(ctx)
 	return mobilepush.Status{Ready: ready, PushCapable: capable}, err

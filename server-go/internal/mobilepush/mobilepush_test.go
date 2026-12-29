@@ -18,6 +18,7 @@ const schema = `
 CREATE TABLE mobile_push_devices (
     token TEXT PRIMARY KEY,
     platform TEXT NOT NULL DEFAULT 'ios',
+    provider TEXT,
     environment TEXT NOT NULL DEFAULT 'production',
     device_name TEXT,
     app_version TEXT,
@@ -140,8 +141,8 @@ func TestRegister(t *testing.T) {
 
 	// GET: token cut to 8, the row's platform, in createdAt order.
 	f.want(t, "GET", post, "", 200, `{"devices":[`+
-		`{"token":"cccccccc","platform":"ios","environment":"production","deviceId":"phone-0001","deviceName":"My iPhone","appVersion":null,"createdAt":"2026-09-21T10:00:00.000Z","updatedAt":"2026-09-22T00:00:00.000Z"},`+
-		`{"token":"cXyZ12_-","platform":"android","environment":"production","deviceId":null,"deviceName":null,"appVersion":"`+strings.Repeat("x", 39)+`…","createdAt":"2026-09-22T00:00:00.000Z","updatedAt":"2026-09-22T00:00:00.000Z"}],"pushCapable":true}`)
+		`{"token":"cccccccc","platform":"ios","provider":"apns","environment":"production","deviceId":"phone-0001","deviceName":"My iPhone","appVersion":null,"createdAt":"2026-09-21T10:00:00.000Z","updatedAt":"2026-09-22T00:00:00.000Z"},`+
+		`{"token":"cXyZ12_-","platform":"android","provider":"fcm","environment":"production","deviceId":null,"deviceName":null,"appVersion":"`+strings.Repeat("x", 39)+`…","createdAt":"2026-09-22T00:00:00.000Z","updatedAt":"2026-09-22T00:00:00.000Z"}],"pushCapable":true}`)
 
 	// Revoked (by Node): the device id and the token key.
 	if _, err := f.db.Exec(`INSERT INTO mobile_revoked_devices VALUES ('device:phone-0002', NULL, 'x'), ('token:` + tokA + `', NULL, 'x')`); err != nil {

@@ -7,6 +7,7 @@ import {
     type MobilePushDevice,
     type MobilePushFrame,
 } from './mobile-push';
+import type { UmengPushMessage } from './umeng-push';
 
 const TOKEN_A = 'a'.repeat(64);
 const TOKEN_B = 'b'.repeat(64);
@@ -308,5 +309,154 @@ describe('Android phones (FCM)', () => {
         service.registerDevice({ token: FCM_TOKEN, platform: 'android' });
         expect(service.unregisterDevice(FCM_TOKEN)).toBe(true);
         expect(rows.size).toBe(0);
+    });
+});
+
+describe('Umeng devices', () => {
+    const UMENG_TOKEN = 'Artfws9cl-LCHHo0BDhcFCXavttflFE23wEfEgBG8Yks';
+    const UMENG_TOKEN_2 = 'Brtfws9cl-LCHHo0BDhcFCXavttflFE23wEfEgBG8Yks';
+
+    function umengHarness(now: () => Date = () => new Date('2026-09-21T10:00:00Z')) {
+        const rows = new Map<string, MobilePushDevice>();
+        const revoked = new Set<string>();
+        const sent: MobilePushFrame[] = [];
+        const umengSent: Array<{ tokens: string[]; message: UmengPushMessage }> = [];
+        const store = {
+            listMobilePushDevices: () => [...rows.values()],
+            upsertMobilePushDevice: (d: MobilePushDevice) => void rows.set(d.token, d),
+            deleteMobilePushDevice: (t: string) => void rows.delete(t),
+            listRevokedMobileDevices: () => [...revoked],
+            addRevokedMobileDevice: (key: string) => void revoked.add(key),
+        };
+        const sink = {
+            configured: true,
+            enqueue: (tokens: string[], message: UmengPushMessage) => void umengSent.push({ tokens, message }),
+        };
+        const service = new MobilePushService(
+            store,
+            { send: frame => (sent.push(frame), true), pairingKey: () => 'abcd1234abcd1234' },
+            now,
+            { umeng: sink, desktopId: () => 'desktop-1' }
+        );
+        return { rows, umengSent, sent, service };
+    }
+
+    it('registers the Umeng token without lowercasing and infers legacy providers', () => {
+        const { rows, service } = umengHarness();
+        const d = service.registerDevice({
+            token: UMENG_TOKEN,
+            platform: 'android',
+            provider: 'umeng',
+            deviceId: 'push-device-0001',
+            deviceName: 'Android 15',
+            appVersion: '0.7.70+241',
+        });
+        expect(d.provider).toBe('umeng');
+        expect(d.platform).toBe('android');
+        expect(d.token).toBe(UMENG_TOKEN);
+        expect(rows.get(UMENG_TOKEN)?.provider).toBe('umeng');
+        expect(service.listPairedPhones()[0].platform).toBe('android');
+
+        expect(() => service.registerDevice({ token: 'short', platform: 'android', provider: 'umeng' })).toThrow(/token/);
+        expect(() => service.registerDevice({ token: UMENG_TOKEN, platform: 'ios', provider: 'umeng' })).toThrow(/platform/);
+        expect(() => service.registerDevice({ token: UMENG_TOKEN, platform: 'android', provider: 'nope' })).toThrow(/provider/);
+        // Defaults stay as before: no provider means APNs/FCM.
+        expect(service.registerDevice({ token: TOKEN_A, platform: 'ios' }).provider).toBe('apns');
+        expect(service.registerDevice({ token: FCM_TOKEN, platform: 'android' }).provider).toBe('fcm');
+    });
+
+    it('supersedes an Umeng token by deviceId and keeps the oldest createdAt', () => {
+        const { rows, service } = umengHarness();
+        service.registerDevice({ token: UMENG_TOKEN, platform: 'android', provider: 'umeng', deviceId: 'push-device-0001' });
+        const second = service.registerDevice({
+            token: UMENG_TOKEN_2,
+            platform: 'android',
+            provider: 'umeng',
+            deviceId: 'push-device-0001',
+        });
+        expect([...rows.keys()]).toEqual([UMENG_TOKEN_2]);
+        expect(second.createdAt).toBe('2026-09-21T10:00:00.000Z');
+        expect(service.unregisterDevice(UMENG_TOKEN_2)).toBe(true);
+        expect(rows.size).toBe(0);
+    });
+
+    it('sends Umeng devices through the Umeng sink only, not the relay frame', () => {
+        const { umengSent, sent, service } = umengHarness();
+        service.registerDevice({ token: UMENG_TOKEN, platform: 'android', provider: 'umeng', deviceId: 'push-device-0001' });
+        const frame = service.notify({
+            threadId: 't1',
+            title: 'My thread',
+            body: 'Hello world',
+            kind: 'question',
+            data: { requestId: 'r1' },
+        });
+        expect(frame).toBeNull();
+        expect(sent).toHaveLength(0);
+        expect(umengSent).toEqual([
+            {
+                tokens: [UMENG_TOKEN],
+                message: {
+                    title: 'My thread',
+                    body: 'Hello world',
+                    kind: 'question',
+                    threadId: 't1',
+                    data: { requestId: 'r1' },
+                    quiet: false,
+                    mac: 'abcd1234abcd1234',
+                    desktopId: 'desktop-1',
+                },
+            },
+        ]);
+    });
+
+    it('keeps APNs/FCM on the relay while Umeng goes to its sink', () => {
+        const { umengSent, sent, service } = umengHarness();
+        service.registerDevice({ token: TOKEN_A, platform: 'ios' });
+        service.registerDevice({ token: FCM_TOKEN, platform: 'android' });
+        service.registerDevice({ token: UMENG_TOKEN, platform: 'android', provider: 'umeng' });
+        const frame = service.notify({ threadId: 't1', title: 'T', body: 'B', kind: 'reply' });
+        expect(sent).toHaveLength(1);
+        expect(frame!.notifications.map(n => n.token)).toEqual([TOKEN_A, FCM_TOKEN]);
+        expect(umengSent.map(u => u.tokens)).toEqual([[UMENG_TOKEN]]);
+    });
+
+    it('applies the same prefs to Umeng devices (off, needs, quiet)', () => {
+        const { umengSent, service } = umengHarness();
+        service.registerDevice({
+            token: UMENG_TOKEN,
+            platform: 'android',
+            provider: 'umeng',
+            notify: { level: 'off', sound: true, batch: 0, mirrors: [], lang: 'en' },
+        });
+        expect(service.notify({ threadId: 't1', title: 'T', body: 'B', kind: 'reply' })).toBeNull();
+        expect(umengSent).toHaveLength(0);
+
+        service.registerDevice({
+            token: UMENG_TOKEN,
+            platform: 'android',
+            provider: 'umeng',
+            notify: { level: 'needs', sound: false, batch: 0, mirrors: [], lang: 'en' },
+        });
+        expect(service.notify({ threadId: 't1', title: 'T', body: 'B', kind: 'reply' })).toBeNull();
+        expect(umengSent).toHaveLength(0);
+        service.notify({ threadId: 't1', title: 'T', body: 'B', kind: 'question' });
+        expect(umengSent).toHaveLength(1);
+        expect(umengSent[0].message.quiet).toBe(true);
+    });
+
+    it('reports umengConfigured from the sink', () => {
+        const { service } = umengHarness();
+        expect(service.umengConfigured).toBe(true);
+        const noSink = new MobilePushService(
+            {
+                listMobilePushDevices: () => [],
+                upsertMobilePushDevice: () => {},
+                deleteMobilePushDevice: () => {},
+                listRevokedMobileDevices: () => [],
+                addRevokedMobileDevice: () => {},
+            },
+            { send: () => true }
+        );
+        expect(noSink.umengConfigured).toBe(false);
     });
 });

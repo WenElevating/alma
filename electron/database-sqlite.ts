@@ -20,7 +20,7 @@ import { isRecoveryInjected } from '../shared/lib/recoveryMessage';
 import { TEMPORAL_INDEX_MIGRATION } from './references/temporalIndex';
 import { indexMessageTimeClues, TIME_CLUES_MIGRATION } from './references/timeClues';
 import { TEAM_TIME_CLUES_MIGRATION } from './references/teamTimeClues';
-import type { MobilePushDevice } from './mobile-push';
+import type { MobilePushDevice, MobilePushProvider } from './mobile-push';
 import { readPushPrefs, writePushPrefs } from './mobile-push-prefs';
 import { OPTIMISTIC_ROW_SQL } from './send-dedupe';
 import { BOT_LANE_IDS_SQL, notBotLaneSql } from './bot-lane';
@@ -398,6 +398,12 @@ export function storedPushPlatform(platform: string, token: string): 'ios' | 'an
     if (platform === 'android') return 'android';
     if (!/^[0-9a-f]{64,200}$/.test(token) && /^[A-Za-z0-9_:-]{100,4096}$/.test(token)) return 'android';
     return 'ios';
+}
+
+/** The provider a row travels through; old rows (no column value) infer it from platform/token. */
+export function storedPushProvider(platform: string, token: string, provider: string | null | undefined): MobilePushProvider {
+    if (provider === 'apns' || provider === 'fcm' || provider === 'umeng') return provider;
+    return storedPushPlatform(platform, token) === 'android' ? 'fcm' : 'apns';
 }
 
 export class DatabaseService {
@@ -1574,6 +1580,7 @@ export class DatabaseService {
             CREATE TABLE IF NOT EXISTS mobile_push_devices (
                 token TEXT PRIMARY KEY,
                 platform TEXT NOT NULL DEFAULT 'ios',
+                provider TEXT,
                 environment TEXT NOT NULL DEFAULT 'production',
                 device_name TEXT,
                 app_version TEXT,
@@ -1604,6 +1611,11 @@ export class DatabaseService {
         // as JSON; null on rows from before it: everything, at once.
         try {
             this.sqlite.exec('ALTER TABLE mobile_push_devices ADD COLUMN notify_prefs TEXT');
+        } catch {}
+        // Migration: how the notification travels (apns | fcm | umeng). Old
+        // rows stay NULL and infer it from platform/token on read.
+        try {
+            this.sqlite.exec('ALTER TABLE mobile_push_devices ADD COLUMN provider TEXT');
         } catch {}
         // Phones removed from Settings → Remote Access. `key` is
         // `device:<id>` (that phone is refused on every request) or
@@ -4098,11 +4110,12 @@ export class DatabaseService {
         }
         const rows = this.sqlite
             .prepare(
-                'SELECT token, platform, environment, device_id, device_name, app_version, created_at, updated_at, notify_prefs FROM mobile_push_devices ORDER BY created_at'
+                'SELECT token, platform, provider, environment, device_id, device_name, app_version, created_at, updated_at, notify_prefs FROM mobile_push_devices ORDER BY created_at'
             )
             .all() as Array<{
             token: string;
             platform: string;
+            provider: string | null;
             environment: string;
             device_id: string | null;
             device_name: string | null;
@@ -4114,6 +4127,7 @@ export class DatabaseService {
         return rows.map(r => ({
             token: r.token,
             platform: storedPushPlatform(r.platform, r.token),
+            provider: storedPushProvider(r.platform, r.token, r.provider),
             environment: r.environment === 'development' ? 'development' : 'production',
             deviceId: r.device_id,
             deviceName: r.device_name,
@@ -4128,17 +4142,19 @@ export class DatabaseService {
         if (!this.sqlite) {
             throw new Error('Database not initialized');
         }
+        const provider = device.provider ?? null;
         this.sqlite
             .prepare(
-                `INSERT INTO mobile_push_devices (token, platform, environment, device_id, device_name, app_version, created_at, updated_at, notify_prefs)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(token) DO UPDATE SET platform = excluded.platform, environment = excluded.environment,
+                `INSERT INTO mobile_push_devices (token, platform, provider, environment, device_id, device_name, app_version, created_at, updated_at, notify_prefs)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(token) DO UPDATE SET platform = excluded.platform, provider = excluded.provider, environment = excluded.environment,
                    device_id = excluded.device_id, device_name = excluded.device_name, app_version = excluded.app_version,
                    created_at = excluded.created_at, updated_at = excluded.updated_at, notify_prefs = excluded.notify_prefs`
             )
             .run(
                 device.token,
                 device.platform,
+                provider,
                 device.environment,
                 device.deviceId,
                 device.deviceName,
