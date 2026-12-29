@@ -348,3 +348,49 @@ func TestG442ACPFetchAppliesProbedPerModelCaps(t *testing.T) {
 		}
 	}
 }
+
+// G442: model limits an ACP agent attaches as `_meta` (zcode-acp forwards
+// ZCode's contextWindow/maxOutputTokens there) are stored as capabilities on
+// top of the catalog lookup; implausible values are dropped. Both the
+// configOptions model option and the legacy models.availableModels carry them.
+func TestG442ACPFetchModelMetaLimits(t *testing.T) {
+	r := newRig(t)
+	r.svc.Caps = g442Caps{}
+	var session string
+	r.svc.ACPDiscover = func(ctx context.Context, db *sql.DB, row *jsonx.Object) (func() ([]byte, error), bool) {
+		return func() ([]byte, error) { return []byte(session), nil }, true
+	}
+	t.Setenv("ALMA_NODE_ACP_FETCH", "")
+
+	session = `{"sessionId":"s","configOptions":[
+		{"id":"model","category":"model","type":"select","currentValue":"p1:m1","options":[
+			{"value":"p1:m1","name":"Model One","_meta":{"contextWindow":1000000,"maxOutputTokens":384000}},
+			{"value":"p1:m2","name":"Model Two","_meta":{"contextWindow":0,"maxOutputTokens":"big"}},
+			{"value":"p1:m3","name":"Model Three"}]}]}`
+	r.insert(t, map[string]any{"id": "z", "type": "acp", "acpCommand": "zcode-acp"})
+	code, o := r.fetchModels(t, "z")
+	if code != 200 {
+		t.Fatalf("fetch: %d %s", code, jsonx.MarshalString(o))
+	}
+	stored := r.stored(t, "z")
+	for _, want := range []string{
+		`{"id":"p1:m1","name":"Model One","capabilities":{"cat":"p1:m1|","streaming":true,"functionCalling":true,"contextWindow":1000000,"maxOutputTokens":384000`,
+		`{"id":"p1:m2","name":"Model Two","capabilities":{"cat":"p1:m2|","streaming":true,"functionCalling":true}`,
+	} {
+		if !strings.Contains(stored, want) {
+			t.Errorf("stored lacks %s\ngot: %s", want, stored)
+		}
+	}
+	if strings.Contains(stored, `"contextWindow":0`) || strings.Contains(stored, `maxOutputTokens":"big"`) {
+		t.Errorf("implausible meta limits were stored: %s", stored)
+	}
+
+	session = `{"sessionId":"s","models":{"availableModels":[{"modelId":"p1:m4","name":"Four","_meta":{"contextWindow":500000}}]}}`
+	r.insert(t, map[string]any{"id": "y", "type": "acp", "acpCommand": "zcode-acp"})
+	if code, o = r.fetchModels(t, "y"); code != 200 {
+		t.Fatalf("legacy fetch: %d %s", code, jsonx.MarshalString(o))
+	}
+	if s := r.stored(t, "y"); !strings.Contains(s, `"contextWindow":500000`) {
+		t.Errorf("legacy _meta limit not stored: %s", s)
+	}
+}

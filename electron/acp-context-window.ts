@@ -40,6 +40,24 @@ export function acpContextWindowKey(providerId: string, modelId: string): string
     return `${providerId}:${modelId}`;
 }
 
+/**
+ * Model limits an ACP agent attached to a model entry or select option as `_meta`.
+ *
+ * zcode-acp forwards ZCode's catalog values (`contextWindow`, `maxOutputTokens`)
+ * there: ACP's model entries otherwise carry only id/name/description, so Alma
+ * fell back to 128K and showed a normal 1M session as over the limit. Missing or
+ * implausible values are ignored.
+ */
+export function acpModelLimitsFromMeta(meta: unknown): { contextWindow?: number; maxOutputTokens?: number } {
+    if (!meta || typeof meta !== 'object') return {};
+    const m = meta as { contextWindow?: unknown; maxOutputTokens?: unknown };
+    const window =
+        typeof m.contextWindow === 'number' && Number.isFinite(m.contextWindow) && m.contextWindow >= 1000 ? Math.floor(m.contextWindow) : undefined;
+    const output =
+        typeof m.maxOutputTokens === 'number' && Number.isFinite(m.maxOutputTokens) && m.maxOutputTokens >= 1 ? Math.floor(m.maxOutputTokens) : undefined;
+    return { ...(window === undefined ? {} : { contextWindow: window }), ...(output === undefined ? {} : { maxOutputTokens: output }) };
+}
+
 /** Is this ACP provider the Claude Code agent? */
 export function isClaudeCodeAcp(acpCommand: string | null | undefined, acpArgs?: readonly string[] | null): boolean {
     if (acpCommand === 'claude-code-acp') return true;

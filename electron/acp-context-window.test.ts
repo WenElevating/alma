@@ -27,6 +27,7 @@ vi.mock('./plugin-provider-capability-overrides', () => ({ getPluginModelCapabil
 import {
     __resetAcpContextWindowCache,
     acpContextWindowKey,
+    acpModelLimitsFromMeta,
     claudeCodeAutoCompactWindow,
     claudeCodeConfiguredContextWindow,
     claudeCodeSessionMeta,
@@ -240,5 +241,17 @@ describe('claudeCodeSessionMeta', () => {
     it('is nothing without a window, or for another agent', () => {
         expect(claudeCodeSessionMeta(true, undefined)).toBeUndefined();
         expect(claudeCodeSessionMeta(false, 200_000)).toBeUndefined();
+    });
+});
+
+describe('acpModelLimitsFromMeta', () => {
+    it('reads the context window and output limit a bridge attached to a model entry', () => {
+        expect(acpModelLimitsFromMeta({ contextWindow: 1_000_000, maxOutputTokens: 384_000 })).toEqual({
+            contextWindow: 1_000_000,
+            maxOutputTokens: 384_000,
+        });
+        expect(acpModelLimitsFromMeta({ contextWindow: 500_000.7 })).toEqual({ contextWindow: 500_000 });
+        expect(acpModelLimitsFromMeta(undefined)).toEqual({});
+        expect(acpModelLimitsFromMeta({ contextWindow: 0, maxOutputTokens: 'big' })).toEqual({});
     });
 });

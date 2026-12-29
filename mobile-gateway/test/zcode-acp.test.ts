@@ -719,3 +719,62 @@ test('ACP rejects a prompt with neither text nor valid images and omits attachme
     host.push('session/event', { seq: 1, sessionId: 'new-1', type: 'turn.completed', payload: { response: '好' } });
     assert.deepEqual(await active, { stopReason: 'end_turn' });
 });
+
+test('ACP carries each model context window as _meta so Alma does not assume 128K', async t => {
+    const { host, client } = bridge(t);
+    host.defaultResponses['session/create'] = {
+        session: { sessionId: 'new-1', mode: 'build' },
+        settings: {
+            model: {
+                available: [
+                    {
+                        ref: { providerId: 'p1', modelId: 'm1' },
+                        label: 'Model One',
+                        providerLabel: 'Provider One',
+                        contextWindow: 1_000_000,
+                        maxOutputTokens: 384_000,
+                    },
+                    { ref: { providerId: 'p1', modelId: 'm2' }, label: 'Model Two' },
+                ],
+                current: { providerId: 'p1', modelId: 'm1' },
+            },
+        },
+    };
+    const created = (await client.request('session/new', { cwd: '/tmp/demo', mcpServers: [] })) as {
+        models?: { availableModels: { modelId: string; _meta?: Record<string, unknown> }[] };
+        configOptions?: { id?: string; options?: { value: string; _meta?: Record<string, unknown> }[] }[];
+    };
+    assert.deepEqual(created.models?.availableModels[0], {
+        modelId: 'p1:m1',
+        name: 'Model One',
+        description: 'Provider One',
+        _meta: { contextWindow: 1_000_000, maxOutputTokens: 384_000 },
+    });
+    assert.equal(Object.hasOwn(created.models!.availableModels[1]!, '_meta'), false);
+    const modelOptions = created.configOptions?.find(option => option.id === 'model')?.options ?? [];
+    assert.deepEqual(modelOptions[0]?.value, 'p1:m1');
+    assert.deepEqual(modelOptions[0]?._meta, { contextWindow: 1_000_000, maxOutputTokens: 384_000 });
+});
+
+test('ACP keeps a long turn alive while ZCode events keep arriving (idle timeout, not a total cap)', async t => {
+    // 本文件的 bridge 夹具把 promptTimeoutMs 设成 160ms：合计等待 ~280ms 超过它，
+    // 只有按事件重置的空闲计时才能撑过去。
+    const { host, client } = bridge(t);
+    await client.request('session/new', {});
+    const active = client.request('session/prompt', prompt);
+    await host.waitFor(frame => frame.method === 'session/send');
+    let seq = 0;
+    host.push('session/event', { seq: ++seq, sessionId: 'new-1', turnId: 't1', type: 'turn.started', payload: { input: 'hello' } });
+    for (let i = 0; i < 4; i++) {
+        await new Promise(resolve => setTimeout(resolve, 70));
+        host.push('session/event', {
+            seq: ++seq,
+            sessionId: 'new-1',
+            turnId: 't1',
+            type: 'tool.updated',
+            payload: { toolCallId: `c${i}`, toolName: 'Bash', kind: 'scheduled', input: { command: `echo ${i}` } },
+        });
+    }
+    host.push('session/event', { seq: ++seq, sessionId: 'new-1', turnId: 't1', type: 'turn.completed', payload: { response: 'done' } });
+    assert.deepEqual(await active, { stopReason: 'end_turn' });
+});

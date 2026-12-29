@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -335,6 +336,16 @@ func (s *Service) discoveredModels(ctx context.Context, b []byte, acpCommand str
 				if d, ok := o.Val("description").(string); ok {
 					m.Set("description", d)
 				}
+				// The agent's real model limits may ride on the option as `_meta`
+				// (zcode-acp: contextWindow / maxOutputTokens from ZCode's catalog).
+				if cw, mo := acpMetaLimits(o); cw != nil || mo != nil {
+					if cw != nil {
+						m.Set("contextWindow", cw)
+					}
+					if mo != nil {
+						m.Set("maxOutputTokens", mo)
+					}
+				}
 				fromOptions = append(fromOptions, m)
 			}
 			for _, x := range opts {
@@ -388,9 +399,11 @@ func (s *Service) discoveredModels(ctx context.Context, b []byte, acpCommand str
 	probedCaps, _ := jsonx.AsObject(resp.Val("_almaModelCaps"))
 
 	type entry struct {
-		id          string
-		name        any
-		description string
+		id              string
+		name            any
+		description     string
+		contextWindow   any
+		maxOutputTokens any
 	}
 	entries := make([]entry, 0, len(available))
 	for i, x := range available {
@@ -422,6 +435,16 @@ func (s *Service) discoveredModels(ctx context.Context, b []byte, acpCommand str
 			if d, ok := m.Val("description").(string); ok {
 				e.description = d
 			}
+			e.contextWindow = m.Val("contextWindow")
+			e.maxOutputTokens = m.Val("maxOutputTokens")
+			if cw, mo := acpMetaLimits(m); cw != nil || mo != nil {
+				if e.contextWindow == nil {
+					e.contextWindow = cw
+				}
+				if e.maxOutputTokens == nil {
+					e.maxOutputTokens = mo
+				}
+			}
 		default:
 			return nil, httpx.DeferBecause("acp model shape")
 		}
@@ -442,6 +465,14 @@ func (s *Service) discoveredModels(ctx context.Context, b []byte, acpCommand str
 		caps := facts[i].Clone()
 		caps.Set("streaming", true)
 		caps.Set("functionCalling", true)
+		// What the agent reported for this model wins over the catalog lookup:
+		// Alma bases context usage and auto-compaction on it.
+		if e.contextWindow != nil {
+			caps.Set("contextWindow", e.contextWindow)
+		}
+		if e.maxOutputTokens != nil {
+			caps.Set("maxOutputTokens", e.maxOutputTokens)
+		}
 		var modelEffort *jsonx.Object
 		if probedCaps != nil {
 			if pm, ok := jsonx.AsObject(probedCaps.Val(e.id)); ok && pm != nil {
@@ -497,6 +528,23 @@ func (s *Service) discoveredModels(ctx context.Context, b []byte, acpCommand str
 }
 
 func startsUpper(s string) bool { return s != "" && s[0] >= 'A' && s[0] <= 'Z' }
+
+// acpMetaLimits reads the model limits an ACP agent attached as `_meta`
+// (zcode-acp: contextWindow / maxOutputTokens from ZCode's catalog). Missing
+// or implausible values are dropped, matching electron acpModelLimitsFromMeta.
+func acpMetaLimits(m *jsonx.Object) (contextWindow, maxOutputTokens any) {
+	meta, ok := jsonx.AsObject(m.Val("_meta"))
+	if !ok {
+		return nil, nil
+	}
+	if f, ok := optNumber(meta.Val("contextWindow")).(float64); ok && f >= 1000 {
+		contextWindow = math.Floor(f)
+	}
+	if f, ok := optNumber(meta.Val("maxOutputTokens")).(float64); ok && f >= 1 {
+		maxOutputTokens = math.Floor(f)
+	}
+	return contextWindow, maxOutputTokens
+}
 
 // acpModelID is normalizeModelId: a display name's first word, lower-cased
 // ("Default (recommended)" is "default").

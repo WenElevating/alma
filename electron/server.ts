@@ -496,7 +496,7 @@ import {
 import { fetchOpenRouterModelCatalog, getOpenRouterApiCapabilities, buildOpenRouterImageRequest, openRouterImageResponseToDataUrl } from './openrouter-images';
 import { isImageModelForPicker, pickAutoImageModel } from './image-model-selection';
 import { IMAGEN_MODEL_NAME_RE, isImageOnlyModelName } from './image-model-name';
-import { claudeCodeAutoCompactWindow, isClaudeCodeAcp, withClaudeCodeCompactWindow } from './acp-context-window';
+import { acpModelLimitsFromMeta, claudeCodeAutoCompactWindow, isClaudeCodeAcp, withClaudeCodeCompactWindow } from './acp-context-window';
 import {
     composePluginModelCapabilities,
     databaseProviderFor,
@@ -13369,7 +13369,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                             // their model list via a `configOptions` select with category "model" — the legacy
                             // `session.models.availableModels` is usually undefined for them (which is why only
                             // "default" showed up). Read configOptions first (like Lody), fall back to legacy.
-                            type AcpSelectOption = { value?: unknown; name?: unknown; description?: unknown; group?: unknown; options?: AcpSelectOption[] };
+                            type AcpSelectOption = { value?: unknown; name?: unknown; description?: unknown; group?: unknown; _meta?: unknown; options?: AcpSelectOption[] };
                             const sessionAny = session as unknown as {
                                 models?: { availableModels?: Array<Record<string, unknown>> };
                                 configOptions?: Array<{ id?: string; category?: string; options?: AcpSelectOption[] }>;
@@ -13398,7 +13398,13 @@ Write it in the same language as the user's message (or the agent's reply if the
                             const nonEmptyGroupCount = rawModelOptions.filter(
                                 opt => opt && Array.isArray(opt.options) && opt.options.length > 0
                             ).length;
-                            const modelsFromConfigOptions: Array<{ modelId: string; name?: string; description?: string }> = [];
+                            const modelsFromConfigOptions: Array<{
+                                modelId: string;
+                                name?: string;
+                                description?: string;
+                                contextWindow?: number;
+                                maxOutputTokens?: number;
+                            }> = [];
                             const pushSelectOption = (opt: AcpSelectOption, groupName: string) => {
                                 if (typeof opt?.value !== 'string') return;
                                 let name = typeof opt.name === 'string' ? opt.name : undefined;
@@ -13409,10 +13415,14 @@ Write it in the same language as the user's message (or the agent's reply if the
                                         name = `${opt.value} (${groupName})`;
                                     }
                                 }
+                                // ACP agents may attach the model's real limits as `_meta`
+                                // (zcode-acp: contextWindow / maxOutputTokens from ZCode's catalog).
+                                const limits = acpModelLimitsFromMeta(opt._meta);
                                 modelsFromConfigOptions.push({
                                     modelId: opt.value,
                                     name,
                                     description: typeof opt.description === 'string' ? opt.description : undefined,
+                                    ...limits,
                                 });
                             };
                             for (const opt of rawModelOptions) {
@@ -13468,6 +13478,8 @@ Write it in the same language as the user's message (or the agent's reply if the
                                 // Model description/subtitle (e.g. ACP "Opus 4.8 with 1M context · Best for …").
                                 const modelDescription =
                                     m && typeof m === 'object' && typeof m.description === 'string' && m.description ? (m.description as string) : undefined;
+                                // Real window/output limits the agent reported for this model (`_meta`).
+                                const fetchedLimits = acpModelLimitsFromMeta(m && typeof m === 'object' ? (m as { _meta?: unknown })._meta : undefined);
 
                                 console.log(`[ACP] Model ${index}: id="${modelId}", name="${modelName}", raw=`, m);
                                 const probed = probedModelCaps.get(modelId);
@@ -13485,6 +13497,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                                     ...(modelDescription ? { description: modelDescription } : {}),
                                     capabilities: {
                                         ...acpCatalogCapabilities(modelId, modelDescription, modelName),
+                                        ...fetchedLimits,
                                         streaming: true,
                                         functionCalling: true,
                                         ...modelEffortCaps,

@@ -7,7 +7,7 @@
  *
  * @module dsh-remote/zcode-acp/mapping
  */
-import { num, obj, str, type ZcodeEvent, type ZcodeModelSettings } from '../integrations/zcode/protocol.ts';
+import { num, obj, str, type ZcodeEvent, type ZcodeModelEntry, type ZcodeModelSettings } from '../integrations/zcode/protocol.ts';
 
 /** ACP 协议版本（与 Alma Go 客户端一致）。 */
 export const ACP_PROTOCOL_VERSION = 1;
@@ -118,6 +118,23 @@ export function parseModelId(value: string): { providerId: string; modelId: stri
 }
 
 /**
+ * 模型的上下文/输出上限写成 ACP `_meta`（ACP 的模型条目只有 id/name/description）。
+ *
+ * ZCode 的模型目录带 `contextWindow`（例如 1M）；不转发的话 Alma 只能按默认
+ * 128K 计算上下文占用，会把正常会话显示成超限。
+ *
+ * @param entry - ZCode 模型条目。
+ * @returns `_meta` 对象；没有可转发的上限时返回 undefined。
+ */
+export function toAcpModelMeta(entry: ZcodeModelEntry): Record<string, unknown> | undefined {
+    const meta: Record<string, unknown> = {
+        ...(entry.contextWindow !== undefined && entry.contextWindow > 0 ? { contextWindow: entry.contextWindow } : {}),
+        ...(entry.maxOutputTokens !== undefined && entry.maxOutputTokens > 0 ? { maxOutputTokens: entry.maxOutputTokens } : {}),
+    };
+    return Object.keys(meta).length === 0 ? undefined : meta;
+}
+
+/**
  * 把 ZCode 模型目录映射为 ACP `session/new` 的 models 块。
  *
  * @param settings - ZCode 的 `settings.model` 解析结果。
@@ -125,13 +142,17 @@ export function parseModelId(value: string): { providerId: string; modelId: stri
  */
 export function toAcpModels(
     settings: ZcodeModelSettings
-): { currentModelId?: string; availableModels: { modelId: string; name: string; description?: string }[] } | undefined {
+): { currentModelId?: string; availableModels: { modelId: string; name: string; description?: string; _meta?: Record<string, unknown> }[] } | undefined {
     if (settings.available.length === 0) return undefined;
-    const availableModels = settings.available.map(entry => ({
-        modelId: encodeModelId(entry.providerId, entry.modelId),
-        name: entry.label,
-        ...(entry.providerLabel === undefined ? {} : { description: entry.providerLabel }),
-    }));
+    const availableModels = settings.available.map(entry => {
+        const meta = toAcpModelMeta(entry);
+        return {
+            modelId: encodeModelId(entry.providerId, entry.modelId),
+            name: entry.label,
+            ...(entry.providerLabel === undefined ? {} : { description: entry.providerLabel }),
+            ...(meta === undefined ? {} : { _meta: meta }),
+        };
+    });
     const current = settings.current;
     return {
         ...(current === undefined ? {} : { currentModelId: encodeModelId(current.providerId, current.modelId) }),

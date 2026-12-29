@@ -90,6 +90,10 @@ export interface ZcodeModelEntry {
     label: string;
     providerLabel?: string;
     reasoning: { levels: { value: string; label: string }[]; defaultLevel?: string };
+    /** 模型上下文窗口（tokens），来自 ZCode 的模型目录。 */
+    contextWindow?: number;
+    /** 最大输出（tokens），来自 ZCode 的模型目录。 */
+    maxOutputTokens?: number;
 }
 
 /** 会话 settings 块里的模型面：目录 + 当前选择（current 带 options.reasoningLevel）。 */
@@ -115,11 +119,15 @@ export function parseModelSettings(result: unknown): ZcodeModelSettings {
             const modelId = str(ref.modelId);
             if (providerId === '' || modelId === '') return null;
             const reasoning = obj(entry.reasoning);
+            const contextWindow = num(entry.contextWindow);
+            const maxOutputTokens = num(entry.maxOutputTokens);
             return {
                 providerId,
                 modelId,
                 label: str(entry.label) || modelId,
                 ...(entry.providerLabel === undefined ? {} : { providerLabel: str(entry.providerLabel) }),
+                ...(contextWindow > 0 ? { contextWindow: Math.floor(contextWindow) } : {}),
+                ...(maxOutputTokens > 0 ? { maxOutputTokens: Math.floor(maxOutputTokens) } : {}),
                 reasoning: {
                     levels: (Array.isArray(reasoning.levels) ? (reasoning.levels as unknown[]) : [])
                         .map(level => ({ value: str(obj(level).value), label: str(obj(level).label) }))

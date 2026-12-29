@@ -26,6 +26,7 @@ import {
     toAcpModes,
     toAcpPermissionRequest,
     toAcpQuestionRequest,
+    toAcpModelMeta,
     toolInputFromEvent,
     toolUpdateFromEvent,
     ACP_PROTOCOL_VERSION,
@@ -47,11 +48,15 @@ function configOptions(settings: ZcodeModelSettings): Record<string, unknown>[] 
             name: 'Model',
             type: 'select',
             currentValue: encodeModelId(current.providerId, current.modelId),
-            options: settings.available.map(m => ({
-                value: encodeModelId(m.providerId, m.modelId),
-                name: m.label,
-                ...(m.providerLabel ? { description: m.providerLabel } : {}),
-            })),
+            options: settings.available.map(m => {
+                const meta = toAcpModelMeta(m);
+                return {
+                    value: encodeModelId(m.providerId, m.modelId),
+                    name: m.label,
+                    ...(m.providerLabel ? { description: m.providerLabel } : {}),
+                    ...(meta === undefined ? {} : { _meta: meta }),
+                };
+            }),
         },
     ];
     const reasoning = settings.available.find(m => m.providerId === current.providerId && m.modelId === current.modelId)?.reasoning;
@@ -84,6 +89,7 @@ export interface ZcodeAcpServerOptions {
     /** 测试注入的 spawn 替身。 */
     spawnImpl?: typeof import('node:child_process').spawn;
     requestTimeoutMs?: number;
+    /** 本轮无事件的最长等待；每次收到事件都会重新计时（长回合只要还在活动就不会被截断）。 */
     promptTimeoutMs?: number;
     interactionTimeoutMs?: number;
     /** 诊断日志（stderr）。 */
@@ -109,8 +115,11 @@ interface PendingPrompt {
     sentText: boolean;
     /** 已流式发送的正文，用于在完成事件只带最终回答时补齐尚未发过的尾部。 */
     streamedText: string;
-    timer: NodeJS.Timeout;
+    /** 空闲计时器：每收到一个事件就重新计时，长时间有进展的回合不会被截断。 */
+    timer?: NodeJS.Timeout;
     cancelling: boolean;
+    /** 超时后让 ZCode 停下本轮（尽力而为）。 */
+    stop: () => void;
     /** 完成时兑现 stopReason 响应。 */
     resolve: (value: Record<string, unknown>) => void;
     /** 失败时拒绝。 */
@@ -358,24 +367,18 @@ export class ZcodeAcpServer {
         if (server === null) throw new JsonRpcError(-32603, 'ZCode app-server is not running');
         const zcodeId = this.#sessions.get(sessionId)!.zcodeId;
         return new Promise((resolve, reject) => {
-            const timer = setTimeout(
-                () => {
-                    this.#rejectPrompt(sessionId, new JsonRpcError(-32603, 'prompt timed out'), true);
-                    void server.request('session/stop', { sessionId: zcodeId }).catch(() => {});
-                },
-                this.#options.promptTimeoutMs ?? 30 * 60_000
-            );
-            const pending = {
+            const pending: PendingPrompt = {
                 resolve,
                 reject,
-                timer,
                 cancelling: false,
                 seenTools: new Set<string>(),
                 toolInputs: new Map<string, StreamedToolInput>(),
                 sentText: false,
                 streamedText: '',
+                stop: () => void server.request('session/stop', { sessionId: zcodeId }).catch(() => {}),
             };
             this.#pendingPrompts.set(sessionId, pending);
+            this.#armPromptTimeout(sessionId, pending);
             void server
                 .request('session/send', {
                     sessionId: zcodeId,
@@ -388,6 +391,26 @@ export class ZcodeAcpServer {
                     }
                 });
         });
+    }
+
+    /**
+     * 给进行中的 prompt 装上空闲计时：一段时间没有任何事件才算超时。
+     *
+     * 曾经是固定的 30 分钟总时长，多工具的长回合（例如连续几十次命令）会被
+     * 拦腰截断成 `prompt timed out`；只要 ZCode 还在发事件，这一轮就还活着。
+     *
+     * @param sessionId - ACP 会话 id。
+     * @param pending - 进行中的 prompt。
+     */
+    #armPromptTimeout(sessionId: string, pending: PendingPrompt): void {
+        clearTimeout(pending.timer);
+        pending.timer = setTimeout(
+            () => {
+                this.#rejectPrompt(sessionId, new JsonRpcError(-32603, 'prompt timed out'), true);
+                pending.stop();
+            },
+            this.#options.promptTimeoutMs ?? 30 * 60_000
+        );
     }
 
     /**
@@ -529,6 +552,8 @@ export class ZcodeAcpServer {
         if (!pending) return;
         if (event.type === 'turn.started' && event.turnId) pending.turnId = event.turnId;
         if (event.turnId && pending.turnId && pending.turnId !== event.turnId) return;
+        // 这一轮还在产生事件：重置空闲计时，长回合不会因总时长被截断。
+        this.#armPromptTimeout(sessionId, pending);
         if (event.type === 'model.streaming') {
             toolInputFromEvent(event, pending.toolInputs);
             const chunk = streamChunkFromEvent(event);
