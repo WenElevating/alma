@@ -32857,6 +32857,10 @@ ${memoryList}`;
             prepared = { ...prepared, aiModel: resolved, useWireSafeBinaryCompactionEstimate: !sendsNativeToolResultImages(resolved), aiModelInGo: false };
         }
         const { threadId, model, opts } = turn;
+        // Native ACP sends its input once per turn (agent-context protectNativeInput).
+        // The steering fold below resets that input for the next loop iteration, so it
+        // needs the thread's mode in this scope.
+        const nativeAcpTurn = agentMode(databaseService.getThreadById(threadId)?.metadata) === 'native';
         const {
             providerId,
             modelId,
