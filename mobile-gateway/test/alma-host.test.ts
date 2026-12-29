@@ -254,8 +254,6 @@ test('Alma host 核心闭环：配对 → hello → follow → 审批/提问 →
             'session-timeline-v1',
             'session-team-mode',
             'session-goal',
-            'subagent-tree',
-            'subagent-control',
             'session-turn-outcome',
         ]) {
             assert.equal(caps.has(absent), false, `不应宣告 ${absent}`);
@@ -273,6 +271,8 @@ test('Alma host 核心闭环：配对 → hello → follow → 审批/提问 →
             'session-stats',
             'session-todos',
             'log-report',
+            'subagent-tree',
+            'subagent-control',
         ]) {
             assert.equal(caps.has(present), true, `应宣告 ${present}`);
         }

@@ -250,7 +250,27 @@ export class SessionLog {
     applyMessageUpdated(message: AlmaMessageRow): void {
         this.#settlePreview(message);
         const projected = projectMessage(message);
-        if (projected.records.length === 0) return;
+        if (projected.records.length === 0) {
+            // 消息从「含主文本/工具」变成「只剩子代理内联 parts」：用空 assistant/message + surface_op replace
+            // 把旧的可见区间替换掉（客户端对空 content 不画气泡），避免旧的子工具行残留在时间线上。
+            const existing = this.#ranges.get(message.messageId);
+            if (existing !== undefined) {
+                const surfaceOp = { op: 'replace', startSeq: existing.start, endSeq: existing.end };
+                const emptyRecord: RawRecord = {
+                    type: 'event',
+                    event: { type: 'assistant/message', seq: 0, time: message.timestamp, data: { message: { content: [] } } },
+                };
+                const appended = this.#appendRecords([emptyRecord], surfaceOp);
+                if (appended.length > 0) {
+                    this.#ranges.set(message.messageId, {
+                        start: appended[0]!.event.seq,
+                        end: appended.at(-1)!.event.seq,
+                        fingerprint: 'empty-subagent-only',
+                    });
+                }
+            }
+            return;
+        }
         const fingerprint = fingerprintOf(projected.records);
         const existing = this.#ranges.get(message.messageId);
         if (existing !== undefined) {

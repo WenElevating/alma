@@ -406,7 +406,7 @@ test('ZCode ACP 桥：initialize → session/new → prompt → 权限/提问 �
     try {
         const init = (await client.request('initialize', { protocolVersion: 1, clientCapabilities: {} })) as Record<string, unknown>;
         assert.equal(init.protocolVersion, 1);
-        assert.deepEqual(init.agentCapabilities, { loadSession: true });
+        assert.deepEqual(init.agentCapabilities, { loadSession: true, _meta: { zcodeSubagents: true } });
 
         const created = (await client.request('session/new', { cwd: '/tmp/demo', mcpServers: [] })) as Record<string, unknown>;
         assert.equal(created.sessionId, 'zs-1');
@@ -996,7 +996,14 @@ test('ACP keeps a ZCode background subagent turn open through its continuation t
     const launch = updates.find(update => update.toolCallId === 'call_launch' && update.sessionUpdate === 'tool_call_update');
     assert.deepEqual(launch?._meta, { claudeCode: { toolResponse: { isAsync: true, status: 'async_launched' } } });
     const child = updates.find(update => update.toolCallId === 'tool_subagent_agent-1_call_c1');
-    assert.deepEqual(child?._meta, { claudeCode: { parentToolUseId: 'call_launch' } });
+    assert.deepEqual(child?._meta, {
+        claudeCode: { parentToolUseId: 'call_launch' },
+        zcodeSubagent: {
+            agentId: 'agent-1',
+            source: 'subagent',
+            background: true,
+        },
+    });
     const texts = updates.filter(update => update.sessionUpdate === 'agent_message_chunk').map(update => (update.content as { text: string }).text);
     assert.deepEqual(texts, ['先派了探索代理。', '\n\n最终计划如下。']);
 });

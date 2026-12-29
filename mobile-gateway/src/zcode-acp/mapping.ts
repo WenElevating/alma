@@ -334,9 +334,15 @@ export function questionOutcomeToZcode(response: unknown, isPlan: boolean): Reco
  * @param event - ZCode 事件。
  * @param seen - 已发送过 `tool_call` 的 callId 集合（原地更新）。
  * @param inputs - `toolInputFromEvent` 累积的工具参数；缺省只能用事件自带的 input。
+ * @param names - 已见过工具名的 callId 映射（原地更新）；progress/result 不带 toolName 时从这里取，避免退化成 `'Tool'`。
  * @returns ACP update；不是工具事件或缺少 callId 返回 null。
  */
-export function toolUpdateFromEvent(event: ZcodeEvent, seen: Set<string>, inputs?: ReadonlyMap<string, StreamedToolInput>): Record<string, unknown> | null {
+export function toolUpdateFromEvent(
+    event: ZcodeEvent,
+    seen: Set<string>,
+    inputs?: ReadonlyMap<string, StreamedToolInput>,
+    names?: Map<string, string>
+): Record<string, unknown> | null {
     const payload = obj(event.payload);
     const toolCallId = str(payload.toolCallId);
     if (toolCallId === '') return null;
@@ -348,7 +354,10 @@ export function toolUpdateFromEvent(event: ZcodeEvent, seen: Set<string>, inputs
     if (event.type !== 'tool.updated') return null;
     const kind = str(payload.kind);
     const streamed = inputs?.get(toolCallId);
-    const toolName = str(payload.toolName) || str(streamed?.toolName) || 'Tool';
+    const explicitName = str(payload.toolName) || str(streamed?.toolName);
+    const rememberedName = names?.get(toolCallId);
+    const toolName = explicitName || rememberedName || 'Tool';
+    if (explicitName !== '' && names !== undefined && names.size < 5000) names.set(toolCallId, explicitName);
     let text = '';
     let failed = false;
     let terminal = false;
@@ -383,10 +392,25 @@ export function toolUpdateFromEvent(event: ZcodeEvent, seen: Set<string>, inputs
     const parentToolCallId = str(payload.parentToolCallId);
     if (parentToolCallId !== '') claudeCode.parentToolUseId = parentToolCallId;
     const lowerName = toolName.toLowerCase();
-    if (kind === 'result' && (lowerName === 'agent' || lowerName === 'task') && /async agent launched/iu.test(text)) {
+    const rawResult = obj(payload.result);
+    const structuredAsync = rawResult.status === 'async_launched' || rawResult.isAsync === true;
+    if (
+        kind === 'result' &&
+        (lowerName === 'agent' || lowerName === 'task') &&
+        (/async agent launched/iu.test(text) || /resumed it in the background/iu.test(text) || structuredAsync)
+    ) {
         claudeCode.toolResponse = { isAsync: true, status: 'async_launched' };
     }
-    const meta = Object.keys(claudeCode).length === 0 ? {} : { _meta: { claudeCode } };
+    const meta: Record<string, unknown> = Object.keys(claudeCode).length === 0 ? {} : { _meta: { claudeCode } };
+    // ZCode 镜像子会话工具事件时附带的子代理身份（供后端精确归属，不靠工具名猜测）。
+    if (str(payload.agentId) !== '' || str(payload.childSessionId) !== '' || str(payload.source) === 'subagent') {
+        const info: Record<string, unknown> = {};
+        for (const key of ['agentId', 'agentType', 'childSessionId', 'childToolCallId', 'description', 'source']) {
+            if (str(payload[key]) !== '') info[key] = payload[key];
+        }
+        if (payload.background === true) info.background = true;
+        meta._meta = { ...obj(meta._meta), zcodeSubagent: info };
+    }
     if (!seen.has(toolCallId)) {
         seen.add(toolCallId);
         const input = streamed?.input ?? payload.input ?? payload.arguments ?? streamed?.raw ?? {};

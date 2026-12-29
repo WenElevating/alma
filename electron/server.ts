@@ -961,6 +961,9 @@ import * as conflictResolver from './conflictResolver';
 import { AGY_SUBAGENT_TASK_PREFIX } from './acp-agy-subagents';
 import { AcpAgentStartError, acpSessionManager, agentLaunch, convertMcpServersToACPFormat, type ACPSessionConfig, type ACPToolExecutionResult } from './acp-session-manager';
 import { SubagentTranscriptReader, readSubagentRun } from './acp-subagent-transcript';
+import { createDefaultSubagentService } from './subagents';
+import { subagentRunHandlers } from './subagents/httpHandlers';
+import type { SubagentService } from './subagents/subagentService';
 import { bunSandbox, type BunExecutionConfig } from './bunSandbox';
 import {
     estimateTotalContextTokens,
@@ -4669,6 +4672,26 @@ export class APIServer {
             lastDbWriteMs: number;
         }
     >();
+    private subagentRunsServiceInstance: SubagentService | null = null;
+
+    private get subagentRunsService(): SubagentService {
+        if (!this.subagentRunsServiceInstance) {
+            this.subagentRunsServiceInstance = createDefaultSubagentService({
+                hooks: {
+                    liveSnapshots: threadId => {
+                        const out: Array<{ taskId: string; parentToolCallId: string; parts: Array<Record<string, unknown>> }> = [];
+                        for (const acc of this.subagentAccumulators.values()) {
+                            if (acc.threadId !== threadId) continue;
+                            out.push({ taskId: acc.taskId, parentToolCallId: acc.parentToolCallId, parts: acc.message.parts as Array<Record<string, unknown>> });
+                        }
+                        return out;
+                    },
+                    isGenerating: threadId => this.activeGenerations.has(threadId),
+                },
+            });
+        }
+        return this.subagentRunsServiceInstance;
+    }
 
     /**
      * Drop leftover subagent accumulators for a thread whose generation ended.
@@ -6294,6 +6317,12 @@ export class APIServer {
         this.app.get('/api/threads/:threadId/messages', this.getMessages.bind(this));
         this.app.get('/api/threads/:threadId/subagent-messages', this.getSubagentMessages.bind(this));
         this.app.get('/api/threads/:threadId/subagents/live', this.getLiveSubagentSnapshots.bind(this));
+        // Unified subagent runs (ZCode / ACP / built-in Task) for mobile clients.
+        const subagentRunsHttp = subagentRunHandlers(this.subagentRunsService);
+        this.app.get('/api/threads/:threadId/subagent-runs', subagentRunsHttp.list);
+        this.app.get('/api/threads/:threadId/subagent-runs/:subagentId', subagentRunsHttp.detail);
+        this.app.post('/api/threads/:threadId/subagent-runs/:subagentId/prompt', subagentRunsHttp.prompt);
+        this.app.post('/api/threads/:threadId/subagent-runs/:subagentId/interrupt', subagentRunsHttp.interrupt);
         this.app.get('/api/threads/:threadId/agent-crew', this.getThreadAgentCrew.bind(this));
         this.app.get('/api/threads/:threadId/missions/:missionId/harness', this.getMissionHarnessTimeline.bind(this));
         this.app.get('/api/threads/:threadId/context-usage', this.getThreadContextUsage.bind(this));

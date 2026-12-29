@@ -41,6 +41,8 @@ import {
     parseSubagentsRequest,
     parseSubagentPromptRequest,
     parseSubagentInterruptRequest,
+    parseSubagentDetailRequest,
+    SUBAGENT_TREE_CAPABILITY,
     parseTeamTasksRequest,
     TEAM_CAPABILITY,
     SESSION_GOAL_CAPABILITY,
@@ -272,6 +274,15 @@ export const MOBILE_API: Readonly<Record<string, MobileApiEntry>> = {
     subagentPrompt: {
         access: 'device',
         handler: (app, rc, request, signal) => app.subagents.prompt(rc.device, parseSubagentPromptRequest(request), signal ?? rc.device.signal),
+    },
+    /** 子代理详情与过程记录（只读）：挂在 subagent-tree 能力位下。 */
+    subagentDetail: {
+        access: 'device',
+        handler: (app, rc, request, signal) => {
+            if (app.unavailableCapabilities?.includes(SUBAGENT_TREE_CAPABILITY) === true) return fail('UNSUPPORTED_PROTOCOL');
+            const req = parseSubagentDetailRequest(request);
+            return app.subagents.detail(rc.device, req.session_id, req.subagent_id, signal ?? rc.device.signal);
+        },
     },
     /** 停掉子会话当前这一轮；队列里的消息保留。 */
     subagentInterrupt: {

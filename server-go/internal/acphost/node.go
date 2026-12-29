@@ -34,6 +34,11 @@ var (
 //	commands {threadId, providerId, config, source}
 //	                           GET /api/acp/:providerId/commands' session part
 func (h *Host) ServeNode(w http.ResponseWriter, r *http.Request) {
+	var rawIn map[string]json.RawMessage
+	if err := json.NewDecoder(r.Body).Decode(&rawIn); err != nil {
+		httpx.JSON(w, r, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	var in struct {
 		Op         string                   `json:"op"`
 		ThreadID   string                   `json:"threadId"`
@@ -41,11 +46,38 @@ func (h *Host) ServeNode(w http.ResponseWriter, r *http.Request) {
 		Config     nodebridge.TurnACPConfig `json:"config"`
 		Source     string                   `json:"source"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		httpx.JSON(w, r, http.StatusBadRequest, map[string]any{"error": err.Error()})
-		return
+	if b, ok := rawIn["op"]; ok {
+		_ = json.Unmarshal(b, &in.Op)
+	}
+	if b, ok := rawIn["threadId"]; ok {
+		_ = json.Unmarshal(b, &in.ThreadID)
+	}
+	if b, ok := rawIn["providerId"]; ok {
+		_ = json.Unmarshal(b, &in.ProviderID)
+	}
+	if b, ok := rawIn["source"]; ok {
+		_ = json.Unmarshal(b, &in.Source)
+	}
+	if b, ok := rawIn["config"]; ok {
+		_ = json.Unmarshal(b, &in.Config)
 	}
 	switch in.Op {
+	case "ext":
+		var method string
+		_ = json.Unmarshal(rawIn["method"], &method)
+		var params *jsjson.Object
+		if b, ok := rawIn["params"]; ok {
+			_ = json.Unmarshal(b, &params)
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		res, found := h.mgr.LiveExtMethod(ctx, in.ThreadID, method, params)
+		cancel()
+		if !found {
+			httpx.JSON(w, r, http.StatusOK, map[string]any{"found": false})
+			return
+		}
+		httpx.JSON(w, r, http.StatusOK, map[string]any{"found": true, "result": res})
+		return
 	case "cleanup-thread":
 		h.mgr.CleanupThread(in.ThreadID)
 		h.forgetThread(in.ThreadID)

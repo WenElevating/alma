@@ -19,6 +19,7 @@ import { AlmaQuestionGateway } from './gateway/questions.ts';
 import { AlmaRuntime } from './gateway/runtime.ts';
 import { AlmaWorkspaces } from './gateway/workspaces.ts';
 import { AlmaSessionGateway } from './gateway/session.ts';
+import { AlmaSubagentGateway } from './gateway/subagents.ts';
 
 /** 构造 Alma 网关的选项。 */
 export interface AlmaGatewaysOptions {
@@ -117,6 +118,7 @@ export function createAlmaGateways(options: AlmaGatewaysOptions): AlmaGateways {
             approval: approvals,
             question: questions,
             compaction,
+            subagent: new AlmaSubagentGateway(runtime),
         },
         runtime,
         session,

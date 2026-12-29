@@ -1,5 +1,12 @@
 import { fail } from '../../protocol/src/index.ts';
-import type { AuthenticatedDeviceContext, CommandReceipt, SubagentInterruptCommand, SubagentPromptCommand, SubagentTree } from '../../protocol/src/index.ts';
+import type {
+    AuthenticatedDeviceContext,
+    CommandReceipt,
+    SubagentInterruptCommand,
+    SubagentPromptCommand,
+    SubagentRunDetail,
+    SubagentTree,
+} from '../../protocol/src/index.ts';
 import type { SubagentAuthorizer, SubagentCommands, SubagentGateway } from './ports.ts';
 
 /** 清单缓存窗口：连点入口、返回再进来都不必重新读宿主投影。 */
@@ -49,6 +56,13 @@ export class SubagentService {
         const tree = await this.#gateway.tree(rootSessionId, signal);
         this.#remember(rootSessionId, tree);
         return tree;
+    }
+
+    /** 读取子代理详情与过程记录；只读，沿用父会话 read.session 授权。 */
+    async detail(context: AuthenticatedDeviceContext, rootSessionId: string, subagentId: string, signal: AbortSignal): Promise<SubagentRunDetail> {
+        await this.#authorize.authorizeSession(context, rootSessionId, 'read.session');
+        if (this.#gateway.detail === undefined) return fail('UNSUPPORTED_OPERATION');
+        return this.#gateway.detail(rootSessionId, subagentId, signal);
     }
 
     /**

@@ -396,7 +396,22 @@ func (s *Service) subagentRun(w http.ResponseWriter, r *http.Request, _ []byte, 
 		getenv = func(string) string { return "" }
 	}
 	now := s.now()
-	run := s.Runs.Read(router.Param(r, "toolUseId"), since, s.Host.Home, getenv, now)
+	toolUseID := router.Param(r, "toolUseId")
+	run := s.Runs.Read(toolUseID, since, s.Host.Home, getenv, now)
+	if !run.Found {
+		home := s.Host.Home
+		if home == "" {
+			home = os.Getenv("USERPROFILE")
+			if home == "" {
+				home = os.Getenv("HOME")
+			}
+		}
+		if meta := findZcodeSubagentMeta(home, toolUseID, since); meta != nil {
+			if zrun, ok := readZcodeRun(home, meta); ok {
+				run = zrun
+			}
+		}
+	}
 	httpx.JSON(w, r, 200, run.Object())
 	return nil
 }

@@ -35,7 +35,5 @@ export const ALMA_UNAVAILABLE_CAPABILITIES: readonly string[] = [
     'session-timeline-v1',
     'session-team-mode',
     'session-goal',
-    'subagent-tree',
-    'subagent-control',
     'session-turn-outcome',
 ];

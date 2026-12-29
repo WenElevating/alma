@@ -8,6 +8,39 @@
 import { fail } from './error.ts';
 import { id, object, text } from './validation.ts';
 
+/** 子代理过程中的一个步骤。 */
+export interface SubagentStep {
+    id: string;
+    kind: 'reasoning' | 'text' | 'tool';
+    text?: string;
+    tool_call_id?: string;
+    name?: string;
+    category?: string;
+    detail?: string;
+    state?: 'running' | 'done' | 'failed';
+    output_text?: string;
+    truncated?: boolean;
+}
+
+/** 一个子代理的详情与过程记录（两端同构）。 */
+export interface SubagentRunDetail {
+    node: Record<string, unknown>;
+    prompt: string;
+    result: string;
+    error?: string;
+    steps: SubagentStep[];
+    truncated: boolean;
+    revision: number;
+    read_at: number;
+}
+
+export function parseSubagentDetailRequest(value: unknown): { session_id: string; subagent_id: string } {
+    const request = object(value);
+    const subagentId = text(request.subagent_id, 200);
+    if (subagentId.includes('/') || subagentId.includes('\\') || subagentId.includes('..')) return fail('INVALID_REQUEST');
+    return { session_id: id(request.session_id), subagent_id: subagentId };
+}
+
 /** 子级生命周期模式；`external` 没有本地会话，客户端必须当作叶子。 */
 export type SubagentMode = 'one-shot' | 'continuable' | 'external' | 'unknown';
 
@@ -47,6 +80,22 @@ export interface SubagentNode {
     /** 从根到这里的斜杠路径；任何一段没名字时省略。 */
     path?: string;
     unavailable?: SubagentUnavailable;
+    /** 父会话中发起该子代理的工具调用 id（关联主时间线的子代理卡片）。 */
+    tool_call_id?: string;
+    /** 该子代理是否允许用户直接发消息续聊（决定详情页是否显示输入框）。 */
+    can_prompt?: boolean;
+    /** 该子代理当前是否可被停止。 */
+    can_interrupt?: boolean;
+    /** 细粒度运行结局；老宿主未给时客户端按 running/settled 回退。 */
+    outcome?: 'running' | 'success' | 'failed' | 'cancelled' | 'lost';
+    /** 任务 prompt 摘要。 */
+    prompt_summary?: string;
+    /** 子代理结论摘要。 */
+    result_summary?: string;
+    /** 原始 agent 类型名（如 Explore）。 */
+    subagent_type?: string;
+    /** 子代理 agentId（ZCode 的 agent_<uuid>）。 */
+    agent_id?: string;
 }
 
 /** 一棵子智能体树：根会话 + 展平的节点（按父级 catalog 顺序的稳定前序）。 */

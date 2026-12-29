@@ -576,6 +576,14 @@ func TestThreads2ReadOnlyViews(t *testing.T) {
 		t.Fatalf("%d subagent messages", n)
 	}
 	c.get("/api/threads/ct-no-such-thread/subagent-messages").Want(200)
+	// route: GET /api/threads/:threadId/subagent-runs
+	c.get("/api/threads/ct-no-such-thread/subagent-runs").Want(404)
+	// route: GET /api/threads/:threadId/subagent-runs/:subagentId
+	c.get(base + "/subagent-runs/ct-missing").Want(404)
+	// route: POST /api/threads/:threadId/subagent-runs/:subagentId/prompt
+	c.post(base+"/subagent-runs/ct-missing/prompt", map[string]any{"text": "hi"}).Want(404)
+	// route: POST /api/threads/:threadId/subagent-runs/:subagentId/interrupt
+	c.post(base+"/subagent-runs/ct-missing/interrupt", nil).Want(404)
 	// route: GET /api/threads/:threadId/subagents/live
 	if n := len(c.get(base + "/subagents/live").Want(200).Arr()); n != 0 {
 		t.Fatalf("%d live subagents", n)

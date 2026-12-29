@@ -116,6 +116,8 @@ export interface AlmaPart {
     height: number;
     /** 子智能体归属工具调用 id。 */
     parentToolCallId: string;
+    /** ACP 异步后台子代理启动标记（可选，由 parsePart 归一）。 */
+    asyncAgentLaunched?: boolean;
 }
 
 /** Alma 一条消息行（`chat_messages` 行）。 */
@@ -418,6 +420,7 @@ export function parsePart(value: unknown): AlmaPart {
         width: num(part.width),
         height: num(part.height),
         parentToolCallId: str(part.parentToolCallId),
+        asyncAgentLaunched: part.asyncAgentLaunched === true,
     };
 }
 

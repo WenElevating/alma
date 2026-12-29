@@ -338,6 +338,25 @@ export function projectEvent(raw: RawRecord, sessionId: string, generation: stri
                 ...(name ? { category: toolCategory(name) } : {}),
                 ...(detail ? { detail } : {}),
             };
+            const sc = data.subagentCall;
+            if (sc !== null && typeof sc === 'object' && !Array.isArray(sc)) {
+                const s = sc as Record<string, unknown>;
+                const toolCallId = typeof s.toolCallId === 'string' && s.toolCallId.length <= 128 ? s.toolCallId : '';
+                if (toolCallId !== '') {
+                    const label = clampText(s.label, 200);
+                    const prompt = clampText(s.prompt, 2000);
+                    const agentType = typeof s.agentType === 'string' && s.agentType.length <= 64 ? s.agentType : null;
+                    const taskId = typeof s.taskId === 'string' && s.taskId.length <= 128 ? s.taskId : null;
+                    payload.subagent_call = {
+                        tool_call_id: toolCallId,
+                        ...(label ? { label } : {}),
+                        ...(prompt ? { prompt } : {}),
+                        ...(agentType ? { agent_type: agentType } : {}),
+                        async_launched: s.asyncLaunched === true,
+                        ...(taskId ? { task_id: taskId } : {}),
+                    };
+                }
+            }
             break;
         }
         // 计划模式状态：持久、只记日志的整值替换事件；最后一条即当前状态。

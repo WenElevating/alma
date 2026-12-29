@@ -1,4 +1,4 @@
-import type { SubagentTree } from '../../protocol/src/index.ts';
+import type { SubagentRunDetail, SubagentTree } from '../../protocol/src/index.ts';
 
 /**
  * 宿主侧子智能体的只读与控制端口。
@@ -14,6 +14,9 @@ export interface SubagentGateway {
      * 两者在手机上完全不同（隐藏角标 vs 显示 0）。
      */
     tree(rootSessionId: string, signal: AbortSignal): Promise<SubagentTree>;
+
+    /** 读取一个子代理的详情与过程记录（宿主支持时实现）。 */
+    detail?(rootSessionId: string, subagentId: string, signal: AbortSignal): Promise<SubagentRunDetail>;
 
     /** 给子会话补一句话；受理即返回，不等待这一轮结束。 */
     prompt(

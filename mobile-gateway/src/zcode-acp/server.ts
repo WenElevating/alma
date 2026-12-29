@@ -34,6 +34,7 @@ import {
 } from './mapping.ts';
 import { ZcodeAppServer, type ZcodeInteraction } from '../integrations/zcode/process.ts';
 import { parseEvent, parseModelSettings, parseSessionInfo, obj, str, type ZcodeModelSettings } from '../integrations/zcode/protocol.ts';
+import { ZcodeSubagentBridge } from './subagent-bridge.ts';
 
 /**
  * Alma refreshes its reasoning selector from each model change response.
@@ -101,6 +102,10 @@ export interface ZcodeAcpServerOptions {
     backgroundSettleMs?: number;
     /** 回合结束时查询 ZCode 会话快照（后台任务）的超时；失败按无后台任务处理。 */
     backgroundCheckTimeoutMs?: number;
+    /** 测试注入的子代理产物根目录（默认 `~/.zcode/cli/agents`）。 */
+    subagentAgentsRootDir?: string;
+    /** 测试注入的子代理文件读取器。 */
+    subagentFs?: ConstructorParameters<typeof ZcodeSubagentBridge>[0]['fs'];
     /** 诊断日志（stderr）。 */
     log?: (message: string) => void;
 }
@@ -130,6 +135,7 @@ interface AcpSession {
     interactions: AbortController;
     /** 底层 ZCode 会话 id；正常与外部 ACP id 相同，兼容异常兜底时可能不同。 */
     zcodeId: string;
+    cwd: string;
 }
 
 /** 进行中的 prompt 等待器。 */
@@ -142,6 +148,8 @@ interface PendingPrompt {
     seenTools: Set<string>;
     /** 本轮流式到达的工具参数；scheduled 事件会省略它，只能从这里取。 */
     toolInputs: Map<string, StreamedToolInput>;
+    /** 见过的工具名（progress/result 不带 toolName 时保持正确名称）。 */
+    toolNames: Map<string, string>;
     /** 当前回合是否已流式发送过正文；完成后不再重发整段回答。 */
     sentText: boolean;
     /** 当前回合已流式发送的正文，用于在完成事件只带最终回答时补齐尚未发过的尾部。 */
@@ -196,6 +204,7 @@ export class ZcodeAcpServer {
     #closing: Promise<void> | null = null;
     /** 是否已关闭。 */
     #closed = false;
+    readonly #subagents: ZcodeSubagentBridge;
 
     /**
      * 创建服务器（尚未开始读输入）。
@@ -209,6 +218,14 @@ export class ZcodeAcpServer {
             (message => {
                 process.stderr.write(`[zcode-acp] ${message}\n`);
             });
+        this.#subagents = new ZcodeSubagentBridge({
+            appServer: cwd => this.#ensureAppServer(cwd ?? this.#options.cwd),
+            resolveZcodeSessionId: sessionId => this.#sessions.get(sessionId)?.zcodeId ?? sessionId,
+            cwdForSession: sessionId => this.#sessions.get(sessionId)?.cwd,
+            isKnownSession: sessionId => this.#sessions.has(sessionId),
+            ...(options.subagentAgentsRootDir === undefined ? {} : { agentsRootDir: options.subagentAgentsRootDir }),
+            ...(options.subagentFs === undefined ? {} : { fs: options.subagentFs }),
+        });
     }
 
     /** 开始处理输入流。 */
@@ -262,7 +279,7 @@ export class ZcodeAcpServer {
             case 'initialize':
                 return {
                     protocolVersion: ACP_PROTOCOL_VERSION,
-                    agentCapabilities: { loadSession: true },
+                    agentCapabilities: { loadSession: true, _meta: { zcodeSubagents: true } },
                     authMethods: [],
                     serverInfo: { name: 'zcode-acp', version: '0.1.0' },
                 };
@@ -280,8 +297,13 @@ export class ZcodeAcpServer {
                 return await this.#setMode(params);
             case 'session/set_config_option':
                 return await this.#setConfigOption(params);
-            default:
+            default: {
+                if (method.startsWith('_alma/zcode/')) {
+                    const handled = await this.#subagents.handle(method, params);
+                    if (handled !== undefined) return handled;
+                }
                 throw new JsonRpcError(-32601, `Method not found: ${method}`);
+            }
         }
     }
 
@@ -352,6 +374,7 @@ export class ZcodeAcpServer {
             lastSeq: 0,
             interactions: new AbortController(),
             zcodeId: info.sessionId,
+            cwd,
         });
         const models = toAcpModels(modelSettings);
         return {
@@ -405,7 +428,7 @@ export class ZcodeAcpServer {
         }
         const settings = parseModelSettings(resumed);
         const info = parseSessionInfo(resumed.session);
-        this.#sessions.set(sessionId, { settings, lastSeq: 0, interactions: new AbortController(), zcodeId });
+        this.#sessions.set(sessionId, { settings, lastSeq: 0, interactions: new AbortController(), zcodeId, cwd });
         return { modes: toAcpModes(info?.mode), models: toAcpModels(settings), configOptions: configOptions(settings) };
     }
 
@@ -442,6 +465,7 @@ export class ZcodeAcpServer {
                 turnIndex: 0,
                 seenTools: new Set<string>(),
                 toolInputs: new Map<string, StreamedToolInput>(),
+                toolNames: new Map<string, string>(),
                 sentText: false,
                 streamedText: '',
                 turnTextStarted: false,
@@ -695,7 +719,7 @@ export class ZcodeAcpServer {
             return;
         }
         if (event.type === 'tool.updated' || event.type === 'permission.resolved') {
-            const update = toolUpdateFromEvent(event, pending.seenTools, pending.toolInputs);
+            const update = toolUpdateFromEvent(event, pending.seenTools, pending.toolInputs, pending.toolNames);
             if (update !== null) this.#notifyUpdate(sessionId, update);
             return;
         }

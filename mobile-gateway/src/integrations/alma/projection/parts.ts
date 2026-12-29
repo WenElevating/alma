@@ -25,6 +25,7 @@ const TOOL_NAMES: Record<string, string> = {
     WebSearch: 'web_search',
     WebFetch: 'web_fetch',
     Task: 'subagent',
+    Agent: 'subagent',
     AskUserQuestion: 'ask_user_question',
     request_user_input: 'ask_user_question',
     TodoWrite: 'todo_write',
@@ -79,6 +80,37 @@ function isToolPart(part: AlmaPart): boolean {
     return part.type === 'dynamic-tool' || part.type.startsWith('tool-');
 }
 
+/** 是否为发起子代理的工具调用（Agent / Task / subagent_type）。 */
+function isSubagentCallPart(part: AlmaPart): boolean {
+    const rawName = part.toolName || (part.type.startsWith('tool-') ? part.type.slice(5) : '');
+    if (rawName === 'Task' || rawName === 'Agent' || rawName === 'subagent') return true;
+    if (['Read', 'Write', 'Edit', 'Bash'].includes(rawName)) return false;
+    const input = (part.input && typeof part.input === 'object' ? (part.input as Record<string, unknown>) : {}) as Record<string, unknown>;
+    return typeof input.subagent_type === 'string' && input.subagent_type !== '' && input.prompt !== undefined && input.prompt !== null;
+}
+
+/** 子代理调用的安全摘要字段（白名单字段，不透传完整参数）。 */
+function subagentCallSummary(part: AlmaPart, callId: string): Record<string, unknown> {
+    const input = (part.input && typeof part.input === 'object' ? (part.input as Record<string, unknown>) : {}) as Record<string, unknown>;
+    const label = [input.description, input.title, input.prompt].map(v => (typeof v === 'string' ? v.trim().replace(/\s+/gu, ' ') : '')).find(Boolean);
+    const prompt = typeof input.prompt === 'string' ? input.prompt : '';
+    const agentType =
+        typeof input.subagent_type === 'string' && input.subagent_type !== '' ? input.subagent_type : typeof input.agent_id === 'string' ? input.agent_id : '';
+    const outText = toolResultText(part);
+    const asyncLaunch =
+        part.asyncAgentLaunched || (outText !== null && (/async agent launched/iu.test(outText) || /resumed it in the background/iu.test(outText)));
+    const outObj = part.output && typeof part.output === 'object' ? (part.output as Record<string, unknown>) : {};
+    const taskId = typeof outObj.taskId === 'string' ? outObj.taskId : typeof outObj.task_id === 'string' ? outObj.task_id : '';
+    return {
+        toolCallId: callId,
+        ...(label ? { label: label.slice(0, 200) } : {}),
+        ...(prompt ? { prompt: prompt.slice(0, 2000) } : {}),
+        ...(agentType ? { agentType: agentType.slice(0, 64) } : {}),
+        asyncLaunched: asyncLaunch,
+        ...(taskId ? { taskId: taskId.slice(0, 128) } : {}),
+    };
+}
+
 /**
  * 把工具输出归一为可投影文本。
  *
@@ -86,7 +118,9 @@ function isToolPart(part: AlmaPart): boolean {
  * @returns 结果文本；无结果时返回 null。
  */
 function toolResultText(part: AlmaPart): string | null {
-    if (part.errorText !== '') return part.errorText;
+    // ZCode ACP 偶发在 state==='output-available' 的 part 上残留 errorText：状态已成功时不拿残留 errorText 当失败。
+    const erroredState = part.state === 'output-error' || part.state === 'permission-denied';
+    if (part.errorText !== '' && (erroredState || part.output === null || part.output === undefined)) return part.errorText;
     if (part.output === null || part.output === undefined) return null;
     let text: string;
     if (typeof part.output === 'string') {
@@ -177,6 +211,8 @@ export function projectMessage(message: AlmaMessageRow): ProjectedMessage {
     };
 
     message.parts.forEach((part, index) => {
+        // ACP 子代理的内联 parts（带 part.parentToolCallId）归属于子代理卡片，不进主对话流。
+        if (part.parentToolCallId !== '') return;
         if (part.type === 'text' || part.type === 'reasoning') {
             if (part.text !== '') blocks.push({ type: part.type, text: part.text });
             return;
@@ -191,16 +227,12 @@ export function projectMessage(message: AlmaMessageRow): ProjectedMessage {
         } catch {
             argumentsText = '{}';
         }
-        records.push(
-            recordOf('tool/call', time, {
-                name,
-                callId,
-                arguments: argumentsText,
-            })
-        );
+        const data: Record<string, unknown> = { name, callId, arguments: argumentsText };
+        if (isSubagentCallPart(part)) data.subagentCall = subagentCallSummary(part, callId);
+        records.push(recordOf('tool/call', time, data));
         const resultText = toolResultText(part);
         if (hasToolResult(part, resultText)) {
-            const isError = part.state === 'output-error' || part.state === 'permission-denied' || part.errorText !== '';
+            const isError = part.state === 'output-error' || part.state === 'permission-denied' || (part.errorText !== '' && part.output === null);
             records.push(
                 recordOf('tool/result', time, {
                     message: {
