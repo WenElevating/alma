@@ -343,6 +343,7 @@ export function toolUpdateFromEvent(event: ZcodeEvent, seen: Set<string>, inputs
     let text = '';
     let failed = false;
     let terminal = false;
+    let progress = false;
     if (kind === 'result') {
         terminal = true;
         const result = obj(payload.result);
@@ -352,6 +353,11 @@ export function toolUpdateFromEvent(event: ZcodeEvent, seen: Set<string>, inputs
         terminal = true;
         failed = true;
         text = toolErrorText(obj(payload.error));
+    } else if (kind === 'progress') {
+        // 长命令跑在中途的进度：带出可见输出，并让桌面看到活动（Alma 的流空闲计时
+        // 靠事件重置，否则长时间的 Bash 会被当成“工具没有输出”掐断）。
+        progress = true;
+        text = toolProgressText(payload);
     } else if (kind === '') {
         // 旧形状：没有 kind，用 status / output 表示状态。
         const output = payload.output ?? payload.result;
@@ -372,6 +378,9 @@ export function toolUpdateFromEvent(event: ZcodeEvent, seen: Set<string>, inputs
             rawInput: input,
             ...(terminal && text !== '' ? { rawOutput: text } : {}),
         };
+    }
+    if (progress) {
+        return { sessionUpdate: 'tool_call_update', toolCallId, status: 'in_progress', ...toolContent(text) };
     }
     if (!terminal) return null;
     return {
@@ -430,6 +439,14 @@ export function toolInputFromEvent(event: ZcodeEvent, inputs: Map<string, Stream
 /** 工具结果文本的 ACP content 块；空文本不带 content。 */
 function toolContent(text: string): Record<string, unknown> {
     return text === '' ? {} : { content: [{ type: 'content', content: { type: 'text', text: text.length <= 8_000 ? text : `${text.slice(0, 8_000)}…` } }] };
+}
+
+/** 进度事件的可读文本：输出预览优先，没有时退回 stdout/stderr 尾部。 */
+function toolProgressText(payload: Record<string, unknown>): string {
+    const preview = obj(payload.outputPreview);
+    const text = str(preview.text) || str(preview.fullText);
+    if (text !== '') return text;
+    return [str(payload.stdoutTail), str(payload.stderrTail)].filter(part => part !== '').join('\n');
 }
 
 /**

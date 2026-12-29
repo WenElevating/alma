@@ -5287,6 +5287,11 @@ export class APIServer {
         acpSessionManager.onAgentPreview = (threadId, preview) => {
             this.broadcastThreadSync('agent_preview', { threadId, ...preview });
         };
+        // Any ACP session update (tool progress, plan, usage, …) proves the agent is alive:
+        // reset the turn's stream inactivity watchdog so a long tool isn't cut off as silent.
+        acpSessionManager.onSessionActivity = (threadId: string) => {
+            this.generationTimerResetRefs.get(threadId)?.current?.();
+        };
         acpSessionManager.setToolExecutionResultCallback((result: ACPToolExecutionResult) => {
             this.handleACPToolExecutionResult(result);
         });
@@ -34854,6 +34859,10 @@ ${memoryList}`;
     ) {
         const turn = adopted?.turn ?? (await this.prepareTurn(threadId, model, userMessage, opts));
         opts = turn.opts;
+        // Native ACP turns send the user's original input once (protectNativeInput refuses a
+        // replay), so the turn-level retry loop below must not re-run their model call: it
+        // would fail with "Native agent input unavailable" and hide the original error.
+        const nativeAcpTurn = agentMode(databaseService.getThreadById(threadId)?.metadata) === 'native';
         const { perf: turnPerf, perfPhase: _perfPhase, refreshMessagesForRetry } = turn;
         let pendingAdopted = adopted;
         let lastAttempt: TurnAttempt | undefined;
@@ -34965,8 +34974,9 @@ ${memoryList}`;
                     if (error instanceof Error && error.message === 'LLM_EMPTY_STREAM') {
                         emptyStreamRetryCount++;
                         console.log(`[RETRY] LLM returned empty stream, retry attempt ${emptyStreamRetryCount}/${MAX_EMPTY_STREAM_RETRIES}`);
-                        if (emptyStreamRetryCount >= MAX_EMPTY_STREAM_RETRIES) {
-                            console.error(`[RETRY] Max retries (${MAX_EMPTY_STREAM_RETRIES}) exceeded for empty stream`);
+                        if (nativeAcpTurn || emptyStreamRetryCount >= MAX_EMPTY_STREAM_RETRIES) {
+                            if (nativeAcpTurn) console.log('[RETRY] Native ACP turn is not retried (its input is sent once); reporting the empty response');
+                            else console.error(`[RETRY] Max retries (${MAX_EMPTY_STREAM_RETRIES}) exceeded for empty stream`);
                             // Clean up
                             this.activeGenerations.delete(threadId);
                             this.generationTimerResetRefs.delete(threadId);
@@ -35024,11 +35034,17 @@ ${memoryList}`;
                         const isTimeout = error.message === 'STREAM_INACTIVITY_TIMEOUT';
                         const errorType = isTimeout ? 'stream inactivity timeout' : `retryable error (${error.message.slice(0, 80)})`;
                         const attemptProgressed = lastAttempt?.hadFinishedToolStep === true;
-                        if (!canRetry) {
+                        if (!canRetry || nativeAcpTurn) {
                             console.log(
                                 `[RETRY] ${errorType}, retry attempt ${retryBudget.attempt}/${GENERATION_RETRY_MAX} (${retryBudget.failures} failure(s) this turn)${this.formatRetryDiag(error, attemptProgressed, false)}`
                             );
-                            console.error(`[RETRY] Retries exhausted (${retryBudget.attempt} in a row, ${retryBudget.failures} this turn) for ${errorType}`);
+                            if (nativeAcpTurn) {
+                                console.log(`[RETRY] Native ACP turn is not retried (its input is sent once); reporting the original error`);
+                            } else {
+                                console.error(
+                                    `[RETRY] Retries exhausted (${retryBudget.attempt} in a row, ${retryBudget.failures} this turn) for ${errorType}`
+                                );
+                            }
                             this.activeGenerations.delete(threadId);
                             this.generationTimerResetRefs.delete(threadId);
                             this.acpPermissionDeniedThreads.delete(threadId);
@@ -35043,7 +35059,9 @@ ${memoryList}`;
                                 threadId,
                                 model,
                                 error: isTimeout
-                                    ? `Stream timed out after ${retryBudget.attempt} attempts: ${describeStreamTimeout(error)}. ${streamTimeoutAdvice(error)}`
+                                    ? nativeAcpTurn
+                                        ? `Stream timed out: ${describeStreamTimeout(error)}. ${streamTimeoutAdvice(error)}`
+                                        : `Stream timed out after ${retryBudget.attempt} attempts: ${describeStreamTimeout(error)}. ${streamTimeoutAdvice(error)}`
                                     : `Generation failed after ${retryBudget.attempt} retries: ${error.message}`,
                                 // The status and, for a rate/usage limit, when it lifts; a
                                 // timeout keeps its own advice instead.

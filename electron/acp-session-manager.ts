@@ -477,6 +477,12 @@ class ACPSessionManager {
     // Callback for the agent's own compaction status (shown with Alma's indicator)
     private compactionStatusCallback: ACPCompactionStatusCallback | null = null;
     onAgentPreview?: (threadId: string, preview: NonNullable<ReturnType<typeof agentPreview>>) => void;
+    /**
+     * Called for every `session/update` notification from an agent. An agent that keeps
+     * sending updates — including `tool_call_update` progress for a long tool — is alive:
+     * the server resets the turn's stream inactivity watchdog on it.
+     */
+    onSessionActivity?: (threadId: string) => void;
     private reapTimer: ReturnType<typeof setInterval> | null = null;
     private settingsSource: (() => unknown) | null = null;
     private secretsSource: AcpSecretsSource | null = null;
@@ -583,6 +589,15 @@ class ACPSessionManager {
                 const agyFolder = isAgyCommand(session.config.agent?.command ?? session.config.command) ? new AgySubagentFolder() : null;
                 session.agyFolder = agyFolder ?? undefined;
                 client.sessionUpdate = (params: ACPSessionUpdateNotification) => {
+                    // Every notification proves the agent is still working. Long tools (a
+                    // build running for minutes inside the agent) emit progress only as
+                    // session updates, not as model stream chunks, so the watchdog has to
+                    // hear about them here — a bare progress tick counts.
+                    try {
+                        this.onSessionActivity?.(session.config.requestThreadId || session.threadId);
+                    } catch {
+                        /* activity reporting must never break the notification flow */
+                    }
                     // The agent's own compaction arrives as assistant text ("Compacting...",
                     // "Compacting completed."). Show it with Alma's compacting indicator and
                     // keep it out of the reply, which already sits under a compaction card;

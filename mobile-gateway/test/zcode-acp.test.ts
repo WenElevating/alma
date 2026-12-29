@@ -541,6 +541,14 @@ test('ACP carries streamed tool input and readable results for real ZCode tool e
     push('tool.updated', { toolCallId: 'c1', toolName: 'Bash', kind: 'scheduled', inputOmitted: true, inputRef: 'model_stream', inputByteLength: 40 });
     push('tool.updated', { toolCallId: 'c1', kind: 'started', startedAt: 1 });
     push('tool.updated', { toolCallId: 'c1', kind: 'progress', elapsedMs: 5, stdoutTail: 'On branch main' });
+    // 没有输出的进度也发一条 in_progress update：桌面靠事件判活，不能把长命令当成无声。
+    push('tool.updated', {
+        toolCallId: 'c1',
+        kind: 'progress',
+        elapsedMs: 10,
+        outputPreview: { text: 'nothing to commit', totalLines: 1, totalBytes: 17, linesEstimated: false },
+    });
+    push('tool.updated', { toolCallId: 'c1', kind: 'progress', elapsedMs: 12 });
     push('tool.updated', {
         toolCallId: 'c1',
         kind: 'result',
@@ -563,7 +571,7 @@ test('ACP carries streamed tool input and readable results for real ZCode tool e
     push('tool.updated', { toolCallId: 'c4', toolName: 'Read', kind: 'result', result: { success: true, content: 'file body' }, duration: 1 });
     push('turn.completed', { response: '完成', resultType: 'success' });
     assert.deepEqual(await turn, { stopReason: 'end_turn' });
-    await eventually(() => (toolUpdates().length >= 7 ? true : null));
+    await eventually(() => (toolUpdates().length >= 10 ? true : null));
     assert.deepEqual(toolUpdates(), [
         {
             sessionUpdate: 'tool_call',
@@ -573,6 +581,19 @@ test('ACP carries streamed tool input and readable results for real ZCode tool e
             status: 'in_progress',
             rawInput: { command: 'git status', cwd: '/tmp/demo' },
         },
+        {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'c1',
+            status: 'in_progress',
+            content: [{ type: 'content', content: { type: 'text', text: 'On branch main' } }],
+        },
+        {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'c1',
+            status: 'in_progress',
+            content: [{ type: 'content', content: { type: 'text', text: 'nothing to commit' } }],
+        },
+        { sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'in_progress' },
         {
             sessionUpdate: 'tool_call_update',
             toolCallId: 'c1',
