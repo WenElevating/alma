@@ -298,11 +298,12 @@ export function permissionOutcomeToZcode(response: unknown): Record<string, unkn
 export function questionOutcomeToZcode(response: unknown, isPlan: boolean): Record<string, unknown> {
     const result = obj(response);
     const outcome = obj(result.outcome);
-    const selected = str(outcome.outcome) === 'selected' ? str(outcome.optionId) : '';
+    const outcomeKind = str(outcome.outcome);
+    if (outcomeKind === 'cancelled') return { action: 'cancel' };
+    const selected = outcomeKind === 'selected' ? str(outcome.optionId) : '';
     const allowed = selected === 'allow_once' || selected === 'allow_always';
     if (!allowed) return { action: 'decline' };
-    if (isPlan) return { action: 'accept', content: { answer: 'approve' } };
-    const meta = obj(result.outcome && typeof result.outcome === 'object' ? (result.outcome as Record<string, unknown>)._meta : undefined);
+    const meta = obj(outcome._meta);
     const answersRaw = obj(obj(obj(meta.claudeCode).askUserQuestion).answers);
     const answers: Record<string, string> = {};
     for (const [key, value] of Object.entries(answersRaw)) {
@@ -311,6 +312,14 @@ export function questionOutcomeToZcode(response: unknown, isPlan: boolean): Reco
             const joined = value.filter((item): item is string => typeof item === 'string' && item !== '').join(', ');
             if (joined !== '') answers[key] = joined;
         }
+    }
+    // Alma 的 decline / timeout / no-window 会返回 selected allow 但不带答案。ZCode 的
+    // AskUserQuestion 要求非空 answers，accept 空对象会变成工具错误并诱发重问；改回 decline。
+    if (Object.keys(answers).length === 0) return { action: 'decline' };
+    if (isPlan) {
+        const answer = Object.values(answers)[0]?.trim() ?? '';
+        if (answer === '') return { action: 'decline' };
+        return { action: 'accept', content: { answer: answer.toLowerCase() === 'approve' ? 'approve' : answer } };
     }
     return { action: 'accept', content: { answers } };
 }

@@ -7,8 +7,14 @@
 /** 服务端反向请求里需要应答的两类；其余反向请求交注册的处理者（interaction/*）。 */
 export const AUTO_ANSWER_METHODS = new Set(['session/requestRuntimePreferences']);
 
-/** runtime preferences 的应答：原生搜索增强保持关闭（适配器不需要它）。 */
-export const RUNTIME_PREFERENCES = { nativeSearchEnhancementsEnabled: false } as const;
+/**
+ * runtime preferences 的应答：原生搜索增强保持关闭；提问也不让 ZCode 到点自动解析成空答案
+ * （否则它会在真人作答前用空 answers 结束 AskUserQuestion，手机上的卡片却还挂着）。
+ */
+export const RUNTIME_PREFERENCES = {
+    nativeSearchEnhancementsEnabled: false,
+    askUserQuestionAutoResolutionEnabled: false,
+} as const;
 
 /** 会话条目（session/list 与 session/create 的响应里都有）。 */
 export interface ZcodeSessionInfo {

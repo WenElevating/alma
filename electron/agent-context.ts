@@ -170,6 +170,20 @@ export function runNativeTurn<T>(thread: string, input: Parameters<typeof native
     return currentInput.run({ thread, prompt: nativeTurn(input), sent: false }, run);
 }
 
+/**
+ * A mid-turn steering message becomes the next native input of the same turn.
+ *
+ * One input is still sent once: resetting `sent` only happens for a new user
+ * steering message, so automatic retries without new input remain refused.
+ */
+export function steerNativeTurn(thread: string, input: Parameters<typeof nativeTurn>[0]): boolean {
+    const current = currentInput.getStore();
+    if (!current || current.thread !== thread) return false;
+    current.prompt = nativeTurn(input);
+    current.sent = false;
+    return true;
+}
+
 /** Final SDK boundary. Never substitute a summary, reminder or previous history on a fresh session. */
 export function protectNativeInput(raw: unknown, thread: string) {
     const model = raw as { doStream: (args: Record<string, unknown>) => Promise<unknown>; doGenerate: () => Promise<unknown> };

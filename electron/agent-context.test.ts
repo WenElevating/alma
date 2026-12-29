@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
     protectNativeInput,
     runNativeTurn,
+    steerNativeTurn,
     agentMode,
     installAgentSession,
     nativeTurn,
@@ -61,6 +62,25 @@ describe('managed ACP session', () => {
             await expect(model.doStream({})).rejects.toThrow();
         });
         expect(received).toHaveBeenCalledExactlyOnceWith({ prompt: nativeTurn(input), tools: undefined, toolChoice: undefined });
+        await expect(model.doStream({})).rejects.toThrow();
+    });
+    it('a steering message replaces the native input once and keeps retries fenced', async () => {
+        const received = vi.fn(async (args: unknown) => args);
+        const model = { doStream: received };
+        protectNativeInput(model, 'a');
+        const first = { role: 'user', parts: [{ type: 'text', text: 'first' }] };
+        const steer = { role: 'user', parts: [{ type: 'text', text: 'actually use dsh-mobile' }] };
+        expect(steerNativeTurn('a', steer)).toBe(false);
+        await runNativeTurn('a', first, async () => {
+            await model.doStream({ prompt: [] });
+            expect(steerNativeTurn('other', steer)).toBe(false);
+            expect(steerNativeTurn('a', steer)).toBe(true);
+            await model.doStream({ prompt: [] });
+            await expect(model.doStream({})).rejects.toThrow('Native agent input unavailable');
+        });
+        expect(received).toHaveBeenNthCalledWith(1, { prompt: nativeTurn(first), tools: undefined, toolChoice: undefined });
+        expect(received).toHaveBeenNthCalledWith(2, { prompt: nativeTurn(steer), tools: undefined, toolChoice: undefined });
+        expect(received).toHaveBeenCalledTimes(2);
         await expect(model.doStream({})).rejects.toThrow();
     });
     it('resumes the exact agent session and refuses an unavailable resume', async () => {

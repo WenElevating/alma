@@ -23,6 +23,7 @@ function bridge(t: test.TestContext) {
         requestTimeoutMs: 80,
         promptTimeoutMs: 160,
         interactionTimeoutMs: 80,
+        cancelSettleTimeoutMs: 30,
     });
     server.start();
     t.after(() => server.close());
@@ -75,21 +76,132 @@ test('ACP fails the pending turn immediately on exit and does not require a send
     await assert.rejects(client.request('session/prompt', prompt), /Unknown session/);
 });
 
-test('ACP cancellation is bounded and a failed stop cannot confirm cancellation', async t => {
+test('ACP cancel waits for the ZCode terminal event, falls back on stop timeout, and keeps the session', async t => {
     const { host, client } = bridge(t);
     await client.request('session/new', {});
-    delete host.defaultResponses['session/send'];
     host.defaultResponses['session/stop'] = {};
-    const active = client.request('session/prompt', prompt);
-    const send = await host.waitFor(f => f.method === 'session/send');
+
+    // 取消请求已返回，但 ZCode 回合还没到终态：ACP prompt 仍悬着，避免下一条 prompt 撞 -32010。
+    const first = client.request('session/prompt', prompt);
+    await host.waitFor(f => f.method === 'session/send');
+    let firstSettled = false;
+    void first.then(() => {
+        firstSettled = true;
+    });
     client.notify('session/cancel', { sessionId: 'new-1' });
-    assert.deepEqual(await active, { stopReason: 'cancelled' });
+    await host.waitFor(f => f.method === 'session/stop');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(firstSettled, false, 'cancel must wait for the terminal event');
+    host.push('session/event', { seq: 1, sessionId: 'new-1', turnId: 't1', type: 'turn.completed', payload: { resultType: 'cancelled' } });
+    assert.deepEqual(await first, { stopReason: 'cancelled' });
+
+    // session/stop 超时：不删会话；兜底兑现 cancelled，之后新 prompt 仍可发送。
     delete host.defaultResponses['session/stop'];
-    host.defaultResponses['session/send'] = {};
-    const second = client.request('session/prompt', prompt);
-    host.respondError(send.id!, 'late', 'late send failure');
+    const second = client.request('session/prompt', { sessionId: 'new-1', prompt: [{ type: 'text', text: 'second' }] });
+    await host.waitFor(f => f.method === 'session/send' && f.params!.content === 'second');
     client.notify('session/cancel', { sessionId: 'new-1' });
-    await assert.rejects(second, /session\/stop.*timed out/);
+    assert.deepEqual(await second, { stopReason: 'cancelled' });
+    const third = client.request('session/prompt', { sessionId: 'new-1', prompt: [{ type: 'text', text: 'third' }] });
+    await host.waitFor(f => f.method === 'session/send' && f.params!.content === 'third');
+    host.push('session/event', { seq: 2, sessionId: 'new-1', turnId: 't2', type: 'turn.completed', payload: { response: 'ok' } });
+    assert.deepEqual(await third, { stopReason: 'end_turn' });
+});
+
+test('ACP retries a follow-up prompt while ZCode is still clearing the cancelled turn', async t => {
+    const { host, client } = bridge(t);
+    delete host.defaultResponses['session/send'];
+    await client.request('session/new', {});
+    let busyFrames = 0;
+    host.responder = frame => {
+        if (frame.method === 'session/send' && frame.params?.content === 'steer') {
+            if (busyFrames < 2) {
+                busyFrames += 1;
+                host.respondError(frame.id!, '-32010', 'A prompt is already running for this session');
+                return undefined;
+            }
+            return {};
+        }
+        return undefined;
+    };
+    const promptResult = client.request('session/prompt', { sessionId: 'new-1', prompt: [{ type: 'text', text: 'steer' }] });
+    await host.waitFor(f => f.method === 'session/send' && f.params!.content === 'steer');
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(busyFrames, 2, 'retries on -32010');
+    assert.ok(host.received.filter(f => f.method === 'session/send' && f.params?.content === 'steer').length >= 3);
+    host.push('session/event', { seq: 1, sessionId: 'new-1', turnId: 't1', type: 'turn.completed', payload: { response: 'done' } });
+    assert.deepEqual(await promptResult, { stopReason: 'end_turn' });
+});
+
+test('ACP deduplicates reannounced questions, caches the answer, and maps skip/cancel safely', async t => {
+    const { host, client } = bridge(t);
+    delete host.defaultResponses['session/send'];
+    host.responder = frame => (frame.method === 'session/send' ? {} : undefined);
+    await client.request('session/new', {});
+    const question = {
+        sessionId: 'new-1',
+        requestId: 'q-dedupe',
+        toolCallId: 'call-1',
+        toolName: 'AskUserQuestion',
+        questions: [{ question: '选哪个？', header: '选择', options: [{ label: 'A' }, { label: 'B' }], multiSelect: false }],
+        schema: { interaction: 'question' },
+    };
+    host.serverRequest('interaction/requestUserInput', question);
+    const firstRequest = await eventually(() => client.requests.find(item => item.method === 'session/request_permission') ?? null);
+    // ZCode 每秒重发同一 requestId，只换 JSON-RPC server id。
+    host.serverRequest('interaction/requestUserInput', question);
+    host.serverRequest('interaction/requestUserInput', question);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(client.requests.filter(item => item.method === 'session/request_permission').length, 1, 'reannouncement must not create another card');
+    client.respond(firstRequest.id, {
+        outcome: { outcome: 'selected', optionId: 'allow_once', _meta: { claudeCode: { askUserQuestion: { answers: { '选哪个？': 'B' } } } } },
+    });
+    const responses = () => host.received.filter(frame => frame.id?.startsWith('server-') && frame.result !== undefined);
+    await eventually(() => (responses().length >= 3 ? true : null));
+    for (const response of responses().slice(0, 3)) {
+        assert.deepEqual(response.result, { action: 'accept', content: { answers: { '选哪个？': 'B' } } });
+    }
+    // 迟到重发直接回放缓存结果，不再向 ACP 发请求。
+    host.serverRequest('interaction/requestUserInput', question);
+    await eventually(() => (responses().length >= 4 ? true : null));
+    assert.deepEqual(responses().at(-1)!.result, { action: 'accept', content: { answers: { '选哪个？': 'B' } } });
+    assert.equal(client.requests.filter(item => item.method === 'session/request_permission').length, 1);
+
+    // selected allow 但没有答案（Alma 的 skip/decline/timeout）：必须是 decline，不能 accept 空答案。
+    const skippedParams = { ...question, requestId: 'q-skip', toolCallId: 'call-2' };
+    host.serverRequest('interaction/requestUserInput', skippedParams);
+    const skippedRequest = await eventually(
+        () => client.requests.find(item => item.id !== firstRequest.id && item.method === 'session/request_permission') ?? null
+    );
+    client.respond(skippedRequest.id, { outcome: { outcome: 'selected', optionId: 'allow_once' } });
+    await eventually(() => {
+        const match = host.received.find(frame => JSON.stringify(frame.result ?? {}) === '{"action":"decline"}');
+        return match ?? null;
+    });
+
+    // ACP cancelled → ZCode cancel。
+    const cancelledParams = { ...question, requestId: 'q-cancel', toolCallId: 'call-3' };
+    host.serverRequest('interaction/requestUserInput', cancelledParams);
+    const cancelledRequest = await eventually(
+        () => client.requests.find(item => item.id !== firstRequest.id && item.id !== skippedRequest.id && item.method === 'session/request_permission') ?? null
+    );
+    client.respond(cancelledRequest.id, { outcome: { outcome: 'cancelled' } });
+    await eventually(() => host.received.find(frame => JSON.stringify(frame.result ?? {}) === '{"action":"cancel"}') ?? null);
+});
+
+test('ACP runtime preferences explicitly keep ZCode question auto-resolution off', async t => {
+    const { host, client } = bridge(t);
+    await client.request('session/new', {});
+    host.serverRequest('session/requestRuntimePreferences', { sessionId: 'new-1' });
+    const response = await eventually(
+        () =>
+            host.received.find(
+                frame =>
+                    frame.result !== undefined &&
+                    typeof frame.result === 'object' &&
+                    (frame.result as Record<string, unknown>).askUserQuestionAutoResolutionEnabled !== undefined
+            ) ?? null
+    );
+    assert.deepEqual(response.result, { nativeSearchEnhancementsEnabled: false, askUserQuestionAutoResolutionEnabled: false });
 });
 
 test('ACP load restores model options and distinguishes failed results and replayed events', async t => {
@@ -283,6 +395,7 @@ test('ZCode ACP 桥：initialize → session/new → prompt → 权限/提问 �
         output: client.output,
         spawnImpl: fakeSpawnFactory(host) as never,
         log: () => {},
+        cancelSettleTimeoutMs: 50,
     });
     server.start();
     try {

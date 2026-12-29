@@ -385,7 +385,7 @@ import {
 import { isCodexAcpCommand, readCodexCatalog, withCodexCatalog } from './codex-model-catalog';
 import { acpMappedModelIds, resolveAcpProxyModel } from './acp-proxy-model';
 import { acpReplayBudgetBytes, acpReplayBudgetTokens, boundAcpReplayMessages } from './acp-replay-budget';
-import { agentMode, runNativeTurn, setPermission, permissionState, restoreAgentPermission, type AgentBinding } from './agent-context';
+import { agentMode, runNativeTurn, steerNativeTurn, setPermission, permissionState, restoreAgentPermission, type AgentBinding } from './agent-context';
 import { DshDefaults, selectDshDefault } from './dsh-defaults';
 import { findThoughtLevelConfigOption, resolveAcpEffortValue } from './acp-session-model';
 import { extractTrailingAcpNotices, setAcpPendingNotices } from './acp-system-prompt';
@@ -34270,6 +34270,17 @@ ${memoryList}`;
                         : (await withTimeout(turnResponseMessages(result), USAGE_METRICS_TIMEOUT_MS))?.messages;
                     if (responseMsgs) {
                         const steers = this.pendingSteeringMessages.get(threadId) ?? [];
+                        // Native ACP sends one original input per turn and refuses a replay.
+                        // Steering is a new user input: reset the guard to the steered parts
+                        // before continuing. Build it first so a failure leaves the queue intact
+                        // for the end-of-turn follow-up.
+                        if (nativeAcpTurn) {
+                            const steerInput = await this.resolveNativeTurnInput({
+                                role: 'user',
+                                parts: steers.flatMap(steer => steer.parts),
+                            });
+                            if (!steerInput || !steerNativeTurn(threadId, steerInput)) throw new Error('Native steer input unavailable');
+                        }
                         this.pendingSteeringMessages.delete(threadId);
                         const steerModelMessages = await this.steeringModelMessages(threadId, steers, prepared);
                         // Also extend the base UIMessage snapshot: an outer retryable-error

@@ -91,9 +91,32 @@ export interface ZcodeAcpServerOptions {
     requestTimeoutMs?: number;
     /** 本轮无事件的最长等待；每次收到事件都会重新计时（长回合只要还在活动就不会被截断）。 */
     promptTimeoutMs?: number;
+    /** 权限等普通反向交互的最长等待（默认 5 分钟）。 */
     interactionTimeoutMs?: number;
+    /** 提问交互的最长等待；必须长于 Alma 的提问等待（10 分钟），避免桥先 decline 而卡片还挂着。 */
+    questionTimeoutMs?: number;
+    /** 取消后等待 ZCode 终态事件的兜底时长（默认 5 秒）。 */
+    cancelSettleTimeoutMs?: number;
     /** 诊断日志（stderr）。 */
     log?: (message: string) => void;
+}
+
+/** ZCode session/send 撞上刚取消还未结束的回合时的短退避（最多约 0.8s）。 */
+const PROMPT_SEND_RETRY_DELAYS_MS = [25, 50, 100, 200, 400] as const;
+
+function isActivePromptError(error: unknown): boolean {
+    const e = error as { code?: unknown; message?: unknown } | null;
+    if (Number(e?.code) === -32010 || String(e?.code) === '-32010') return true;
+    const message = typeof e?.message === 'string' ? e.message : String(error ?? '');
+    return /already running|active prompt/i.test(message);
+}
+
+/** 反向交互的稳定键：ZCode 重发换的是 JSON-RPC server id，requestId/toolCallId 不变。 */
+function interactionKey(method: string, params: Record<string, unknown>): string | null {
+    const session = str(params.sessionId);
+    const id = str(params.requestId) || str(params.toolCallId);
+    if (session === '' || id === '') return null;
+    return `${method}|${session}|${id}`;
 }
 
 /** 一条已打开的 ACP 会话。 */
@@ -117,6 +140,8 @@ interface PendingPrompt {
     streamedText: string;
     /** 空闲计时器：每收到一个事件就重新计时，长时间有进展的回合不会被截断。 */
     timer?: NodeJS.Timeout;
+    /** 取消后等待 ZCode 终态事件的兜底计时。 */
+    cancelSettleTimer?: NodeJS.Timeout;
     cancelling: boolean;
     /** 超时后让 ZCode 停下本轮（尽力而为）。 */
     stop: () => void;
@@ -144,6 +169,11 @@ export class ZcodeAcpServer {
     readonly #sessions = new Map<string, AcpSession>();
     /** 每个会话进行中的 prompt。 */
     readonly #pendingPrompts = new Map<string, PendingPrompt>();
+    /** 进行中的反向交互：同一 requestId 的 ZCode 重发共用一次 ACP 请求。 */
+    readonly #inflightInteractions = new Map<string, Promise<Record<string, unknown>>>();
+    /** 刚结束的交互结果短缓存：迟到的重发直接回放同一结果，避免再弹一张卡。 */
+    readonly #interactionResults = new Map<string, { response: Record<string, unknown>; at: number }>();
+    static readonly interactionResultTtlMs = 60_000;
     #startingServer: ZcodeAppServer | null = null;
     #closing: Promise<void> | null = null;
     /** 是否已关闭。 */
@@ -196,6 +226,8 @@ export class ZcodeAcpServer {
     #forgetSessions(message: string): void {
         for (const session of this.#sessions.values()) session.interactions.abort();
         this.#sessions.clear();
+        this.#inflightInteractions.clear();
+        this.#interactionResults.clear();
         for (const id of this.#pendingPrompts.keys()) this.#rejectPrompt(id, new JsonRpcError(-32603, message));
     }
 
@@ -251,14 +283,26 @@ export class ZcodeAcpServer {
         const pending = this.#pendingPrompts.get(sessionId);
         if (!server || !session || !pending || pending.cancelling) return;
         pending.cancelling = true;
+        this.#armCancelSettle(sessionId, pending);
         try {
             await server.request('session/stop', { sessionId: session.zcodeId });
-            if (pending === this.#pendingPrompts.get(sessionId)) this.#resolvePrompt(sessionId, { stopReason: 'cancelled' });
         } catch (error) {
-            if (pending === this.#pendingPrompts.get(sessionId)) {
-                this.#rejectPrompt(sessionId, error instanceof Error ? error : new Error('session/stop failed'), true);
-            }
+            // ZCode 的 session/stop 偶尔会超时/报错；不要因取消失败删掉可用会话。
+            // cancelSettle 兜底会兑现 cancelled，之后的新 prompt 仍可用（并带 -32010 重试）。
+            this.#log(`session/stop failed: ${error instanceof Error ? error.message : 'unknown'}`);
         }
+    }
+
+    /** 取消时等 ZCode 自己到达终态再兑现 ACP cancelled；超时用兜底，避免永挂。 */
+    #armCancelSettle(sessionId: string, pending: PendingPrompt): void {
+        if (pending.cancelSettleTimer !== undefined) return;
+        pending.cancelSettleTimer = setTimeout(() => {
+            pending.cancelSettleTimer = undefined;
+            if (this.#pendingPrompts.get(sessionId) === pending) {
+                this.#resolvePrompt(sessionId, { stopReason: 'cancelled' });
+            }
+        }, this.#options.cancelSettleTimeoutMs ?? 5_000);
+        pending.cancelSettleTimer.unref?.();
     }
 
     /**
@@ -379,18 +423,42 @@ export class ZcodeAcpServer {
             };
             this.#pendingPrompts.set(sessionId, pending);
             this.#armPromptTimeout(sessionId, pending);
-            void server
-                .request('session/send', {
-                    sessionId: zcodeId,
-                    content: text,
-                    ...(attachments.length === 0 ? {} : { attachments }),
-                })
-                .catch(error => {
-                    if (this.#pendingPrompts.get(sessionId) === pending && !pending.cancelling) {
-                        this.#rejectPrompt(sessionId, error instanceof Error ? error : new Error('session/send failed'), true);
-                    }
-                });
+            void this.#sendPromptWithRetry(server, sessionId, pending, zcodeId, text, attachments).catch(error => {
+                if (this.#pendingPrompts.get(sessionId) === pending && !pending.cancelling) {
+                    const busy = isActivePromptError(error);
+                    this.#rejectPrompt(sessionId, error instanceof Error ? error : new Error('session/send failed'), !busy);
+                }
+            });
         });
+    }
+
+    /**
+     * 发送 ZCode `session/send`；刚被取消的回合还没清掉 activeAbortController 时
+     * 会返回 -32010 "A prompt is already running"，短退避重试后再失败。
+     */
+    async #sendPromptWithRetry(
+        server: ZcodeAppServer,
+        sessionId: string,
+        pending: PendingPrompt,
+        zcodeId: string,
+        text: string,
+        attachments: ReturnType<typeof extractPromptAttachments>,
+        attempt = 0
+    ): Promise<void> {
+        if (this.#pendingPrompts.get(sessionId) !== pending || pending.cancelling) return;
+        try {
+            await server.request('session/send', {
+                sessionId: zcodeId,
+                content: text,
+                ...(attachments.length === 0 ? {} : { attachments }),
+            });
+        } catch (error) {
+            if (this.#pendingPrompts.get(sessionId) !== pending || pending.cancelling) return;
+            const delay = PROMPT_SEND_RETRY_DELAYS_MS[attempt];
+            if (delay === undefined || !isActivePromptError(error)) throw error;
+            await new Promise<void>(resolve => setTimeout(resolve, delay));
+            return this.#sendPromptWithRetry(server, sessionId, pending, zcodeId, text, attachments, attempt + 1);
+        }
     }
 
     /**
@@ -554,6 +622,13 @@ export class ZcodeAcpServer {
         if (event.turnId && pending.turnId && pending.turnId !== event.turnId) return;
         // 这一轮还在产生事件：重置空闲计时，长回合不会因总时长被截断。
         this.#armPromptTimeout(sessionId, pending);
+        if (pending.cancelling) {
+            // 用户已取消：忽略取消后的残余输出，等 ZCode 自己到达终态再兑现 cancelled。
+            if (event.type === 'turn.completed' || event.type === 'turn.failed') {
+                this.#resolvePrompt(sessionId, { stopReason: 'cancelled' });
+            }
+            return;
+        }
         if (event.type === 'model.streaming') {
             toolInputFromEvent(event, pending.toolInputs);
             const chunk = streamChunkFromEvent(event);
@@ -611,37 +686,78 @@ export class ZcodeAcpServer {
      * @param interaction - 反向请求。
      */
     #onInteraction(interaction: ZcodeInteraction): void {
-        void (async () => {
+        const respond = (response: Record<string, unknown>): void => {
             try {
-                const found = this.#sessionByZcodeId(str(interaction.params.sessionId));
-                if (!found) {
-                    interaction.respond({ action: 'decline' });
-                    return;
-                }
-                const session = found.session;
-                const acpParams: Record<string, unknown> = { ...interaction.params, sessionId: found.id };
-                const signal = AbortSignal.any([session.interactions.signal, AbortSignal.timeout(this.#options.interactionTimeoutMs ?? 300_000)]);
-                if (interaction.method === 'interaction/requestPermission') {
-                    const response = await this.#connection?.request('session/request_permission', toAcpPermissionRequest(acpParams), signal);
-                    interaction.respond(permissionOutcomeToZcode(response));
-                    return;
-                }
-                if (interaction.method === 'interaction/requestUserInput') {
-                    const isPlan = str(obj(acpParams.schema).interaction) === 'plan_approval';
-                    const response = await this.#connection?.request('session/request_permission', toAcpQuestionRequest(acpParams), signal);
-                    interaction.respond(questionOutcomeToZcode(response, isPlan));
-                    return;
-                }
-                interaction.respond({ action: 'decline' });
-            } catch (error) {
-                this.#log(`interaction failed: ${error instanceof Error ? error.message : 'unknown'}`);
-                try {
-                    interaction.respond({ action: 'decline' });
-                } catch {
-                    // app-server 可能已退出；忽略。
-                }
+                interaction.respond(response);
+            } catch {
+                // app-server 可能已退出；忽略。
             }
-        })();
+        };
+        const found = this.#sessionByZcodeId(str(interaction.params.sessionId));
+        if (!found) {
+            respond({ action: 'decline' });
+            return;
+        }
+        const key = interactionKey(interaction.method, interaction.params);
+        if (key !== null) {
+            const cached = this.#interactionResults.get(key);
+            if (cached !== undefined) {
+                if (Date.now() - cached.at <= ZcodeAcpServer.interactionResultTtlMs) {
+                    respond(cached.response);
+                    return;
+                }
+                this.#interactionResults.delete(key);
+            }
+            const inflight = this.#inflightInteractions.get(key);
+            if (inflight !== undefined) {
+                void inflight.then(respond, () => respond({ action: 'decline' }));
+                return;
+            }
+        }
+        const promise = this.#performInteraction(interaction, found.session, found.id).catch(error => {
+            this.#log(`interaction failed: ${error instanceof Error ? error.message : 'unknown'}`);
+            return { action: 'decline' } as Record<string, unknown>;
+        });
+        if (key !== null) {
+            this.#inflightInteractions.set(key, promise);
+            void promise.then(response => {
+                if (this.#inflightInteractions.get(key) === promise) this.#inflightInteractions.delete(key);
+                this.#rememberInteraction(key, response);
+            });
+        }
+        void promise.then(respond);
+    }
+
+    /** 一次真正的 ACP 反向请求；同一 requestId 的重发由 #onInteraction 合并到这里。 */
+    async #performInteraction(interaction: ZcodeInteraction, session: AcpSession, sessionId: string): Promise<Record<string, unknown>> {
+        const acpParams: Record<string, unknown> = { ...interaction.params, sessionId };
+        const question = interaction.method === 'interaction/requestUserInput';
+        const timeoutMs = question ? (this.#options.questionTimeoutMs ?? 12 * 60_000) : (this.#options.interactionTimeoutMs ?? 300_000);
+        const signal = AbortSignal.any([session.interactions.signal, AbortSignal.timeout(timeoutMs)]);
+        if (interaction.method === 'interaction/requestPermission') {
+            const response = await this.#connection?.request('session/request_permission', toAcpPermissionRequest(acpParams), signal);
+            return permissionOutcomeToZcode(response);
+        }
+        if (question) {
+            const isPlan = str(obj(acpParams.schema).interaction) === 'plan_approval';
+            const response = await this.#connection?.request('session/request_permission', toAcpQuestionRequest(acpParams), signal);
+            return questionOutcomeToZcode(response, isPlan);
+        }
+        return { action: 'decline' };
+    }
+
+    /** 记住刚完成的交互结果，ZCode 的迟到重发直接回放；限制数量与时效。 */
+    #rememberInteraction(key: string, response: Record<string, unknown>): void {
+        const now = Date.now();
+        this.#interactionResults.set(key, { response, at: now });
+        for (const [k, v] of this.#interactionResults) {
+            if (now - v.at > ZcodeAcpServer.interactionResultTtlMs) this.#interactionResults.delete(k);
+        }
+        while (this.#interactionResults.size > 256) {
+            const first = this.#interactionResults.keys().next().value;
+            if (first === undefined) break;
+            this.#interactionResults.delete(first);
+        }
     }
 
     /**
@@ -664,6 +780,8 @@ export class ZcodeAcpServer {
         const pending = this.#pendingPrompts.get(sessionId);
         if (pending === undefined) return;
         clearTimeout(pending.timer);
+        clearTimeout(pending.cancelSettleTimer);
+        pending.cancelSettleTimer = undefined;
         this.#pendingPrompts.delete(sessionId);
         pending.resolve(result);
     }
@@ -682,6 +800,8 @@ export class ZcodeAcpServer {
         const pending = this.#pendingPrompts.get(sessionId);
         if (pending === undefined) return;
         clearTimeout(pending.timer);
+        clearTimeout(pending.cancelSettleTimer);
+        pending.cancelSettleTimer = undefined;
         this.#pendingPrompts.delete(sessionId);
         pending.reject(error);
     }
