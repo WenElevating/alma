@@ -24,6 +24,8 @@ function bridge(t: test.TestContext) {
         promptTimeoutMs: 160,
         interactionTimeoutMs: 80,
         cancelSettleTimeoutMs: 30,
+        backgroundSettleMs: 5,
+        backgroundCheckTimeoutMs: 40,
     });
     server.start();
     t.after(() => server.close());
@@ -385,6 +387,7 @@ test('ZCode ACP 桥：initialize → session/new → prompt → 权限/提问 �
             frame.method === 'session/stop'
         )
             return {};
+        if (frame.method === 'session/read') return { projection: { backgroundJobs: [] } };
         return undefined;
     };
     const client = new AcpTestClient();
@@ -396,6 +399,8 @@ test('ZCode ACP 桥：initialize → session/new → prompt → 权限/提问 �
         spawnImpl: fakeSpawnFactory(host) as never,
         log: () => {},
         cancelSettleTimeoutMs: 50,
+        backgroundSettleMs: 5,
+        backgroundCheckTimeoutMs: 40,
     });
     server.start();
     try {
@@ -888,6 +893,155 @@ test('ACP carries each model context window as _meta so Alma does not assume 128
     const modelOptions = created.configOptions?.find(option => option.id === 'model')?.options ?? [];
     assert.deepEqual(modelOptions[0]?.value, 'p1:m1');
     assert.deepEqual(modelOptions[0]?._meta, { contextWindow: 1_000_000, maxOutputTokens: 384_000 });
+});
+
+test('ACP keeps a ZCode background subagent turn open through its continuation turns', async t => {
+    const { host, client } = bridge(t);
+    let backgroundRunning = true;
+    host.responder = frame => {
+        if (frame.method === 'session/read') {
+            return {
+                projection: {
+                    backgroundJobs: [{ taskId: 'agent-1', status: backgroundRunning ? 'running' : 'completed' }],
+                },
+            };
+        }
+        return undefined;
+    };
+    await client.request('session/new', {});
+    const active = client.request('session/prompt', prompt);
+    await host.waitFor(frame => frame.method === 'session/send');
+    let settled = false;
+    void active.then(() => {
+        settled = true;
+    });
+
+    host.push('session/event', { seq: 1, sessionId: 'new-1', turnId: 't1', type: 'turn.started', payload: {} });
+    host.push('session/event', {
+        seq: 2,
+        sessionId: 'new-1',
+        turnId: 't1',
+        type: 'model.streaming',
+        payload: { kind: 'text_delta', delta: '先派了探索代理。' },
+    });
+    host.push('session/event', {
+        seq: 3,
+        sessionId: 'new-1',
+        turnId: 't1',
+        type: 'tool.updated',
+        payload: { toolCallId: 'call_launch', toolName: 'Agent', kind: 'scheduled', input: { description: 'Explore', subagent_type: 'Explore' } },
+    });
+    host.push('session/event', {
+        seq: 4,
+        sessionId: 'new-1',
+        turnId: 't1',
+        type: 'tool.updated',
+        payload: {
+            toolCallId: 'call_launch',
+            toolName: 'Agent',
+            kind: 'result',
+            result: { success: true, content: 'Async agent launched successfully.\nagentId: agent-1' },
+        },
+    });
+    host.push('session/event', {
+        seq: 5,
+        sessionId: 'new-1',
+        turnId: 't1',
+        type: 'turn.completed',
+        payload: { response: '先派了探索代理。', resultType: 'success' },
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(settled, false, 'a running background task keeps the prompt open');
+
+    // 子代理内部工具调用：挂在父 Agent 调用下，不能变成主对话的顶层工具行。
+    host.push('session/event', {
+        seq: 6,
+        sessionId: 'new-1',
+        turnId: 't1',
+        type: 'tool.updated',
+        payload: {
+            toolCallId: 'tool_subagent_agent-1_call_c1',
+            toolName: 'Bash',
+            parentToolCallId: 'call_launch',
+            agentId: 'agent-1',
+            source: 'subagent',
+            background: true,
+            kind: 'result',
+            result: { success: true, content: 'ok' },
+        },
+    });
+
+    // 后台任务完成后 ZCode 自动开启续轮：新 turnId 的输出仍属于同一个 ACP prompt。
+    backgroundRunning = false;
+    host.push('session/event', { seq: 7, sessionId: 'new-1', turnId: 't2', type: 'turn.started', payload: {} });
+    host.push('session/event', {
+        seq: 8,
+        sessionId: 'new-1',
+        turnId: 't2',
+        type: 'model.streaming',
+        payload: { kind: 'text_delta', delta: '最终计划如下。' },
+    });
+    host.push('session/event', {
+        seq: 9,
+        sessionId: 'new-1',
+        turnId: 't2',
+        type: 'turn.completed',
+        payload: { response: '最终计划如下。', resultType: 'success' },
+    });
+    assert.deepEqual(await active, { stopReason: 'end_turn' });
+
+    const updates = client.notifications
+        .filter(item => item.method === 'session/update' && item.params.sessionId === 'new-1')
+        .map(item => item.params.update as Record<string, unknown>);
+    const launch = updates.find(update => update.toolCallId === 'call_launch' && update.sessionUpdate === 'tool_call_update');
+    assert.deepEqual(launch?._meta, { claudeCode: { toolResponse: { isAsync: true, status: 'async_launched' } } });
+    const child = updates.find(update => update.toolCallId === 'tool_subagent_agent-1_call_c1');
+    assert.deepEqual(child?._meta, { claudeCode: { parentToolUseId: 'call_launch' } });
+    const texts = updates.filter(update => update.sessionUpdate === 'agent_message_chunk').map(update => (update.content as { text: string }).text);
+    assert.deepEqual(texts, ['先派了探索代理。', '\n\n最终计划如下。']);
+});
+
+test('ACP does not complete a finished turn while a background notification turn is starting', async t => {
+    const host = new FakeZcodeHost();
+    host.defaultResponses['session/send'] = {};
+    const client = new AcpTestClient();
+    const server = new ZcodeAcpServer({
+        zcodeEntry: 'fake.cjs',
+        cwd: '/tmp/demo',
+        input: client.input,
+        output: client.output,
+        spawnImpl: fakeSpawnFactory(host) as never,
+        log: () => {},
+        requestTimeoutMs: 80,
+        promptTimeoutMs: 300,
+        backgroundSettleMs: 60,
+        backgroundCheckTimeoutMs: 40,
+    });
+    server.start();
+    t.after(() => server.close());
+    await client.request('session/new', {});
+    const active = client.request('session/prompt', prompt);
+    await host.waitFor(frame => frame.method === 'session/send');
+    let settled = false;
+    void active.then(() => {
+        settled = true;
+    });
+    host.push('session/event', { seq: 1, sessionId: 'new-1', turnId: 't1', type: 'turn.started', payload: {} });
+    host.push('session/event', { seq: 2, sessionId: 'new-1', turnId: 't1', type: 'turn.completed', payload: { response: '先等后台任务。' } });
+    // session/read 已回“没有仍在跑的任务”，但后台通知续轮在静默宽限内启动。
+    await host.waitFor(frame => frame.method === 'session/read');
+    await new Promise(resolve => setTimeout(resolve, 15));
+    host.push('session/event', { seq: 3, sessionId: 'new-1', turnId: 't2', type: 'turn.started', payload: {} });
+    await new Promise(resolve => setTimeout(resolve, 70));
+    assert.equal(settled, false, 'the quiet grace must be cancelled by the continuation turn');
+    host.push('session/event', { seq: 4, sessionId: 'new-1', turnId: 't2', type: 'turn.completed', payload: { response: '结果回来了。' } });
+    assert.deepEqual(await active, { stopReason: 'end_turn' });
+    const texts = client.notifications
+        .filter(item => item.method === 'session/update' && item.params.sessionId === 'new-1')
+        .map(item => item.params.update as Record<string, unknown>)
+        .filter(update => update.sessionUpdate === 'agent_message_chunk')
+        .map(update => (update.content as { text: string }).text);
+    assert.deepEqual(texts, ['先等后台任务。', '\n\n结果回来了。']);
 });
 
 test('ACP keeps a long turn alive while ZCode events keep arriving (idle timeout, not a total cap)', async t => {

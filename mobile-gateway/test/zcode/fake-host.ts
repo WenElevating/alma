@@ -35,6 +35,8 @@ export class FakeZcodeHost {
         // 幂等 setter：测试不关心时应答空对象，别让网关悬挂。
         'session/setModel': {},
         'session/setMode': {},
+        // 回合结束后的后台任务快照：缺省没有运行中的后台任务。
+        'session/read': { projection: { backgroundJobs: [] } },
     };
     #current: FakeStreams | null = null;
     #anyRequest = new EventEmitter(); // 任意一次请求到达（waitFor 用）

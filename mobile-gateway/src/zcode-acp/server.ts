@@ -97,6 +97,10 @@ export interface ZcodeAcpServerOptions {
     questionTimeoutMs?: number;
     /** 取消后等待 ZCode 终态事件的兜底时长（默认 5 秒）。 */
     cancelSettleTimeoutMs?: number;
+    /** 回合结束且没有后台任务后，等待可能的后台通知续轮启动的静默宽限（默认 200ms）。 */
+    backgroundSettleMs?: number;
+    /** 回合结束时查询 ZCode 会话快照（后台任务）的超时；失败按无后台任务处理。 */
+    backgroundCheckTimeoutMs?: number;
     /** 诊断日志（stderr）。 */
     log?: (message: string) => void;
 }
@@ -131,17 +135,31 @@ interface AcpSession {
 /** 进行中的 prompt 等待器。 */
 interface PendingPrompt {
     turnId?: string;
+    /** 当前 ZCode 回合是否仍在执行（false = 刚完成，等待后台任务或静默收尾）。 */
+    turnRunning: boolean;
+    /** 本逻辑 prompt 已接受的 ZCode 回合数（主回合为 1，后台通知续轮递增）。 */
+    turnIndex: number;
     seenTools: Set<string>;
     /** 本轮流式到达的工具参数；scheduled 事件会省略它，只能从这里取。 */
     toolInputs: Map<string, StreamedToolInput>;
-    /** 本轮是否已流式发送过正文；完成后不再重发整段回答。 */
+    /** 当前回合是否已流式发送过正文；完成后不再重发整段回答。 */
     sentText: boolean;
-    /** 已流式发送的正文，用于在完成事件只带最终回答时补齐尚未发过的尾部。 */
+    /** 当前回合已流式发送的正文，用于在完成事件只带最终回答时补齐尚未发过的尾部。 */
     streamedText: string;
+    /** 当前回合是否已开始输出正文（续轮首段前补段落分隔）。 */
+    turnTextStarted: boolean;
+    /** 本次逻辑 prompt 是否已向 ACP 输出过正文。 */
+    emittedText: boolean;
     /** 空闲计时器：每收到一个事件就重新计时，长时间有进展的回合不会被截断。 */
     timer?: NodeJS.Timeout;
     /** 取消后等待 ZCode 终态事件的兜底计时。 */
     cancelSettleTimer?: NodeJS.Timeout;
+    /** 回合结束后的后台任务确认/静默宽限计时。 */
+    settleTimer?: NodeJS.Timeout;
+    /** 后台任务仍在跑/等待 ZCode 自动续轮；prompt 保持打开。 */
+    awaitingBackground: boolean;
+    /** 每个被接受的事件自增；异步确认回来发现变化就放弃本次收尾。 */
+    activity: number;
     cancelling: boolean;
     /** 超时后让 ZCode 停下本轮（尽力而为）。 */
     stop: () => void;
@@ -283,6 +301,7 @@ export class ZcodeAcpServer {
         const pending = this.#pendingPrompts.get(sessionId);
         if (!server || !session || !pending || pending.cancelling) return;
         pending.cancelling = true;
+        this.#clearSettleTimer(pending);
         this.#armCancelSettle(sessionId, pending);
         try {
             await server.request('session/stop', { sessionId: session.zcodeId });
@@ -290,6 +309,10 @@ export class ZcodeAcpServer {
             // ZCode 的 session/stop 偶尔会超时/报错；不要因取消失败删掉可用会话。
             // cancelSettle 兜底会兑现 cancelled，之后的新 prompt 仍可用（并带 -32010 重试）。
             this.#log(`session/stop failed: ${error instanceof Error ? error.message : 'unknown'}`);
+        }
+        // 主回合已经结束、只是在等后台通知时没有活跃回合可等终态：停完直接兑现。
+        if (!pending.turnRunning && this.#pendingPrompts.get(sessionId) === pending) {
+            this.#resolvePrompt(sessionId, { stopReason: 'cancelled' });
         }
     }
 
@@ -415,10 +438,16 @@ export class ZcodeAcpServer {
                 resolve,
                 reject,
                 cancelling: false,
+                turnRunning: true,
+                turnIndex: 0,
                 seenTools: new Set<string>(),
                 toolInputs: new Map<string, StreamedToolInput>(),
                 sentText: false,
                 streamedText: '',
+                turnTextStarted: false,
+                emittedText: false,
+                awaitingBackground: false,
+                activity: 0,
                 stop: () => void server.request('session/stop', { sessionId: zcodeId }).catch(() => {}),
             };
             this.#pendingPrompts.set(sessionId, pending);
@@ -474,11 +503,18 @@ export class ZcodeAcpServer {
         clearTimeout(pending.timer);
         pending.timer = setTimeout(
             () => {
+                // 主回合已结束、后台任务还在跑时没有活跃回合可停；继续等它的续轮事件，
+                // 不把正常的长后台任务当成超时。用户仍可显式取消。
+                if (pending.awaitingBackground && !pending.turnRunning) {
+                    this.#armPromptTimeout(sessionId, pending);
+                    return;
+                }
                 this.#rejectPrompt(sessionId, new JsonRpcError(-32603, 'prompt timed out'), true);
                 pending.stop();
             },
             this.#options.promptTimeoutMs ?? 30 * 60_000
         );
+        pending.timer.unref?.();
     }
 
     /**
@@ -618,8 +654,9 @@ export class ZcodeAcpServer {
         found.session.lastSeq = event.seq;
         const pending = this.#pendingPrompts.get(sessionId);
         if (!pending) return;
-        if (event.type === 'turn.started' && event.turnId) pending.turnId = event.turnId;
-        if (event.turnId && pending.turnId && pending.turnId !== event.turnId) return;
+        // ZCode 的后台任务完成通知会在主回合结束后自动开启续轮（新 turnId）；
+        // 它们属于同一个逻辑 prompt，不能按 turnId 过滤掉。
+        pending.activity++;
         // 这一轮还在产生事件：重置空闲计时，长回合不会因总时长被截断。
         this.#armPromptTimeout(sessionId, pending);
         if (pending.cancelling) {
@@ -627,6 +664,17 @@ export class ZcodeAcpServer {
             if (event.type === 'turn.completed' || event.type === 'turn.failed') {
                 this.#resolvePrompt(sessionId, { stopReason: 'cancelled' });
             }
+            return;
+        }
+        if (event.type === 'turn.started') {
+            pending.turnId = event.turnId;
+            pending.turnRunning = true;
+            pending.turnIndex++;
+            pending.awaitingBackground = false;
+            pending.sentText = false;
+            pending.streamedText = '';
+            pending.turnTextStarted = false;
+            this.#clearSettleTimer(pending);
             return;
         }
         if (event.type === 'model.streaming') {
@@ -641,10 +689,7 @@ export class ZcodeAcpServer {
                 } else {
                     pending.sentText = true;
                     pending.streamedText += chunk.delta;
-                    this.#notifyUpdate(sessionId, {
-                        sessionUpdate: 'agent_message_chunk',
-                        content: { type: 'text', text: chunk.delta },
-                    });
+                    this.#emitText(sessionId, pending, chunk.delta);
                 }
             }
             return;
@@ -663,20 +708,112 @@ export class ZcodeAcpServer {
             // 里的最终回答，只补尚未发过的尾部。
             const text = assistantTextFromCompleted(event);
             const remaining = !pending.sentText ? text : text.startsWith(pending.streamedText) ? text.slice(pending.streamedText.length) : '';
-            if (remaining !== '') {
-                this.#notifyUpdate(sessionId, {
-                    sessionUpdate: 'agent_message_chunk',
-                    content: { type: 'text', text: remaining },
-                });
+            if (remaining !== '') this.#emitText(sessionId, pending, remaining);
+            if (str(obj(event.payload).resultType) === 'cancelled') {
+                this.#resolvePrompt(sessionId, { stopReason: 'cancelled' });
+                return;
             }
-            const resultType = str(obj(event.payload).resultType);
-            this.#resolvePrompt(sessionId, { stopReason: resultType === 'cancelled' ? 'cancelled' : 'end_turn' });
+            // 这个 ZCode 回合结束不代表逻辑任务结束：后台子代理/任务完成会自动
+            // 开始续轮。先确认还有没有后台任务；没有也要等一个短静默窗，避免
+            // 后台通知续轮恰好正在启动时把 prompt 过早关掉。
+            pending.turnRunning = false;
+            pending.sentText = false;
+            pending.streamedText = '';
+            pending.turnTextStarted = false;
+            pending.awaitingBackground = true;
+            this.#scheduleBackgroundCheck(sessionId, pending, found.session.zcodeId);
             return;
         }
         if (event.type === 'turn.failed') {
             const error = obj(obj(event.payload).error);
             const reason = str(error.message) || 'ZCode turn failed';
             this.#rejectPrompt(sessionId, new JsonRpcError(-32603, reason));
+        }
+    }
+
+    /** 向 ACP 输出正文；主回合与后台通知续轮之间补一个段落分隔。 */
+    #emitText(sessionId: string, pending: PendingPrompt, delta: string): void {
+        if (delta === '') return;
+        let text = delta;
+        if (!pending.turnTextStarted) {
+            if (pending.turnIndex > 1 && pending.emittedText) text = `\n\n${text}`;
+            pending.turnTextStarted = true;
+        }
+        pending.emittedText = true;
+        this.#notifyUpdate(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text },
+        });
+    }
+
+    #clearSettleTimer(pending: PendingPrompt): void {
+        if (pending.settleTimer === undefined) return;
+        clearTimeout(pending.settleTimer);
+        pending.settleTimer = undefined;
+    }
+
+    /**
+     * `turn.completed` 之后确认是否还有后台任务在跑。
+     *
+     * 有后台任务（或已有续轮开始）就保持 ACP prompt 打开；没有则等一个短静默窗后
+     * 兑现 end_turn。异步查询期间若又收到事件（`activity` 变化），放弃本次判断，
+     * 由后续回合的完成事件重新走一遍。
+     */
+    #scheduleBackgroundCheck(sessionId: string, pending: PendingPrompt, zcodeId: string): void {
+        this.#clearSettleTimer(pending);
+        const server = this.#appServer;
+        if (server === null) return;
+        const activity = pending.activity;
+        void this.#checkCompletedPrompt(sessionId, pending, server, zcodeId, activity);
+    }
+
+    async #checkCompletedPrompt(sessionId: string, pending: PendingPrompt, server: ZcodeAppServer, zcodeId: string, activity: number): Promise<void> {
+        if (!this.#isCurrentPrompt(sessionId, pending)) return;
+        if (pending.turnRunning || pending.activity !== activity) return;
+        const busy = await this.#hasBackgroundWork(server, zcodeId);
+        if (!this.#isCurrentPrompt(sessionId, pending)) return;
+        if (pending.turnRunning || pending.activity !== activity) return;
+        if (busy) {
+            // 后台任务仍在跑：保持 prompt 打开，等它们的工具事件与续轮。
+            pending.awaitingBackground = true;
+            return;
+        }
+        pending.settleTimer = setTimeout(() => {
+            pending.settleTimer = undefined;
+            if (!this.#isCurrentPrompt(sessionId, pending)) return;
+            if (pending.turnRunning || pending.activity !== activity) return;
+            pending.awaitingBackground = false;
+            this.#resolvePrompt(sessionId, { stopReason: 'end_turn' });
+        }, this.#options.backgroundSettleMs ?? 200);
+        pending.settleTimer.unref?.();
+    }
+
+    #isCurrentPrompt(sessionId: string, pending: PendingPrompt): boolean {
+        return this.#pendingPrompts.get(sessionId) === pending && !pending.cancelling;
+    }
+
+    /** ZCode 会话快照里是否有未结束的后台任务；老协议/查询失败按无处理。 */
+    async #hasBackgroundWork(server: ZcodeAppServer, zcodeId: string): Promise<boolean> {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+            const result = await Promise.race([
+                server.request<Record<string, unknown>>('session/read', { sessionId: zcodeId, contentProfile: 'index', messageLimit: 1 }),
+                new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => reject(new Error('session/read timed out')), this.#options.backgroundCheckTimeoutMs ?? 2_000);
+                    timer.unref?.();
+                }),
+            ]);
+            const projection = obj(obj(result).projection);
+            const jobs = Array.isArray(projection.backgroundJobs) ? projection.backgroundJobs : [];
+            return jobs.some(job => {
+                const status = str(obj(job).status);
+                // 运行中/等待中的后台任务；完成、失败、取消等终态不再占住 prompt。
+                return status === '' || !['completed', 'failed', 'timed_out', 'cancelled', 'spawn_error', 'lost'].includes(status);
+            });
+        } catch {
+            return false;
+        } finally {
+            clearTimeout(timer);
         }
     }
 
@@ -782,6 +919,7 @@ export class ZcodeAcpServer {
         clearTimeout(pending.timer);
         clearTimeout(pending.cancelSettleTimer);
         pending.cancelSettleTimer = undefined;
+        this.#clearSettleTimer(pending);
         this.#pendingPrompts.delete(sessionId);
         pending.resolve(result);
     }
@@ -802,6 +940,7 @@ export class ZcodeAcpServer {
         clearTimeout(pending.timer);
         clearTimeout(pending.cancelSettleTimer);
         pending.cancelSettleTimer = undefined;
+        this.#clearSettleTimer(pending);
         this.#pendingPrompts.delete(sessionId);
         pending.reject(error);
     }

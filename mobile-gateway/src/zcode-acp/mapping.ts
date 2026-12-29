@@ -375,6 +375,18 @@ export function toolUpdateFromEvent(event: ZcodeEvent, seen: Set<string>, inputs
         terminal = (output !== undefined && output !== null) || failed || status === 'completed' || status === 'done';
         if (output !== undefined && output !== null) text = typeof output === 'string' ? output : stringify(output);
     }
+    // Alma's ACP extension conventions: a child tool call names its parent Task via
+    // `_meta.claudeCode.parentToolUseId`, and an Agent/Task tool result that detached
+    // a background subagent reports `toolResponse.isAsync` so the Task card stays
+    // running until the background work returns.
+    const claudeCode: Record<string, unknown> = {};
+    const parentToolCallId = str(payload.parentToolCallId);
+    if (parentToolCallId !== '') claudeCode.parentToolUseId = parentToolCallId;
+    const lowerName = toolName.toLowerCase();
+    if (kind === 'result' && (lowerName === 'agent' || lowerName === 'task') && /async agent launched/iu.test(text)) {
+        claudeCode.toolResponse = { isAsync: true, status: 'async_launched' };
+    }
+    const meta = Object.keys(claudeCode).length === 0 ? {} : { _meta: { claudeCode } };
     if (!seen.has(toolCallId)) {
         seen.add(toolCallId);
         const input = streamed?.input ?? payload.input ?? payload.arguments ?? streamed?.raw ?? {};
@@ -386,10 +398,11 @@ export function toolUpdateFromEvent(event: ZcodeEvent, seen: Set<string>, inputs
             status: !terminal ? 'in_progress' : failed ? 'failed' : 'completed',
             rawInput: input,
             ...(terminal && text !== '' ? { rawOutput: text } : {}),
+            ...meta,
         };
     }
     if (progress) {
-        return { sessionUpdate: 'tool_call_update', toolCallId, status: 'in_progress', ...toolContent(text) };
+        return { sessionUpdate: 'tool_call_update', toolCallId, status: 'in_progress', ...toolContent(text), ...meta };
     }
     if (!terminal) return null;
     return {
@@ -397,6 +410,7 @@ export function toolUpdateFromEvent(event: ZcodeEvent, seen: Set<string>, inputs
         toolCallId,
         status: failed ? 'failed' : 'completed',
         ...toolContent(text),
+        ...meta,
     };
 }
 
