@@ -6,7 +6,7 @@ package app
 // generative UI component, or normalizeToolName's ask_user_question (its
 // aliases, case-insensitively).
 func fa1Standalone(n string) bool {
-	if n == "Task" || msgIsCompletion(n) { // msgIsCompletion: the card this part draws
+	if n == "Task" || msgIsCompletion(n) || msgIsPlanToolName(n) { // msgIsCompletion: the card this part draws
 		return true
 	}
 	return bpgIsTool(n) || w6IsAskQuestion(n)

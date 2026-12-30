@@ -1,4 +1,10 @@
 {
+    "planCard": {
+        "title": "计划",
+        "approved": "已批准",
+        "rejected": "未批准",
+        "pending": "待确认"
+    },
     "tray": {
         "showApp": "显示 Alma",
         "quickChat": "快速对话",

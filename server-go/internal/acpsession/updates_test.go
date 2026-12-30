@@ -198,6 +198,30 @@ func TestAllowInThisChatStaysInThisChat(t *testing.T) {
 	}
 }
 
+func TestPermissionAskUserQuestionMetadata(t *testing.T) {
+	r := newUpdRig(t)
+	r.answer = QuestionResult{Action: "accept", Answers: []QuestionAnswer{{Selected: []string{"Approve"}}}}
+	params := toPlain(jobj(t, `{"sessionId":"s1","toolCall":{"toolCallId":"tc-plan","title":"ExitPlanMode","kind":"other","rawInput":{"plan":"# Plan"}},
+"options":[{"optionId":"allow_once","kind":"allow_once"}],
+"_meta":{"claudeCode":{"askUserQuestion":{"questions":[{"question":"Review this implementation plan.","header":"Plan","options":[{"label":"Approve","description":"Exit plan mode and start implementation."}]}],"allowCustomAnswer":true}}}}`))
+	out, err := r.m.permission(context.Background(), r.s, r.h, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := outcome(t, out); got != `{"outcome":{"outcome":"selected","optionId":"allow_once","_meta":{"claudeCode":{"askUserQuestion":{"answers":{"Review this implementation plan.":"Approve"}}}}}}` {
+		t.Fatalf("outcome %s", got)
+	}
+	if len(r.questions) != 1 {
+		t.Fatalf("questions %+v", r.questions)
+	}
+	if md := jsjson.MarshalString(r.questions[0].Metadata); md != `{"providerId":"prov","toolCallId":"tc-plan","toolName":"ExitPlanMode","source":"chat","isSubagent":false}` {
+		t.Fatalf("metadata %s", md)
+	}
+	if q := r.questions[0].Questions; len(q) != 1 || q[0].Header != "Plan" || q[0].Question != "Review this implementation plan." || len(q[0].Options) != 1 || q[0].Options[0].Label != "Approve" {
+		t.Fatalf("question %+v", q)
+	}
+}
+
 func TestElicitationBridge(t *testing.T) {
 	r := newUpdRig(t)
 	out, _ := r.m.elicitation(context.Background(), r.s, r.h, jobj(t, `{"mode":"url"}`))

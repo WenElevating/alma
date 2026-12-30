@@ -8,6 +8,7 @@ import type { AlmaMessageRow, AlmaPart } from '../src/integrations/alma/client/t
 import { deltaFrames } from '../src/integrations/alma/projection/deltas.ts';
 import { SessionLog } from '../src/integrations/alma/projection/log.ts';
 import { compactionRecord, projectMessage, todoRecord, turnEndRecord } from '../src/integrations/alma/projection/parts.ts';
+import { projectEvent } from '../src/events/event-projector.ts';
 
 /**
  * 构造一条测试消息行。
@@ -56,6 +57,27 @@ function part(input: Partial<AlmaPart> & { type: string }): AlmaPart {
         parentToolCallId: input.parentToolCallId ?? '',
     };
 }
+
+test('ExitPlanMode 历史消息投影出计划正文与标题', () => {
+    const plan = ['# 诊断日志上报', '', '## Context', '', '完整计划'].join(String.fromCharCode(10));
+    const projected = projectMessage(
+        row(
+            'assistant',
+            [part({ type: 'tool-ExitPlanMode', toolName: 'ExitPlanMode', toolCallId: 'call_plan', state: 'input-available', input: { plan } })],
+            'a-1',
+            3_000
+        )
+    );
+    const call = projected.records.find(r => r.event.type === 'tool/call');
+    assert.ok(call);
+    const event = projectEvent(call, 's-1', 'g-1', 64 * 1024);
+    assert.equal(event.event_type, 'tool/call');
+    assert.equal(event.payload.name, 'exit_plan_mode');
+    assert.equal(event.payload.category, 'planReview');
+    assert.equal(event.payload.plan_text, plan);
+    assert.equal(event.payload.plan_title, '诊断日志上报');
+    assert.equal(event.payload.plan_chars, [...plan].length);
+});
 
 test('用户消息投影为带宿主 id 的 user/message', () => {
     const projected = projectMessage(row('user', [part({ type: 'text', text: '你好' })], 'u-1', 2_000));

@@ -63,6 +63,7 @@ type QuestionOption struct {
 type Question struct {
 	Header            string           `json:"header,omitempty"`
 	Question          string           `json:"question"`
+	Detail            string           `json:"detail,omitempty"`
 	MultiSelect       bool             `json:"multiSelect,omitempty"`
 	AllowCustomAnswer *bool            `json:"allowCustomAnswer,omitempty"`
 	IsSecret          bool             `json:"isSecret,omitempty"`

@@ -1,4 +1,10 @@
 {
+    "planCard": {
+        "title": "Plan",
+        "approved": "Approved",
+        "rejected": "Not approved",
+        "pending": "Waiting for approval"
+    },
     "tray": {
         "showApp": "Show Alma",
         "quickChat": "Quick Chat",

@@ -1,4 +1,10 @@
 {
+    "planCard": {
+        "title": "План",
+        "approved": "Одобрено",
+        "rejected": "Не одобрено",
+        "pending": "Ожидает подтверждения"
+    },
     "tray": {
         "showApp": "Показать Alma",
         "quickChat": "Быстрый чат",

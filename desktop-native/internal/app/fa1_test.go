@@ -12,6 +12,7 @@ func TestFa1Standalone(t *testing.T) {
 	for n, want := range map[string]bool{
 		"Task": true, "task": false,
 		"AttemptCompletion": true, "Bash": false, "Read": false,
+		"ExitPlanMode": true, "exit_plan_mode": true, "Plan": false,
 	} {
 		if got := fa1Standalone(n); got != want {
 			t.Errorf("fa1Standalone(%q) = %v, want %v", n, got, want)

@@ -410,7 +410,7 @@ func (m *Manager) permission(ctx context.Context, s *Session, h UpdateHooks, par
 			return cancelled(), nil
 		}
 		res, err := h.RequestUserQuestion(ctx, QuestionRequest{Source: q.Source, Questions: q.Questions, ThreadID: thread,
-			Metadata: metadata("providerId", s.ProviderID, "toolCallId", toolCallID, "source", source, "isSubagent", subagent)})
+			Metadata: metadata("providerId", s.ProviderID, "toolCallId", toolCallID, "toolName", name, "source", source, "isSubagent", subagent)})
 		if err != nil {
 			return nil, err
 		}

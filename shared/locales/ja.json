@@ -1,4 +1,10 @@
 {
+    "planCard": {
+        "title": "プラン",
+        "approved": "承認済み",
+        "rejected": "未承認",
+        "pending": "承認待ち"
+    },
     "tray": {
         "showApp": "Alma を表示",
         "quickChat": "クイックチャット",

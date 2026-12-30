@@ -28,6 +28,10 @@ func (a *App) msgToolCard(c *ui.Context, p *theme.Palette, m *api.Message, pt *a
 	if a.msgToolCardExt(c, p, m, pt) {
 		return
 	}
+	if msgIsPlanPart(pt) {
+		a.msgPlanCard(c, p, pt)
+		return
+	}
 	if n := msgToolName(pt); n == "AskUserQuestion" || strings.EqualFold(n, "ask_user_question") || w6IsAskQuestion(n) {
 		a.msgAskResultCard(c, p, pt)
 		return

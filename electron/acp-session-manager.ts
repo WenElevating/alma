@@ -1094,7 +1094,13 @@ class ACPSessionManager {
             source: parsed.source,
             questions: parsed.questions,
             threadId,
-            metadata: { providerId, toolCallId: params.toolCall.toolCallId, source: toolHooksContext.getContext()?.source, isSubagent },
+            metadata: {
+                providerId,
+                toolCallId: params.toolCall.toolCallId,
+                toolName: params.toolCall.title || 'AskUserQuestion',
+                source: toolHooksContext.getContext()?.source,
+                isSubagent,
+            },
         });
 
         // Cancel → decline the permission (no selectable option). The agent aborts
