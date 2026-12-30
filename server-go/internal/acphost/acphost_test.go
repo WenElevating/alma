@@ -261,6 +261,9 @@ func TestDenialStateAndTimerReset(t *testing.T) {
 	if resets != 1 {
 		t.Fatalf("timer resets %d", resets)
 	}
+	if result, ok := h.side.Get("th", "c1"); !ok || !result.IsError || result.Output != "user said no" {
+		t.Fatalf("a stream rewrite would lose the denial: %+v", result)
+	}
 	if !h.TakeDenial("th") || h.TakeDenial("th") || h.Denied("th", "c1") {
 		t.Fatal("TakeDenial clears the thread")
 	}
@@ -268,6 +271,32 @@ func TestDenialStateAndTimerReset(t *testing.T) {
 	h.onToolResult(acpsession.ToolExecutionResult{ToolCallID: "c3", Status: "permission-denied", ThreadID: "th"})
 	if resets != 1 {
 		t.Fatal("unbound reset still called")
+	}
+}
+
+func TestSideChannelInterleavedThreadsAndDenial(t *testing.T) {
+	h, _ := newHost(t, &fakeAgent{}, nil)
+	h.onToolResult(acpsession.ToolExecutionResult{ThreadID: "A", ToolCallID: "1", Status: "permission-denied", Output: "private denial",
+		ApprovalDecision: &acpsession.ApprovalDecision{Action: "deny", DecidedAt: 7}})
+	h.onToolResult(acpsession.ToolExecutionResult{ThreadID: "A", ToolCallID: "1", Status: "failed", IsError: true, Output: "late error"})
+	h.onToolResult(acpsession.ToolExecutionResult{ThreadID: "A", ToolCallID: "1", Status: "completed", Output: "late result"})
+	if r, ok := h.side.Get("A", "1"); !ok || !r.Denied || r.ApprovalDecision == nil || r.ApprovalDecision.GetString("action") != "deny" {
+		t.Errorf("denial or decision overwritten: %+v", r)
+	}
+	if _, ok := h.SideChannelResult("B", "1_dup_2"); ok {
+		t.Error("B inherited A's denial")
+	}
+	h.onToolResult(acpsession.ToolExecutionResult{ThreadID: "B", ToolCallID: "1", Status: "completed", Output: "in B"})
+	if r, ok := h.side.Get("A", "1_dup_2"); !ok || r.Output != "private denial" {
+		t.Errorf("thread B overwrote thread A: %+v", r)
+	}
+	minSeq := h.side.BeginAttempt("A")
+	h.onToolResult(acpsession.ToolExecutionResult{ThreadID: "A", ToolCallID: "1", Status: "completed", Output: "fresh"})
+	if r, ok := h.side.GetSince("A", "1", minSeq); !ok || r.Output != "fresh" {
+		t.Errorf("new attempt inherited denial: %+v", r)
+	}
+	if r, ok := h.SideChannelResult("B", "1_dup_2"); !ok || r.IsError || r.Output != "in B" {
+		t.Error("A's new attempt discarded B's result")
 	}
 }
 
@@ -444,6 +473,21 @@ func TestLateToolResultReplacesNoResultError(t *testing.T) {
 	}
 }
 
+func TestApplyToolResultKeepsDenialsAndMatchesNewestDuplicate(t *testing.T) {
+	success := acpsession.ToolExecutionResult{ToolCallID: "c", Status: "completed", Output: "new"}
+	for _, state := range []string{"permission-denied", "output-error"} {
+		raw := `{"parts":[{"toolCallId":"c","state":"` + state + `","errorText":"denied"}]}`
+		if m, _, ok := applyToolResult(raw, success); !ok || m != nil {
+			t.Errorf("late success rewrote %s: %v", state, m)
+		}
+	}
+	raw := `{"parts":[{"toolCallId":"c","state":"output-available","output":"first"},{"toolCallId":"c_dup_1","state":"input-available"}]}`
+	m, _, _ := applyToolResult(raw, success)
+	if got := jsjson.MarshalString(m); !strings.Contains(got, `"output":"first"`) || !strings.Contains(got, `"output":"new"`) {
+		t.Fatalf("result went to the wrong call: %s", got)
+	}
+}
+
 func TestApplyToolResultPropagatesAsyncAndIgnoresInProgress(t *testing.T) {
 	raw := `{"parts":[{"type":"tool-Task","toolCallId":"task-1","state":"input-available"}]}`
 	// An in_progress update must NOT mark the Task completed or touch the stored part.
@@ -463,7 +507,7 @@ func TestApplyToolResultPropagatesAsyncAndIgnoresInProgress(t *testing.T) {
 	// onToolResult must not poison SideChannel on in_progress updates.
 	h, _ := newHost(t, &fakeAgent{}, nil)
 	h.onToolResult(acpsession.ToolExecutionResult{ToolCallID: "task-ip", Status: "in_progress", Output: nil})
-	if _, _, ok := h.SideChannelResult("task-ip"); ok {
+	if _, ok := h.SideChannelResult("", "task-ip"); ok {
 		t.Fatal("in_progress update poisoned SideChannel")
 	}
 }

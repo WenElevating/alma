@@ -129,6 +129,14 @@ func (p *Part) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &f); err != nil {
 		return err
 	}
+	// Older ACP turns retained the SDK's missing-wrapper diagnostic after
+	// the agent returned output. Keep Raw intact for round trips. Never
+	// suppress a real tool error, a denial or an unconfirmed result.
+	if f.State == "output-available" && f.ErrorText != "" && len(f.Output) != 0 && !bytes.Equal(f.Output, []byte("null")) &&
+		(strings.HasPrefix(f.Type, "tool-") || f.Type == "dynamic-tool") &&
+		strings.HasPrefix(strings.TrimPrefix(f.ErrorText, "AI_NoSuchToolError: "), "Model tried to call unavailable tool 'acp.acp_provider_agent_dynamic_tool'.") {
+		f.ErrorText = ""
+	}
 	*p = Part{
 		Type: f.Type, Text: f.Text, State: f.State,
 		ToolCallID: f.ToolCallID, ToolName: f.ToolName, Input: f.Input, Output: f.Output, ErrorText: f.ErrorText,

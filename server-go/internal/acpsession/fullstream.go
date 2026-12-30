@@ -27,6 +27,7 @@ type StreamDeps struct {
 	TaskSession func(taskToolCallID string) string
 	// SideChannel holds results reported through tool_call_update.
 	SideChannel *SideChannel
+	ThreadID    string
 	// MinSideSeq ignores SideChannel results written at or before this sequence
 	// (captured before the turn starts so cross-turn reused toolCallIDs never
 	// inherit a prior turn's cached result).
@@ -44,6 +45,7 @@ type streamTool struct {
 	state                string
 	output               any
 	errText              *string
+	approvalDecision     *jsjson.Object
 	partIndex            int
 	providerExecuted     *bool
 	originalPartID       string
@@ -204,23 +206,23 @@ func (s *acpStream) flushReasoning() {
 }
 
 func (s *acpStream) adoptSideChannel(t *streamTool) {
-	if !IsUnfinishedToolState(t.state) || s.d.SideChannel == nil {
+	if s.d.SideChannel == nil || (!IsUnfinishedToolState(t.state) && (t.errText == nil || !IsRegistrationError(*t.errText))) {
 		return
 	}
-	side, ok := s.d.SideChannel.GetSince(t.toolCallID, t.minSideSeq)
-	if !ok && t.originalPartID != "" {
-		side, ok = s.d.SideChannel.GetSince(t.originalPartID, t.minSideSeq)
-	}
+	side, ok := s.d.SideChannel.GetSince(s.d.ThreadID, t.toolCallID, t.minSideSeq)
 	if !ok {
 		return
 	}
 	s.applyParent(t)
-	st := SettleUnfinishedToolPart(t.state, t.output, &side)
+	// A registration error describes the wrapper, not the agent's result.
+	st := SettleUnfinishedToolPart("input-available", t.output, &side)
 	t.state = st.State
-	if st.State == "output-error" {
+	if st.State == "output-error" || st.State == "permission-denied" {
 		e := st.ErrorText
 		t.errText = &e
+		t.approvalDecision = side.ApprovalDecision
 	} else {
+		t.errText = nil
 		t.output = st.Output
 	}
 }
@@ -232,6 +234,9 @@ func (s *acpStream) toolPart(t *streamTool) ai.UIMessagePart {
 		p.Input = jsjson.NewObject()
 	}
 	extra := jsjson.Obj("toolName", t.toolName)
+	if t.approvalDecision != nil {
+		extra.Set("approvalDecision", t.approvalDecision)
+	}
 	if t.parentToolCallID != "" {
 		extra.Set("parentToolCallId", t.parentToolCallID)
 	}
@@ -290,12 +295,17 @@ func (s *acpStream) find(id string) *streamTool {
 // through to an unfinished duplicate of the same original id.
 func (s *acpStream) findOpen(id string) *streamTool {
 	t := s.find(id)
-	if t != nil && (t.state == "output-available" || t.state == "output-error") {
+	if t != nil && !IsUnfinishedToolState(t.state) {
 		for _, o := range s.toolOrder {
-			if o.originalPartID == id && o.state != "output-available" && o.state != "output-error" {
-				return o
+			if o.originalPartID == id && IsUnfinishedToolState(o.state) {
+				t = o
+				break
 			}
 		}
+	}
+	// A denial may have arrived since the last snapshot was built.
+	if t != nil {
+		s.adoptSideChannel(t)
 	}
 	return t
 }
@@ -409,6 +419,7 @@ func (s *acpStream) handle(part ai.StreamPart, emit func()) {
 			s.dupCounter++
 			id = fmt.Sprintf("%s_dup_%d", part.ID, s.dupCounter)
 			if s.d.SideChannel != nil {
+				s.d.SideChannel.Delete(s.d.ThreadID, id)
 				if seq := s.d.SideChannel.Seq(); seq > minSideSeq {
 					minSideSeq = seq
 				}
@@ -427,7 +438,9 @@ func (s *acpStream) handle(part ai.StreamPart, emit func()) {
 		emit()
 	case "tool-input-delta":
 		if t := s.find(part.ID); t != nil {
-			t.state = "input-streaming"
+			if IsUnfinishedToolState(t.state) {
+				t.state = "input-streaming"
+			}
 			if part.Delta != "" {
 				t.argsText += part.Delta
 				if v, ok := jsjson.BestEffortParse(t.argsText); ok && jsjson.IsObjectLike(v) {
@@ -437,7 +450,7 @@ func (s *acpStream) handle(part ai.StreamPart, emit func()) {
 			emit()
 		}
 	case "tool-input-end":
-		if t := s.find(part.ID); t != nil {
+		if t := s.find(part.ID); t != nil && IsUnfinishedToolState(t.state) {
 			s.applyParent(t)
 			t.state = "input-available"
 			emit()
@@ -450,11 +463,17 @@ func (s *acpStream) handle(part ai.StreamPart, emit func()) {
 				in = jsjson.NewObject()
 			}
 			t.args = unwrapArgs(in)
-			t.state = "input-available"
+			if IsUnfinishedToolState(t.state) {
+				t.state = "input-available"
+			}
 			emit()
 		}
 	case "tool-result":
 		if t := s.findOpen(part.ToolCallID); t != nil {
+			if t.errText != nil && KeepToolFailure(t.state, *t.errText) {
+				emit()
+				break
+			}
 			s.applyParent(t)
 			if t.originalPartID != "" {
 				s.syncSubagent(t.originalPartID)
@@ -462,13 +481,17 @@ func (s *acpStream) handle(part ai.StreamPart, emit func()) {
 				s.syncSubagent(t.parentToolCallID)
 			}
 			t.output = part.Output
+			t.errText = nil
 			t.state = "output-available"
 			emit()
 		}
 	case "tool-error":
-		if t := s.findOpen(part.ToolCallID); t != nil {
+		if t := s.findOpen(part.ToolCallID); t != nil && t.state != "permission-denied" {
 			s.applyParent(t)
 			e := errorText(part.Error)
+			if IsRegistrationError(e) && !IsUnfinishedToolState(t.state) {
+				break
+			}
 			t.errText = &e
 			t.state = "output-error"
 			emit()

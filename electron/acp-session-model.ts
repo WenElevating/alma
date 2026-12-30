@@ -41,7 +41,7 @@ export interface AcpSessionResponseLike {
     sessionId?: string;
     models?: { currentModelId?: string; availableModels?: Array<{ modelId?: string }> } | null;
     configOptions?: AcpConfigOption[] | null;
-    modes?: { currentModeId?: unknown; availableModes?: Array<{ id?: unknown; name?: unknown }> | null } | null;
+    modes?: { currentModeId?: unknown; availableModes?: Array<{ id?: unknown; name?: unknown }> | null; _meta?: Record<string, unknown> | null } | null;
 }
 
 /** The parts of `ACPLanguageModel` (acp-ai-provider) this module relies on. */

@@ -19,7 +19,7 @@ import { acpAgentPid, disposeAcpProvider } from './acp-dispose';
 import { acpThreadEnv, acpTurnFilePath, removeAcpTurnFile, turnStateFor, writeAcpTurnState } from './acp-thread-env';
 import { withReadableToolError } from './acp-tool-error';
 import { agentTree, backgroundProcesses, formatBackgroundProcesses, killTurnCommands, listProcessesDetailed, turnCommands } from './acp-turn-processes';
-import { agentPreview, installAgentSession, protectNativeInput, type AgentMode } from './agent-context';
+import { agentPreview, confirmedModeUpdate, installAgentSession, protectNativeInput, type AgentMode } from './agent-context';
 import { installAcpSystemPrompt } from './acp-system-prompt';
 import { acpCompactCommand, acpCompactDue, acpCompactWindowFor, acpCompactWindowOf, acpUsedOf } from './acp-compact-guard';
 import { guardAcpModel, noteAcpSessionUpdate, softCancelAcpPrompt } from './acp-turn-guard';
@@ -477,6 +477,7 @@ class ACPSessionManager {
     // Callback for the agent's own compaction status (shown with Alma's indicator)
     private compactionStatusCallback: ACPCompactionStatusCallback | null = null;
     onAgentPreview?: (threadId: string, preview: NonNullable<ReturnType<typeof agentPreview>>) => void;
+    onAgentPermission?: (threadId: string, providerId: string, sessionId: string, state: NonNullable<ReturnType<typeof confirmedModeUpdate>>) => boolean;
     /**
      * Called for every `session/update` notification from an agent. An agent that keeps
      * sending updates — including `tool_call_update` progress for a long tool — is alive:
@@ -589,6 +590,27 @@ class ACPSessionManager {
                 const agyFolder = isAgyCommand(session.config.agent?.command ?? session.config.command) ? new AgySubagentFolder() : null;
                 session.agyFolder = agyFolder ?? undefined;
                 client.sessionUpdate = (params: ACPSessionUpdateNotification) => {
+                    // A replaced provider may still deliver frames for the same resumed ID.
+                    // Only the live, managed ZCode instance owns this thread's plan overlay.
+                    if (
+                        params?.update?.sessionUpdate === 'current_mode_update' &&
+                        session.config.agentContextMode &&
+                        (session.config.agent?.command ?? session.config.command) === 'zcode-acp' &&
+                        this.sessions.get(sessionKey) === session
+                    ) {
+                        try {
+                            const owner = params.sessionId;
+                            if (owner)
+                                confirmedModeUpdate(
+                                    internalModel,
+                                    owner,
+                                    params.update,
+                                    state => this.onAgentPermission?.(threadId, providerId, owner, state) ?? false
+                                );
+                        } catch (error) {
+                            console.warn('[ACP] Failed to persist an agent mode notification:', error);
+                        }
+                    }
                     // Every notification proves the agent is still working. Long tools (a
                     // build running for minutes inside the agent) emit progress only as
                     // session updates, not as model stream chunks, so the watchdog has to

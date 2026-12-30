@@ -36,6 +36,8 @@ func TestFinalizeSettleToolPart(t *testing.T) {
 		{`{"type":"tool-Bash","state":"input-streaming","output":"x"}`, ``, `{"type":"tool-Bash","state":"output-available","output":"x"}`},
 		{`{"type":"dynamic-tool","state":"input-available"}`, `{"output":"boom","isError":true}`,
 			`{"type":"dynamic-tool","state":"output-error","errorText":"boom"}`},
+		{`{"type":"tool-Write","state":"input-available"}`, `{"output":"not now","isError":true,"denied":true,"approvalDecision":{"action":"deny"}}`,
+			`{"type":"tool-Write","state":"permission-denied","errorText":"Permission denied (not now)","approvalDecision":{"action":"deny"}}`},
 		{`{"type":"dynamic-tool","state":"input-available"}`, `{"output":"","isError":true}`,
 			`{"type":"dynamic-tool","state":"output-error","errorText":"Tool execution failed"}`},
 		{`{"type":"tool-X","state":"input-available"}`, `{"isError":false}`, `{"type":"tool-X","state":"output-available","output":""}`},

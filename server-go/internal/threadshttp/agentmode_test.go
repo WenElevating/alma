@@ -25,3 +25,10 @@ func TestNewInteractiveACPDefaultsToNative(t *testing.T) {
 		}
 	}
 }
+
+func TestPermissionMetadataRequiresAgentSettings(t *testing.T) {
+	_, reg, _ := setup(t)
+	for _, key := range []string{"agentPermissionBeforePlan", "agentPermissionRevision"} {
+		isDefer(t, reg, "PUT", "/api/threads/t", `{"metadata":{"`+key+`":"forged"}}`)
+	}
+}

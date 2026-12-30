@@ -55,6 +55,9 @@ function fakeProvider() {
     let n = 0;
     const model = {
         connection: null as null | { prompt: (p: { sessionId: string | null }) => Promise<unknown>; cancel: (p: { sessionId: string }) => Promise<void> },
+        client: { sessionUpdate: async (_params: unknown) => {}, setSessionUpdateHandler: () => {} },
+        sessionResponse: { modes: { currentModeId: 'plan', availableModes: [{ id: 'plan' }, { id: 'guarded' }] } },
+        startSession: async () => {},
         sessionId: null as string | null,
         async connectClient() {
             if (this.connection) return;
@@ -127,6 +130,38 @@ afterEach(async () => {
 });
 
 describe('idle reaping', () => {
+    it('accepts current-mode changes only from the live managed session, even if its replacement reuses the id', async () => {
+        const create = async () => {
+            const provider = await acpSessionManager.getOrCreateSession('mode', 'z', {
+                ...config(),
+                agentContextMode: 'native',
+                agent: { command: 'zcode-acp', args: [] },
+            });
+            await acpSessionManager.startSession('mode', 'z');
+            acpSessionManager.setupSessionUpdateHandler('mode', 'z');
+            return provider.languageModel() as unknown as ReturnType<typeof fakeProvider>['model'];
+        };
+        const publish = vi.fn(() => true);
+        acpSessionManager.onAgentPermission = publish;
+        try {
+            const old = await create();
+            await acpSessionManager.cleanupSessionForProvider('mode', 'z');
+            const live = await create();
+            const update = { sessionUpdate: 'current_mode_update', currentModeId: 'guarded', _meta: { zcodePlanEnabled: false, zcodeBaseMode: 'guarded' } };
+            await old.client.sessionUpdate({ sessionId: old.sessionId, update });
+            await live.client.sessionUpdate({ sessionId: 'other', update });
+            expect(publish).not.toHaveBeenCalled();
+            await live.client.sessionUpdate({ sessionId: live.sessionId, update });
+            expect(publish).toHaveBeenCalledExactlyOnceWith('mode', 'z', live.sessionId, {
+                current: 'guarded',
+                options: ['plan', 'guarded'],
+                proof: update._meta,
+            });
+            expect(live.sessionResponse.modes.currentModeId).toBe('guarded');
+        } finally {
+            acpSessionManager.onAgentPermission = undefined;
+        }
+    });
     it('kills an agent left idle past the TTL — a finished run does not keep its codex tree', async () => {
         const provider = await acpSessionManager.getOrCreateSession('run-1', 'codex', config());
         vi.advanceTimersByTime(ACP_IDLE_TTL_MS - 1000);

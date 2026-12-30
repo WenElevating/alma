@@ -15,6 +15,8 @@ export interface ThreadWindowRequest {
     tail?: number;
     before?: string;
     limit?: number;
+    /** A single row for mobile expansion. Only set after negotiating the view. */
+    detail?: string;
 }
 
 export interface ThreadWindow {
@@ -44,6 +46,12 @@ export function parseThreadWindow(query: Record<string, unknown>): ThreadWindowR
  */
 export function windowActivePath(path: string[], req: ThreadWindowRequest): ThreadWindow | null {
     const total = path.length;
+    // Resolve under the same read transaction as pagination, after path
+    // repairs. A global message lookup would also reveal rolled-back branches.
+    if (req.detail !== undefined) {
+        const offset = path.indexOf(req.detail);
+        return offset < 0 ? null : { ids: [req.detail], offset, total };
+    }
     if (req.before !== undefined) {
         const end = path.indexOf(req.before);
         if (end < 0) return null;

@@ -9,10 +9,92 @@ import {
     setPermission,
     permissionState,
     restoreAgentPermission,
+    permissionMetadata,
+    confirmedModeUpdate,
     agentPreview,
 } from './agent-context';
 
 describe('managed ACP session', () => {
+    const zcodeModel = (currentModeId: string, confirmed = true) => ({
+        sessionId: 'z',
+        sessionResponse: {
+            modes: {
+                availableModes: ['plan', 'guarded', 'build', 'yolo'].map(id => ({ id })),
+                currentModeId,
+                _meta: confirmed ? { zcodePlanEnabled: currentModeId === 'plan', zcodeBaseMode: currentModeId === 'plan' ? 'guarded' : currentModeId } : {},
+            },
+        },
+        connection: { setSessionMode: vi.fn(async () => ({})) },
+    });
+
+    it('trusts the exact ZCode plan overlay after resume without sending a stale setter', async () => {
+        const z = zcodeModel('guarded');
+        expect((await restoreAgentPermission(z, 'plan', 'zcode-acp')).current).toBe('guarded');
+        expect(z.connection.setSessionMode).not.toHaveBeenCalled();
+        const active = zcodeModel('plan');
+        expect((await restoreAgentPermission(active, 'guarded', 'zcode-acp')).current).toBe('plan');
+        expect(active.connection.setSessionMode).not.toHaveBeenCalled();
+        const unknown = zcodeModel('guarded', false);
+        await expect(restoreAgentPermission(unknown, 'plan', 'zcode-acp')).rejects.toThrow();
+        expect(unknown.connection.setSessionMode).not.toHaveBeenCalled();
+        const legacy = zcodeModel('guarded');
+        expect((await restoreAgentPermission(legacy, 'plan', 'other-acp')).current).toBe('plan');
+    });
+
+    it('remembers only a confirmed, available earlier permission and versions actual changes', () => {
+        const z = zcodeModel('plan');
+        const plan = permissionMetadata({ agentPermission: 'guarded', agentPermissionRevision: 4 }, permissionState(z));
+        expect(plan).toMatchObject({ agentPermissionBeforePlan: 'guarded', agentPermissionRevision: 5, agentPermission: 'plan' });
+        expect(permissionMetadata(plan, permissionState(z))).toEqual(plan);
+        expect(permissionMetadata({ agentPermission: 'removed' }, permissionState(z)).agentPermissionBeforePlan).toBeNull();
+        expect(permissionMetadata(plan, permissionState(zcodeModel('guarded')))).toMatchObject({
+            agentPermissionBeforePlan: null,
+            agentPermissionRevision: 6,
+            agentPermission: 'guarded',
+        });
+    });
+
+    it('requires an actionable re-confirmation for an empty ZCode session recreated at its default, then allows the first turn', async () => {
+        const fresh = zcodeModel('build', false);
+        await expect(restoreAgentPermission(fresh, 'plan', 'zcode-acp', 'guarded')).rejects.toThrow(/select.*permission.*settings/i);
+        expect(fresh.connection.setSessionMode).not.toHaveBeenCalled();
+        await setPermission(fresh, 'plan', 'zcode-acp');
+        expect((await restoreAgentPermission(fresh, 'plan', 'zcode-acp', 'build')).current).toBe('plan');
+        expect(fresh.connection.setSessionMode).toHaveBeenCalledExactlyOnceWith({ sessionId: 'z', modeId: 'plan' });
+    });
+
+    it('rejects foreign or invalid mode updates and does not infer unadvertised permissions', () => {
+        const z = zcodeModel('plan');
+        const update = { sessionUpdate: 'current_mode_update', currentModeId: 'guarded', _meta: { zcodePlanEnabled: false, zcodeBaseMode: 'guarded' } };
+        expect(confirmedModeUpdate(z, 'wrong', update)).toBeUndefined();
+        expect(confirmedModeUpdate(z, 'z', { ...update, currentModeId: 'custom' })).toBeUndefined();
+        expect(confirmedModeUpdate(z, 'z', { ...update, sessionUpdate: 'tool_call' })).toBeUndefined();
+        expect(permissionState(z).current).toBe('plan');
+        expect(confirmedModeUpdate(z, 'z', update)?.current).toBe('guarded');
+        expect(permissionState(z).current).toBe('guarded');
+    });
+    it('refuses incomplete, changed or elevated plan evidence before modifying memory or publishing', async () => {
+        const z = zcodeModel('plan');
+        const publish = vi.fn(() => true);
+        const update = { sessionUpdate: 'current_mode_update', currentModeId: 'guarded' };
+        for (const frame of [
+            update,
+            { ...update, _meta: { zcodePlanEnabled: false } },
+            { ...update, _meta: { zcodePlanEnabled: true, zcodeBaseMode: 'guarded' } },
+            { ...update, _meta: { zcodePlanEnabled: false, zcodeBaseMode: 'build' } },
+            { ...update, currentModeId: 'yolo', _meta: { zcodePlanEnabled: false, zcodeBaseMode: 'yolo' } },
+        ]) {
+            expect(confirmedModeUpdate(z, 'z', frame, publish)).toBeUndefined();
+            expect(permissionState(z).current).toBe('plan');
+        }
+        expect(publish).not.toHaveBeenCalled();
+        expect(confirmedModeUpdate(z, 'z', { ...update, _meta: { zcodePlanEnabled: false, zcodeBaseMode: 'guarded' } }, () => false)).toBeUndefined();
+        expect(permissionState(z).current).toBe('plan');
+        await expect(restoreAgentPermission(zcodeModel('yolo'), 'plan', 'zcode-acp', 'guarded')).rejects.toThrow();
+        await expect(restoreAgentPermission(zcodeModel('yolo'), 'plan', 'zcode-acp', 'yolo')).resolves.toMatchObject({ current: 'yolo' });
+        // A separate user-initiated settings request may still select any advertised mode.
+        expect((await setPermission(z, 'yolo')).current).toBe('yolo');
+    });
     it('accepts only bounded text belonging to this live DSH session and omits other data', () => {
         const frame = { sessionId: 's', attemptId: 'a', kind: 'text-delta', index: 0, text: 'first', extra: 'no' };
         expect(agentPreview(frame, 's')).toEqual({ attemptId: 'a', kind: 'text-delta', index: 0, text: 'first' });

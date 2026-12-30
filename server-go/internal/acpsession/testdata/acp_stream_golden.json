@@ -585,8 +585,7 @@
       "input": {
        "file_path": "/b"
       },
-      "state": "output-available",
-      "output": "late",
+      "state": "output-error",
       "errorText": "denied"
      }
     ]
@@ -611,8 +610,7 @@
       "input": {
        "file_path": "/b"
       },
-      "state": "output-available",
-      "output": "late",
+      "state": "output-error",
       "errorText": "denied"
      },
      {
@@ -644,8 +642,7 @@
       "input": {
        "file_path": "/b"
       },
-      "state": "output-available",
-      "output": "late",
+      "state": "output-error",
       "errorText": "denied"
      },
      {
@@ -678,8 +675,7 @@
       "input": {
        "file_path": "/b"
       },
-      "state": "output-available",
-      "output": "late",
+      "state": "output-error",
       "errorText": "denied"
      },
      {

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yetone/alma/server-go/ai/jsjson"
+	"github.com/yetone/alma/server-go/internal/acpsession"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
 )
 
@@ -177,24 +179,31 @@ func TestFinalizeIngredients(t *testing.T) {
 func TestFinalizeIngredientsLocal(t *testing.T) {
 	r := &Runner{}
 	tt := gateTurn(r, "l", true)
+	tt.p.ThreadID = "thread-a"
+	tt.p.ACP = &nodebridge.TurnACP{}
 	row := &finalizeRow{toolCallIDs: []string{"c1", "c2", "c3"}}
 	if got, err := tt.finalizeIngredients(context.Background(), nil, row); got != nil || err != errFinalizeDecline {
 		t.Fatalf("no store: %+v %v", got, err)
 	}
-	r.SideChannel = func(id string) (any, bool, bool) {
+	r.SideChannel = func(threadID, id string) (acpsession.SideChannelResult, bool) {
+		if threadID != tt.p.ThreadID {
+			t.Fatalf("side channel scoped to %q", threadID)
+		}
 		switch id {
 		case "c1":
-			return map[string]any{"stdout": "ok"}, false, true
+			return acpsession.SideChannelResult{Output: map[string]any{"stdout": "ok"}}, true
 		case "c2":
-			return "boom", true, true
+			return acpsession.SideChannelResult{Output: "boom", IsError: true}, true
+		case "c3":
+			return acpsession.SideChannelResult{Output: "no", IsError: true, Denied: true, ApprovalDecision: jsjson.Obj("action", "deny")}, true
 		}
-		return nil, false, false
+		return acpsession.SideChannelResult{}, false
 	}
 	got, err := tt.finalizeIngredients(context.Background(), nil, row)
 	if err != nil || got == nil || *got.PerfOffsetMs != 1.5 || string(got.Selections) != `{"usedMemories":[]}` {
 		t.Fatalf("local: %+v %v", got, err)
 	}
-	if s := string(got.SideChannel); s != `{"c1":{"output":{"stdout":"ok"},"isError":false},"c2":{"output":"boom","isError":true}}` {
+	if s := string(got.SideChannel); s != `{"c1":{"output":{"stdout":"ok"},"isError":false},"c2":{"output":"boom","isError":true},"c3":{"output":"no","isError":true,"denied":true,"approvalDecision":{"action":"deny"}}}` {
 		t.Errorf("side channel: %s", s)
 	}
 	if tt.p.FinalizeWindow.SideChannel != nil {
@@ -204,11 +213,19 @@ func TestFinalizeIngredientsLocal(t *testing.T) {
 	if got, _ := tt.finalizeIngredients(context.Background(), nil, &finalizeRow{}); got == nil || got.SideChannel != nil {
 		t.Fatalf("no tool parts: %+v", got)
 	}
-	r.SideChannel = func(string) (any, bool, bool) { return map[string]any{"a": 1, "b": 2}, false, true }
+	r.SideChannel = func(string, string) (acpsession.SideChannelResult, bool) {
+		return acpsession.SideChannelResult{Output: map[string]any{"a": 1, "b": 2}}, true
+	}
 	if got, _ := tt.finalizeIngredients(context.Background(), nil, row); got != nil {
 		t.Fatalf("key order lost: %+v", got)
 	}
-	r.SideChannel = func(string) (any, bool, bool) { return nil, false, false }
+	tt.p.ACP = nil
+	if got, _ := tt.finalizeIngredients(context.Background(), nil, row); got == nil || got.SideChannel != nil {
+		t.Fatalf("non-ACP turn consumed a previous agent's result: %+v", got)
+	}
+	r.SideChannel = func(string, string) (acpsession.SideChannelResult, bool) {
+		return acpsession.SideChannelResult{}, false
+	}
 	tt.selectionsChanged = true
 	if got, _ := tt.finalizeIngredients(context.Background(), nil, &finalizeRow{}); got != nil {
 		t.Fatalf("stale selections: %+v", got)

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AcpLanguageModelLike, AcpSessionResponseLike } from './acp-session-model';
+import type { DatabaseService } from './database-sqlite';
 
 export type AgentMode = 'native' | 'alma';
 
@@ -112,8 +113,78 @@ export function permissionState(model: AcpLanguageModelLike) {
     return { options, current: typeof modes?.currentModeId === 'string' ? modes.currentModeId : null };
 }
 
+type PermissionState = ReturnType<typeof permissionState>;
+/** A notification has an explicit mode ID. Only discovery may report a null current mode. */
+interface ObservedPermission extends PermissionState {
+    current: string;
+    proof: Record<string, unknown>;
+}
+
+/** A plan transition can toggle only the overlay. Switching the underlying
+ * permission requires the separate user-initiated settings RPC. Old threads
+ * may lack a predecessor, which is never sufficient to infer full access. */
+function validPlanTransition(state: PermissionState, proof: Record<string, unknown> | undefined | null, saved: unknown, beforePlan: unknown) {
+    const base = proof?.zcodeBaseMode;
+    if (!state.current || !state.options.includes(state.current) || typeof base !== 'string' || base === 'plan' || !state.options.includes(base)) return false;
+    if (proof?.zcodePlanEnabled !== (state.current === 'plan') || (state.current !== 'plan' && state.current !== base)) return false;
+    const expected = saved === 'plan' ? beforePlan : saved;
+    return typeof expected === 'string' ? base === expected : base !== 'yolo';
+}
+
+/** Keep the confirmed preset and its predecessor in one metadata write. A revision
+ * belongs to one thread, and protects clients from a late pre-approval snapshot. */
+export function permissionMetadata(meta: Record<string, unknown> | undefined, state: PermissionState, previous?: unknown) {
+    const prior = previous !== undefined ? previous : meta?.agentPermission === 'plan' ? meta.agentPermissionBeforePlan : meta?.agentPermission;
+    const revision = meta?.agentPermissionRevision;
+    const last = typeof revision === 'number' && Number.isSafeInteger(revision) && revision > 0 ? revision : 0;
+    return {
+        agentPermission: state.current,
+        agentOptions: state.options,
+        agentPermissionBeforePlan: state.current === 'plan' && typeof prior === 'string' && prior !== 'plan' && state.options.includes(prior) ? prior : null,
+        agentPermissionRevision: last + (state.current !== meta?.agentPermission ? 1 : 0),
+    };
+}
+
+/** Recheck the persisted binding at the write boundary. Return only the committed
+ * row so thread_updated and subsequent agent-settings reads agree. */
+export function persistAgentPermission(
+    db: Pick<DatabaseService, 'getThreadById' | 'updateThread'>,
+    threadId: string,
+    providerId: string,
+    sessionId: string,
+    state: ObservedPermission
+) {
+    const meta = db.getThreadById(threadId)?.metadata as Record<string, unknown> | undefined;
+    const binding = meta?.agentBinding as AgentBinding | undefined;
+    if (!agentMode(meta) || binding?.providerId !== providerId || binding.sessionId !== sessionId || binding.command !== 'zcode-acp') return;
+    if (!validPlanTransition(state, state.proof, meta?.agentPermission, meta?.agentPermissionBeforePlan) || meta?.agentPermission === state.current) return;
+    return db.updateThread(threadId, { metadata: permissionMetadata(meta, state) as never });
+}
+
+/** The SDK delivers mode changes as notifications without updating sessionResponse.
+ * Patch only the current session's mode catalog. A DSH permission select has separate semantics. */
+export function confirmedModeUpdate(
+    model: AcpLanguageModelLike,
+    owner: unknown,
+    update: Record<string, unknown>,
+    commit?: (state: ObservedPermission) => boolean
+) {
+    const modes = model.sessionResponse?.modes;
+    if (!owner || owner !== model.sessionId || !modes || update.sessionUpdate !== 'current_mode_update') return;
+    if (model.sessionResponse?.configOptions?.some(option => option.id === 'permission_preset')) return;
+    const current = update.currentModeId;
+    const { options } = permissionState(model);
+    if (typeof current !== 'string') return;
+    const proof = update._meta as Record<string, unknown> | undefined;
+    if (!proof || !validPlanTransition({ current, options }, proof, modes.currentModeId, modes._meta?.zcodeBaseMode)) return;
+    const state = { current, options, proof };
+    if (commit && !commit(state)) return;
+    model.sessionResponse = { ...model.sessionResponse, modes: { ...modes, currentModeId: current, _meta: proof } };
+    return state;
+}
+
 /** Confirm the effective state of this exact live session, including changes to the option catalog. */
-export async function setPermission(model: AcpLanguageModelLike, value: string) {
+export async function setPermission(model: AcpLanguageModelLike, value: string, command?: string | null) {
     const select = model.sessionResponse?.configOptions?.find(item => item.id === 'permission_preset');
     if (select !== undefined) {
         const { sessionId, connection } = model;
@@ -140,7 +211,17 @@ export async function setPermission(model: AcpLanguageModelLike, value: string) 
     }
     await connection.setSessionMode({ sessionId, modeId: value });
     if (model.sessionId !== sessionId) throw new Error('Permission not confirmed');
-    model.sessionResponse = { ...model.sessionResponse, modes: { ...modes, currentModeId: value } };
+    // A notification may arrive before the setter resolves. Do not retain stale
+    // plan evidence from the previous mode if the adapter only acknowledges the RPC.
+    const live = model.sessionResponse?.modes;
+    // Retain the known base across an explicit plan setter even if a concurrent
+    // configuration transaction suppressed its notification. No exit bit is inferred.
+    const base = value === 'plan' && modes?.currentModeId !== 'plan' ? modes?.currentModeId : undefined;
+    const proof = typeof base === 'string' ? { zcodeBaseMode: base } : undefined;
+    model.sessionResponse = {
+        ...model.sessionResponse,
+        modes: { ...modes, currentModeId: value, ...(command === 'zcode-acp' ? { _meta: live?.currentModeId === value ? live._meta : proof } : {}) },
+    };
     const state = permissionState(model);
     if (state.current !== value || !state.options.includes(value)) throw new Error('Permission mismatch');
     return state;
@@ -152,11 +233,21 @@ export async function setPermission(model: AcpLanguageModelLike, value: string) 
  * to `build` after compaction), which must not fail every later turn. A session that already
  * agrees is left alone; a value the agent no longer offers is reported as-is, never substituted.
  */
-export async function restoreAgentPermission(model: AcpLanguageModelLike, saved: unknown) {
+export async function restoreAgentPermission(model: AcpLanguageModelLike, saved: unknown, command?: string | null, beforePlan?: unknown) {
     const state = permissionState(model);
-    if (typeof saved !== 'string' || state.current === saved || !state.options.includes(saved)) return state;
+    if (typeof saved !== 'string' || state.current === saved) return state;
+    // Plan is an overlay owned by the running ZCode session. Replaying a stored
+    // value in either direction can undo approval or bypass an active review.
+    if (command === 'zcode-acp' && (saved === 'plan' || state.current === 'plan')) {
+        // An unpersisted blank session may have been recreated at its default.
+        // A missing ZCode record alone does not prove Alma has no older history.
+        if (!validPlanTransition(state, model.sessionResponse?.modes?._meta, saved, beforePlan))
+            throw new Error('ZCode plan state could not be verified. Select the intended permission again in Agent settings before sending.');
+        return state;
+    }
+    if (!state.options.includes(saved)) return state;
     try {
-        return await setPermission(model, saved);
+        return await setPermission(model, saved, command);
     } catch (error) {
         console.warn(`[ACP] Could not restore session permission "${saved}":`, error);
         return permissionState(model);

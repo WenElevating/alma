@@ -634,7 +634,14 @@ func (s *Service) getThread(w http.ResponseWriter, r *http.Request, _ []byte, _ 
 	}
 	id := router.Param(r, "id")
 	live := s.GoOwned != nil && s.GoOwned(id)
-	win := parseThreadWindow(r.URL.Query())
+	query := r.URL.Query()
+	// Node owns the opt-in mobile projection. A Go turn's live parts and
+	// watermark exist only here, so keep its lossless standard snapshot.
+	// Detail reads must never silently turn into a different tail row.
+	if query.Get("view") == "mobile-v1" && (query.Has("detail") || !live && os.Getenv("ALMA_MOBILE_HISTORY") != "0") {
+		return deferWhy("mobile history projection")
+	}
+	win := parseThreadWindow(query)
 	var migrate, tree, dead, heal bool
 	var t *jsonx.Object
 	gone, stale, repair, gallery := false, false, false, false

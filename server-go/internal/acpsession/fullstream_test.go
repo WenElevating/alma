@@ -117,11 +117,12 @@ func TestProcessFullStreamGolden(t *testing.T) {
 		t.Run(c.Name, func(t *testing.T) {
 			side := NewSideChannel()
 			for k, v := range c.SideChannel {
-				side.Record(k, v)
+				side.Record("thread", k, v)
 			}
 			readers := map[string]*scriptedReader{}
 			onErr := 0
 			d := StreamDeps{
+				ThreadID:      "thread",
 				ToolParent:    func(id string) string { return c.Parents[id] },
 				IsAsyncLaunch: func(id string) bool { return slices.Contains(c.Async, id) },
 				TaskSession:   func(id string) string { return c.TaskSessions[id] },
@@ -171,14 +172,14 @@ func TestProcessFullStreamGolden(t *testing.T) {
 
 func TestSideChannelAndSettle(t *testing.T) {
 	c := NewSideChannel()
-	c.Record("a", SideChannelResult{Output: "x"})
-	if r, ok := c.Get("a_dup_3"); !ok || r.Output != "x" {
+	c.Record("thread", "a", SideChannelResult{Output: "x"})
+	if r, ok := c.Get("thread", "a_dup_3"); !ok || r.Output != "x" {
 		t.Fatal("dup base")
 	}
 	for i := range maxSideChannelResults + 5 {
-		c.Record(string(rune('A'+i%26))+jsjson.FormatNumber(float64(i)), SideChannelResult{})
+		c.Record("thread", string(rune('A'+i%26))+jsjson.FormatNumber(float64(i)), SideChannelResult{})
 	}
-	if _, ok := c.Get("a"); ok || len(c.m) != maxSideChannelResults {
+	if _, ok := c.Get("thread", "a"); ok || len(c.m) != maxSideChannelResults {
 		t.Fatal("not bounded")
 	}
 	if s := SettleUnfinishedToolPart("output-available", "o", nil); s.State != "output-available" || s.Output != "o" {
@@ -203,44 +204,121 @@ func TestSideChannelSequenceAndDelete(t *testing.T) {
 	if c.Seq() != 0 {
 		t.Fatalf("initial seq=%d", c.Seq())
 	}
-	c.Record("call_1", SideChannelResult{Output: "first"})
+	c.Record("thread", "call_1", SideChannelResult{Output: "first"})
 	seq1 := c.Seq()
 	if seq1 != 1 {
 		t.Fatalf("seq1=%d", seq1)
 	}
 	// GetSince ignores writes at or before minSeq (exact and _dup_N base).
-	if _, ok := c.GetSince("call_1", seq1); ok {
+	if _, ok := c.GetSince("thread", "call_1", seq1); ok {
 		t.Fatal("GetSince returned stale exact result at minSeq")
 	}
-	if _, ok := c.GetSince("call_1_dup_1", seq1); ok {
+	if _, ok := c.GetSince("thread", "call_1_dup_1", seq1); ok {
 		t.Fatal("GetSince returned stale base result at minSeq")
 	}
-	if r, ok := c.GetSince("call_1_dup_1", seq1-1); !ok || r.Output != "first" {
+	if r, ok := c.GetSince("thread", "call_1_dup_1", seq1-1); !ok || r.Output != "first" {
 		t.Fatalf("GetSince missed valid result: %+v %v", r, ok)
 	}
 	// A newer write advances Seq and becomes visible to GetSince(..., seq1).
-	c.Record("call_1", SideChannelResult{Output: "second"})
-	if r, ok := c.GetSince("call_1_dup_1", seq1); !ok || r.Output != "second" {
+	c.Record("thread", "call_1", SideChannelResult{Output: "second"})
+	if r, ok := c.GetSince("thread", "call_1_dup_1", seq1); !ok || r.Output != "second" {
 		t.Fatalf("GetSince missed newer result: %+v %v", r, ok)
 	}
 	// Delete removes both exact and _dup_N base entries.
-	c.Record("call_2", SideChannelResult{Output: "base"})
-	c.Record("call_2_dup_1", SideChannelResult{Output: "dup"})
-	c.Delete("call_2_dup_1")
-	if _, ok := c.Get("call_2"); ok {
+	c.Record("thread", "call_2", SideChannelResult{Output: "base"})
+	c.Record("thread", "call_2_dup_1", SideChannelResult{Output: "dup"})
+	c.Delete("thread", "call_2_dup_1")
+	if _, ok := c.Get("thread", "call_2"); ok {
 		t.Fatal("Delete(dup) left base entry")
 	}
-	if _, ok := c.Get("call_2_dup_1"); ok {
+	if _, ok := c.Get("thread", "call_2_dup_1"); ok {
 		t.Fatal("Delete(dup) left exact entry")
 	}
 	// Clear drops entries while keeping Seq monotonic.
 	beforeClear := c.Seq()
-	c.Clear()
-	if _, ok := c.Get("call_1"); ok {
+	c.BeginAttempt("thread")
+	if _, ok := c.Get("thread", "call_1"); ok {
 		t.Fatal("Clear left entry")
 	}
 	if c.Seq() != beforeClear {
 		t.Fatalf("Clear reset Seq from %d to %d", beforeClear, c.Seq())
+	}
+}
+
+func TestACPToolTerminalOrder(t *testing.T) {
+	const missing = "AI_NoSuchToolError: Model tried to call unavailable tool 'acp.acp_provider_agent_dynamic_tool'. No tools are available."
+	for _, tc := range []struct {
+		name           string
+		events         []ai.StreamPart
+		state, errText string
+	}{
+		{"registration then success", []ai.StreamPart{{Type: "tool-error", Error: missing}, {Type: "tool-result", Output: "done"}}, "output-available", ""},
+		{"registration after success", []ai.StreamPart{{Type: "tool-result", Output: "done"}, {Type: "tool-error", Error: missing}}, "output-available", ""},
+		{"real error then late result", []ai.StreamPart{{Type: "tool-error", Error: "denied"}, {Type: "tool-result", Output: "late"}}, "output-error", "denied"},
+		{"late input cannot reopen failure", []ai.StreamPart{{Type: "tool-error", Error: "denied"}, {Type: "tool-call"}, {Type: "tool-result", Output: "late"}}, "output-error", "denied"},
+		{"real error after registration", []ai.StreamPart{{Type: "tool-error", Error: missing}, {Type: "tool-error", Error: "exit 1"}}, "output-error", "exit 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var last ai.UIMessage
+			err := ProcessFullStream(func(yield func(ai.StreamPart) bool) {
+				if !yield(ai.StreamPart{Type: "tool-input-start", ID: "c", ToolName: "Bash"}) {
+					return
+				}
+				for _, part := range tc.events {
+					part.ToolCallID = "c"
+					if !yield(part) {
+						return
+					}
+				}
+			}, StreamDeps{}, func(m ai.UIMessage) bool { last = m; return true })
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := last.Parts[0]
+			if p.State != tc.state || (tc.errText == "" && (p.ErrorText != nil || p.Output != "done")) ||
+				(tc.errText != "" && (p.ErrorText == nil || *p.ErrorText != tc.errText)) {
+				t.Fatalf("state=%s, output=%v, error=%v", p.State, p.Output, p.ErrorText)
+			}
+		})
+	}
+}
+
+func TestParallelThreadsDoNotShareCallIDs(t *testing.T) {
+	side := NewSideChannel()
+	fence := side.BeginAttempt("B")
+	var last ai.UIMessage
+	err := ProcessFullStream(func(yield func(ai.StreamPart) bool) {
+		if !yield(ai.StreamPart{Type: "tool-input-start", ID: "1", ToolName: "Write"}) {
+			return
+		}
+		side.Record("A", "1", SideChannelResult{Denied: true, IsError: true, Output: "private denial"})
+		yield(ai.StreamPart{Type: "tool-result", ToolCallID: "1", Output: "in B"})
+	}, StreamDeps{ThreadID: "B", MinSideSeq: fence, SideChannel: side}, func(m ai.UIMessage) bool { last = m; return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := last.Parts[0]; p.State != "output-available" || p.ErrorText != nil || p.Output != "in B" {
+		t.Fatalf("A's denial poisoned B's result: %+v", p)
+	}
+}
+
+func TestSideChannelDenialPrecedesLateStreamResult(t *testing.T) {
+	side := NewSideChannel()
+	var last ai.UIMessage
+	err := ProcessFullStream(func(yield func(ai.StreamPart) bool) {
+		if !yield(ai.StreamPart{Type: "tool-input-start", ID: "c", ToolName: "Write"}) {
+			return
+		}
+		side.Record("thread", "c", SideChannelResult{Denied: true, IsError: true, Output: "not now", ApprovalDecision: jsjson.Obj("action", "deny")})
+		yield(ai.StreamPart{Type: "tool-result", ToolCallID: "c", Output: "late"})
+	}, StreamDeps{ThreadID: "thread", SideChannel: side}, func(m ai.UIMessage) bool { last = m; return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := last.Parts[0]
+	if p.State != "permission-denied" || p.ErrorText == nil || *p.ErrorText != "Permission denied (not now)" || p.Output != nil ||
+		jsjson.MarshalString(p.Extra) != `{"toolName":"Write","approvalDecision":{"action":"deny"}}` {
+		t.Fatalf("lost denial: %+v", p)
 	}
 }
 
@@ -257,7 +335,7 @@ func TestProcessFullStreamDuplicateAndCrossTurnSideChannelGuard(t *testing.T) {
 			return
 		}
 		// Tool 1 finishes via tool_call_update side channel (and stream result).
-		side.Record("dup", SideChannelResult{Output: "first-out"})
+		side.Record("thread", "dup", SideChannelResult{Output: "first-out"})
 		if !yield(ai.StreamPart{Type: "tool-result", ToolCallID: "dup", Output: "first-out"}) {
 			return
 		}
@@ -269,11 +347,11 @@ func TestProcessFullStreamDuplicateAndCrossTurnSideChannelGuard(t *testing.T) {
 			return
 		}
 		// Later, Tool 2 reports its own result via side channel.
-		side.Record("dup", SideChannelResult{Output: "second-out"})
+		side.Record("thread", "dup", SideChannelResult{Output: "second-out"})
 		yield(ai.StreamPart{Type: "finish"})
 	}
 	var snaps []ai.UIMessage
-	if err := ProcessFullStream(stream, StreamDeps{SideChannel: side}, func(m ai.UIMessage) bool {
+	if err := ProcessFullStream(stream, StreamDeps{ThreadID: "thread", SideChannel: side}, func(m ai.UIMessage) bool {
 		snaps = append(snaps, m)
 		return true
 	}); err != nil {
@@ -304,11 +382,11 @@ func TestProcessFullStreamDuplicateAndCrossTurnSideChannelGuard(t *testing.T) {
 		if !yield(ai.StreamPart{Type: "tool-call", ToolCallID: "dup", ToolName: "Bash", Input: jsjson.Obj("command", "turn2")}) {
 			return
 		}
-		side.Record("dup", SideChannelResult{Output: "turn2-out"})
+		side.Record("thread", "dup", SideChannelResult{Output: "turn2-out"})
 		yield(ai.StreamPart{Type: "finish"})
 	}
 	var snaps2 []ai.UIMessage
-	if err := ProcessFullStream(stream2, StreamDeps{SideChannel: side, MinSideSeq: turn2MinSeq}, func(m ai.UIMessage) bool {
+	if err := ProcessFullStream(stream2, StreamDeps{ThreadID: "thread", SideChannel: side, MinSideSeq: turn2MinSeq}, func(m ai.UIMessage) bool {
 		snaps2 = append(snaps2, m)
 		return true
 	}); err != nil {

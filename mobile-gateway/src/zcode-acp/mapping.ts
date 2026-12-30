@@ -20,6 +20,10 @@ const MODES: readonly { id: string; name: string; description: string }[] = [
     { id: 'yolo', name: 'Full access', description: 'Edit and run commands with fewer confirmations.' },
 ];
 
+export function isZcodeMode(value: unknown): value is string {
+    return typeof value === 'string' && MODES.some(mode => mode.id === value);
+}
+
 /**
  * 从 ACP prompt 内容块中提取文本。
  *
@@ -167,9 +171,8 @@ export function toAcpModels(
  * @returns ACP modes 块。
  */
 export function toAcpModes(current?: string): { currentModeId: string; availableModes: { id: string; name: string; description: string }[] } {
-    const known = MODES.some(mode => mode.id === current);
     return {
-        currentModeId: known && current !== undefined ? current : 'build',
+        currentModeId: isZcodeMode(current) ? current : 'build',
         availableModes: MODES.map(mode => ({ ...mode })),
     };
 }

@@ -4,6 +4,11 @@ import { parseThreadWindow, THREAD_WINDOW_MAX, windowActivePath } from './thread
 const path = Array.from({ length: 10_000 }, (_, i) => `m${i}`);
 
 describe('windowActivePath', () => {
+    it('looks up a single storage row only on the current path, even if a legacy tail was included', () => {
+        expect(windowActivePath(['u', 'a', 'u2'], { detail: 'a', tail: 1 })).toEqual({ ids: ['a'], offset: 1, total: 3 });
+        expect(windowActivePath(['u', 'a'], { detail: 'other-branch' })).toBeNull();
+    });
+
     it('gives the last N for a tail', () => {
         const w = windowActivePath(path, { tail: 200 })!;
         expect(w.ids).toHaveLength(200);

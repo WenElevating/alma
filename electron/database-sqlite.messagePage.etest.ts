@@ -12,6 +12,21 @@ beforeEach(async () => {
 });
 afterEach(() => db.close());
 describe('bounded original message pages in real SQLite', () => {
+    it('allows detail reads only for an active row in this thread and leaves the original payload intact', () => {
+        const thread = db.createThread('Mobile detail');
+        const other = db.createThread('Different conversation');
+        const msg = { id: 'message-id', role: 'assistant' as const, parts: [{ type: 'reasoning' as const, text: '思考'.repeat(10_000) }] };
+        const active = db.addMessage(thread.id, msg)[0];
+        const foreign = db.addMessage(other.id, { ...msg, id: 'foreign' })[0];
+        const hidden = db.addMessage(thread.id, { ...msg, id: 'inactive' }, { appendToActivePath: false })[0];
+        db.updateThread(thread.id, { metadata: { activePath: [active.id], _activePathRebuilt: true } });
+        expect(db.getThreadWithMessages(thread.id, { detail: foreign.id })).toBeNull();
+        expect(db.getThreadWithMessages(thread.id, { detail: hidden.id })).toBeNull();
+        const detail = db.getThreadWithMessages(thread.id, { detail: active.id });
+        expect(detail?.messages.map(m => m.id)).toEqual([active.id]);
+        expect(detail?.messages[0].message.parts).toEqual(msg.parts);
+    });
+
     it('pages the selected branch in active order without including another version', () => {
         const thread = db.createThread('TIME-CROSS-02');
         const add = (id: string, text: string, append = true) =>

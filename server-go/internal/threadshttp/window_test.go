@@ -1,14 +1,48 @@
 package threadshttp
 
 import (
+	"database/sql"
 	"fmt"
 	"net/url"
 	"slices"
 	"testing"
 
 	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/router"
 	"github.com/yetone/alma/server-go/internal/routetest"
 )
+
+func TestB22MobileHistoryRouting(t *testing.T) {
+	t.Setenv("ALMA_MOBILE_HISTORY", "1")
+	db, reg, _ := setupB22(t, nil)
+	settled(t, db)
+	const page = "/api/threads/t?view=mobile-v1&tail=1"
+	const detail = page + "&detail=u"
+	isDefer(t, reg, "GET", page, "")
+	isDefer(t, reg, "GET", "/api/threads/t?before=a&limit=10&view=mobile-v1", "")
+	isDefer(t, reg, "GET", detail, "")
+	routetest.Obj(t, reg, "GET", "/api/threads/t?view=other&tail=1", "", 200)
+
+	// A Go-owned live snapshot needs its in-process overlay. Node cannot
+	// reconstruct this watermark from the database alone.
+	goReg := router.New("")
+	Register(goReg, &Service{
+		DB:      func() *sql.DB { return db },
+		GoOwned: func(string) bool { return true },
+		OverlayLive: func(_ string, thread *jsonx.Object) bool {
+			thread.Set("overlay", true)
+			return true
+		},
+	})
+	if got := routetest.Obj(t, goReg, "GET", page, "", 200); got.Val("overlay") != true {
+		t.Fatal("Go turn lost its live overlay")
+	}
+	isDefer(t, goReg, "GET", detail, "")
+
+	t.Setenv("ALMA_MOBILE_HISTORY", "0")
+	routetest.Obj(t, reg, "GET", page, "", 200)
+	isDefer(t, reg, "GET", detail, "") // pre-rollback previews still expand
+}
 
 func TestThreadWindow(t *testing.T) {
 	path := make([]string, 10000)

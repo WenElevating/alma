@@ -1001,7 +1001,8 @@ func (s *Service) update(w http.ResponseWriter, r *http.Request, body []byte, ov
 	if !ok {
 		return httpx.ErrDefer
 	}
-	if meta, ok := jsonx.AsObject(in.Val("metadata")); ok && (meta.Has("agentContextMode") || meta.Has("agentBinding") || meta.Has("agentPermission") || meta.Has("agentEffort") || meta.Has("agentEfforts") || meta.Has("agentOptions")) {
+	if meta, ok := jsonx.AsObject(in.Val("metadata")); ok && (meta.Has("agentContextMode") || meta.Has("agentBinding") || meta.Has("agentPermission") ||
+		meta.Has("agentPermissionRevision") || meta.Has("agentPermissionBeforePlan") || meta.Has("agentEffort") || meta.Has("agentEfforts") || meta.Has("agentOptions")) {
 		return httpx.ErrDefer
 	}
 	db, err := s.writeDB()

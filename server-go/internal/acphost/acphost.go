@@ -545,9 +545,8 @@ func (h *Host) recordWindow(key string, window int) {
 }
 
 // SideChannelResult is getSideChannelToolResult(id) from the host's store.
-func (h *Host) SideChannelResult(toolCallID string) (output any, isError, ok bool) {
-	r, ok := h.side.Get(toolCallID)
-	return r.Output, r.IsError, ok
+func (h *Host) SideChannelResult(threadID, toolCallID string) (acpsession.SideChannelResult, bool) {
+	return h.side.Get(threadID, toolCallID)
 }
 
 // onToolResult is handleACPToolExecutionResult.
@@ -560,9 +559,19 @@ func (h *Host) onToolResult(r acpsession.ToolExecutionResult) {
 		}
 		h.deniedIDs[r.ThreadID][r.ToolCallID] = true
 		h.mu.Unlock()
-	}
-	if r.Status == "completed" || r.Status == "failed" {
-		h.side.Record(r.ToolCallID, acpsession.SideChannelResult{Output: r.Output, IsError: r.IsError})
+		// A denial may be reported only here. The stream must keep the
+		// decision when it rewrites the part on the next snapshot.
+		side := acpsession.SideChannelResult{Output: r.Output, IsError: true, Denied: true}
+		if r.ApprovalDecision != nil {
+			side.ApprovalDecision = decisionObj(r.ApprovalDecision)
+		}
+		if !h.side.Record(r.ThreadID, r.ToolCallID, side) {
+			return
+		}
+	} else if r.Status == "completed" || r.Status == "failed" {
+		if !h.side.Record(r.ThreadID, r.ToolCallID, acpsession.SideChannelResult{Output: r.Output, IsError: r.IsError}) {
+			return
+		}
 	}
 	found, err := h.updateToolPart(r)
 	if err != nil {
@@ -589,7 +598,8 @@ func (h *Host) updateToolPart(r acpsession.ToolExecutionResult) (bool, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), hookTimeout)
 	defer cancel()
-	rows, err := db.QueryContext(ctx, `SELECT id, message FROM chat_messages WHERE thread_id = ? ORDER BY timestamp ASC`, r.ThreadID)
+	// Match the stream's newest occurrence when an agent reuses a call id.
+	rows, err := db.QueryContext(ctx, `SELECT id, message FROM chat_messages WHERE thread_id = ? ORDER BY timestamp DESC`, r.ThreadID)
 	if err != nil {
 		return false, err
 	}
@@ -639,8 +649,8 @@ func applyToolResult(raw string, r acpsession.ToolExecutionResult) (updated *jsj
 	pv, _ := msg.Get("parts")
 	parts, _ := pv.([]any)
 	idx := -1
-	for i, pa := range parts {
-		po, isPO := pa.(*jsjson.Object)
+	for i := len(parts) - 1; i >= 0; i-- {
+		po, isPO := parts[i].(*jsjson.Object)
 		if !isPO {
 			continue
 		}
@@ -658,6 +668,10 @@ func applyToolResult(raw string, r acpsession.ToolExecutionResult) (updated *jsj
 		return nil, "", false
 	}
 	part := parts[idx].(*jsjson.Object)
+	prev, text := part.GetString("state"), part.GetString("errorText")
+	if prev == "permission-denied" || (r.Status == "completed" && acpsession.KeepToolFailure(prev, text)) {
+		return nil, "", true
+	}
 	if r.ParentToolCallID != "" && !truthy(part, "parentToolCallId") {
 		part.Set("parentToolCallId", r.ParentToolCallID)
 	}
@@ -676,7 +690,7 @@ func applyToolResult(raw string, r acpsession.ToolExecutionResult) (updated *jsj
 			part.Set("state", "output-error")
 			// A result after the turn settled the part as "no result recorded"
 			// replaces that error, which every client draws (Discord: spaghetti311).
-			if et, _ := part.Get("errorText"); et == nil || et == "" || et == acpsession.NoToolResultRecorded {
+			if text == "" || text == acpsession.NoToolResultRecorded || acpsession.IsRegistrationError(text) {
 				text, _ := r.Output.(string)
 				if text == "" {
 					text = "Tool execution failed"

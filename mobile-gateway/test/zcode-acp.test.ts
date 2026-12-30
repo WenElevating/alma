@@ -3,19 +3,24 @@
  * session/new 模型/模式目录、prompt 事件投影、权限与提问往返、模型/模式切换与取消。
  */
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { ZcodeAcpServer } from '../src/zcode-acp/server.ts';
 import { FakeZcodeHost, fakeSpawnFactory } from './zcode/fake-host.ts';
 
-function bridge(t: test.TestContext) {
+function bridge(t: test.TestContext, env?: Record<string, string>) {
     const host = new FakeZcodeHost();
     host.defaultResponses['session/send'] = {};
     const client = new AcpTestClient();
     const server = new ZcodeAcpServer({
         zcodeEntry: 'fake.cjs',
         cwd: '/tmp/demo',
+        env,
         input: client.input,
         output: client.output,
         spawnImpl: fakeSpawnFactory(host) as never,
@@ -33,6 +38,134 @@ function bridge(t: test.TestContext) {
 }
 
 const prompt = { sessionId: 'new-1', prompt: [{ type: 'text', text: 'hello' }] };
+
+const modeEvent = (seq: number, planEnabled: boolean, mode = 'guarded') => ({
+    sessionId: 'new-1',
+    seq,
+    type: 'session.updated',
+    payload: { mode, planEnabled, previousMode: mode, previousPlanEnabled: !planEnabled },
+});
+
+function modeNotifications(client: AcpTestClient) {
+    return client.notifications
+        .filter(frame => frame.method === 'session/update' && frame.params.sessionId === 'new-1')
+        .map(frame => frame.params.update as Record<string, unknown>)
+        .filter(update => update.sessionUpdate === 'current_mode_update')
+        .map(update => update.currentModeId);
+}
+
+test('ZCode plan is a separate bit over the base mode, including on resume and after approval', async t => {
+    const { host, client } = bridge(t);
+    host.defaultResponses['session/resume'] = { session: { sessionId: 'new-1', mode: 'guarded' }, runtime: { eventSeq: 6 } };
+    host.defaultResponses['session/events'] = { events: [modeEvent(5, true), modeEvent(3, false)] };
+    const loaded = (await client.request('session/load', { sessionId: 'new-1' })) as { modes: { currentModeId: string } };
+    assert.equal(loaded.modes.currentModeId, 'plan');
+    const active = client.request('session/prompt', prompt);
+    await host.waitFor(f => f.method === 'session/send');
+    host.push('session/event', modeEvent(4, false));
+    host.push('session/event', { ...modeEvent(7, false), sessionId: 'foreign' });
+    host.push('session/event', { ...modeEvent(8, false), payload: { mode: 'guarded' } });
+    host.push('session/event', modeEvent(9, false, 'unknown'));
+    host.push('session/event', modeEvent(10, false));
+    host.push('session/event', modeEvent(10, true));
+    host.push('session/event', { seq: 11, sessionId: 'new-1', type: 'turn.completed', payload: {} });
+    await active;
+    assert.deepEqual(modeNotifications(client), ['guarded']);
+});
+
+test('a completed ExitPlanMode reads back the exact session if its mode notification was lost', async t => {
+    const { host, client } = bridge(t);
+    host.defaultResponses['session/create'] = { session: { sessionId: 'new-1', mode: 'plan' } };
+    host.defaultResponses['session/read'] = { session: { sessionId: 'new-1', mode: 'guarded' }, runtime: { eventSeq: 8 } };
+    host.defaultResponses['session/events'] = { events: [modeEvent(6, false)] };
+    await client.request('session/new', {});
+    const active = client.request('session/prompt', prompt);
+    await host.waitFor(f => f.method === 'session/send');
+    const tool = (seq: number, payload: object) => host.push('session/event', { seq, sessionId: 'new-1', type: 'tool.updated', payload });
+    tool(4, { toolCallId: 'c', kind: 'scheduled', toolName: 'ExitPlanMode' });
+    tool(7, { toolCallId: 'c', kind: 'result', result: { success: true } });
+    host.push('session/event', { seq: 8, sessionId: 'new-1', type: 'turn.completed', payload: {} });
+    await active;
+    assert.deepEqual(modeNotifications(client), ['guarded']);
+});
+
+test('a rejection or a bare base mode cannot prove a plan exit', async t => {
+    const { host, client } = bridge(t);
+    host.defaultResponses['session/create'] = { session: { sessionId: 'new-1', mode: 'plan' } };
+    host.defaultResponses['session/read'] = { session: { sessionId: 'new-1', mode: 'guarded' }, runtime: { eventSeq: 6 } };
+    host.defaultResponses['session/events'] = { events: [{ ...modeEvent(2, false), sessionId: 'another' }] };
+    await client.request('session/new', {});
+    const active = client.request('session/prompt', prompt);
+    await host.waitFor(f => f.method === 'session/send');
+    host.push('session/event', {
+        seq: 3,
+        sessionId: 'new-1',
+        type: 'tool.updated',
+        payload: { toolCallId: 'no', toolName: 'ExitPlanMode', kind: 'result', result: { success: false } },
+    });
+    host.push('session/event', {
+        seq: 4,
+        sessionId: 'new-1',
+        type: 'tool.updated',
+        payload: { toolCallId: 'revise', toolName: 'ExitPlanMode', kind: 'result', result: { success: true } },
+    });
+    host.push('session/event', { seq: 6, sessionId: 'new-1', type: 'turn.completed', payload: {} });
+    await active;
+    assert.deepEqual(modeNotifications(client), []);
+});
+
+test('a delayed readback cannot overwrite a newer explicit plan or replay a previous exit', async t => {
+    const { host, client } = bridge(t);
+    host.defaultResponses['session/create'] = { session: { sessionId: 'new-1', mode: 'guarded' } };
+    delete host.defaultResponses['session/read'];
+    host.defaultResponses['session/events'] = { events: [modeEvent(1, false)] };
+    await client.request('session/new', {});
+    const active = client.request('session/prompt', prompt);
+    await host.waitFor(f => f.method === 'session/send');
+    const result = (seq: number) =>
+        host.push('session/event', {
+            seq,
+            sessionId: 'new-1',
+            type: 'tool.updated',
+            payload: { kind: 'result', toolName: 'ExitPlanMode', toolCallId: 'review-' + seq, result: { success: true } },
+        });
+    host.push('session/event', modeEvent(2, true));
+    result(3);
+    const read = await host.waitFor(f => f.method === 'session/read');
+    host.push('session/event', modeEvent(4, true));
+    host.respond(read.id!, { session: { sessionId: 'new-1', mode: 'guarded', planEnabled: false }, runtime: { eventSeq: 3 } });
+    host.defaultResponses['session/read'] = { session: { sessionId: 'new-1', mode: 'guarded' }, runtime: { eventSeq: 6 } };
+    result(5);
+    host.push('session/event', { seq: 6, sessionId: 'new-1', type: 'turn.completed', payload: {} });
+    await active;
+    assert.deepEqual(modeNotifications(client), ['plan']);
+});
+
+test('a cold resume reads only matching persisted plan evidence from the configured ZCode database', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'zcode-mode-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, 'db.sqlite');
+    const { host, client } = bridge(t, { ZCODE_SESSION_DB_PATH: file });
+    const resume = async (id: string) => {
+        host.defaultResponses['session/resume'] = { session: { sessionId: id, mode: 'guarded' }, runtime: { eventSeq: 0 } };
+        return (await client.request('session/load', { sessionId: id })) as {
+            modes: { currentModeId: string; _meta?: { zcodePlanEnabled?: boolean } };
+        };
+    };
+    assert.equal((await resume('missing')).modes._meta?.zcodePlanEnabled, undefined);
+    assert.equal(existsSync(file), false);
+    const db = new DatabaseSync(file);
+    db.exec('CREATE TABLE session_entry (session_id TEXT, type TEXT, data TEXT)');
+    const write = db.prepare("INSERT INTO session_entry VALUES(?,'runtime/execution_state',?)");
+    write.run('active', JSON.stringify({ mode: 'guarded', planEnabled: true }));
+    write.run('done', JSON.stringify({ mode: 'guarded', planEnabled: false }));
+    write.run('stale', JSON.stringify({ mode: 'yolo', planEnabled: false }));
+    db.close();
+    assert.equal((await resume('active')).modes.currentModeId, 'plan');
+    assert.equal((await resume('done')).modes._meta?.zcodePlanEnabled, false);
+    assert.equal((await resume('stale')).modes._meta?.zcodePlanEnabled, undefined);
+    assert.equal((await resume('foreign')).modes._meta?.zcodePlanEnabled, undefined);
+});
 
 test('ACP refuses an unsubscribed new or resumed session and accepts a later successful load', async t => {
     const { host, client } = bridge(t);

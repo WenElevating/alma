@@ -9,7 +9,7 @@ import {
     withInactivityTimeout,
     type InactivityTimerResetRef,
 } from './stream-inactivity';
-import { parseThreadWindow } from './threadWindow';
+import { mobileHistoryDetail, mobileHistoryPage, threadReadOptions } from './mobileThreadHistory';
 import { parseWslList, ResolvePathError, resolveWorkspaceForPath, terminalCwdWithin, wslGitEnv, wslUncDirs } from './workspaceResolvePath';
 import { cronNextRunAt } from './services/cronNextRun';
 import { GENERATION_RETRY_MAX, GenerationRetryBudget } from './services/generationRetryBudget';
@@ -88,7 +88,7 @@ import { createOpenRouter } from '@openrouter/ai-sdk-provider';
 import { generateImageAsynchronously } from './async-image-generation';
 import { createAzure } from '@ai-sdk/azure';
 import type { createACPProvider } from '@mcpc-tech/acp-ai-provider';
-import { loadAcpSdk } from './acp-sdk';
+import { acpStreamTools, loadAcpSdk } from './acp-sdk';
 import {
     streamText,
     generateText,
@@ -386,7 +386,17 @@ import {
 import { isCodexAcpCommand, readCodexCatalog, withCodexCatalog } from './codex-model-catalog';
 import { acpMappedModelIds, resolveAcpProxyModel } from './acp-proxy-model';
 import { acpReplayBudgetBytes, acpReplayBudgetTokens, boundAcpReplayMessages } from './acp-replay-budget';
-import { agentMode, runNativeTurn, steerNativeTurn, setPermission, permissionState, restoreAgentPermission, type AgentBinding } from './agent-context';
+import {
+    agentMode,
+    runNativeTurn,
+    steerNativeTurn,
+    setPermission,
+    permissionState,
+    permissionMetadata,
+    persistAgentPermission,
+    restoreAgentPermission,
+    type AgentBinding,
+} from './agent-context';
 import { DshDefaults, selectDshDefault } from './dsh-defaults';
 import { findThoughtLevelConfigOption, resolveAcpEffortValue } from './acp-session-model';
 import { extractTrailingAcpNotices, setAcpPendingNotices } from './acp-system-prompt';
@@ -1007,7 +1017,19 @@ import { cancelPendingQuestionsForThread, requestUserQuestion, subscribeUserQues
 import { approveWaitingRequests, autoApproveOn, requestToolApproval, subscribeToolApprovals, threadWaitsOnUser, useGoServer as useGoToolApprovals } from './tool-approval';
 import { installedAppIcon, installedAppsSupported, listInstalledApps } from './installed-apps';
 import { siteIcon } from './site-icon';
-import { getSideChannelSeq, getSideChannelToolResult, NO_TOOL_RESULT_RECORDED, recordSideChannelToolResult, settleUnfinishedToolPart } from './toolPartSettlement';
+import {
+    clearSideChannelToolResults,
+    deleteSideChannelToolResult,
+    getSideChannelSeq,
+    getSideChannelToolResult,
+    isAcpRegistrationError,
+    isRepeatedAcpCompletion,
+    isUnfinishedToolState,
+    keepAcpToolFailure,
+    NO_TOOL_RESULT_RECORDED,
+    recordSideChannelToolResult,
+    settleUnfinishedToolPart,
+} from './toolPartSettlement';
 import { uniqueNamesGenerator, adjectives, animals } from 'unique-names-generator';
 import { providerIconOf } from './provider-icon';
 import { magpieConnectTarget } from './magpie-provider';
@@ -2392,7 +2414,7 @@ async function* resilientAsyncIterable<T>(source: AsyncIterable<T>, onError?: (e
  */
 async function* processACPFullStream(
     fullStream: AsyncIterable<TextStreamPart<ToolSet>>,
-    options?: { onError?: (error: unknown) => void; minSideSeq?: number }
+    options: { threadId: string; onError?: (error: unknown) => void; minSideSeq: number }
 ): AsyncGenerator<UIMessage> {
     const parts: UIPart[] = [];
     let currentTextId: string | null = null;
@@ -2412,7 +2434,8 @@ async function* processACPFullStream(
             toolName: string;
             args: any;
             argsText: string; // Accumulated JSON text for streaming tool input
-            state: 'input-streaming' | 'input-available' | 'output-available' | 'output-error';
+            state: 'input-streaming' | 'input-available' | 'output-available' | 'output-error' | 'permission-denied';
+            approvalDecision?: unknown;
             output?: any;
             error?: string;
             partIndex: number;
@@ -2494,6 +2517,7 @@ async function* processACPFullStream(
     // yield rewrites the stored row from that state.
     const adoptSideChannelResult = (tool: {
         toolCallId: string;
+        approvalDecision?: unknown;
         originalPartId?: string;
         partIndex: number;
         state: string;
@@ -2503,17 +2527,16 @@ async function* processACPFullStream(
         asyncAgentLaunched?: boolean;
         minSideSeq?: number;
     }) => {
-        if (tool.state !== 'input-streaming' && tool.state !== 'input-available') return;
+        if (!isUnfinishedToolState(tool.state) && !isAcpRegistrationError(tool.error)) return;
         const minSeq = tool.minSideSeq ?? 0;
-        const side =
-            getSideChannelToolResult(tool.toolCallId, minSeq) ??
-            (tool.originalPartId ? getSideChannelToolResult(tool.originalPartId, minSeq) : undefined);
+        const side = getSideChannelToolResult(options.threadId, tool.toolCallId, minSeq);
         if (!side) return;
         applyAcpParent(tool as ReturnType<typeof findToolById>);
-        const settled = settleUnfinishedToolPart({ state: tool.state, output: tool.output } as Record<string, unknown>, side);
+        const settled = settleUnfinishedToolPart({ state: tool.state, output: tool.output, errorText: tool.error }, side);
         tool.state = settled.state as typeof tool.state;
-        if (settled.state === 'output-error') tool.error = settled.errorText as string;
-        else tool.output = settled.output;
+        tool.error = settled.errorText;
+        tool.output = settled.output;
+        if (side.denied) tool.approvalDecision = side.approvalDecision;
     };
 
     // Helper to build current UIMessage
@@ -2554,6 +2577,7 @@ async function* processACPFullStream(
                 state: tool.state,
                 ...(tool.output !== undefined ? { output: tool.output } : {}),
                 ...(tool.error !== undefined ? { errorText: tool.error } : {}),
+                ...(tool.approvalDecision ? { approvalDecision: tool.approvalDecision } : {}),
                 ...(tool.providerExecuted !== undefined ? { providerExecuted: tool.providerExecuted } : {}),
                 ...(tool.parentToolCallId ? { parentToolCallId: tool.parentToolCallId } : {}),
                 ...(tool.asyncAgentLaunched ? { asyncAgentLaunched: true } : {}),
@@ -2581,6 +2605,23 @@ async function* processACPFullStream(
             if (mapped) return mapped;
         }
         return toolCalls.get(id);
+    };
+
+    // An earlier duplicate may still be waiting when the latest one has
+    // already settled. Both result and error events must target the same call.
+    const findToolForResult = (id: string) => {
+        let target = findToolById(id);
+        if (target && !isUnfinishedToolState(target.state)) {
+            for (const tool of toolCalls.values()) {
+                if (tool.originalPartId === id && isUnfinishedToolState(tool.state)) {
+                    target = tool;
+                    break;
+                }
+            }
+        }
+        // A denial may have arrived between the last yield and this event.
+        if (target) adoptSideChannelResult(target);
+        return target;
     };
 
     // ACP subagent nesting: the parent Task linkage (parent_tool_use_id, forwarded by
@@ -2767,6 +2808,7 @@ async function* processACPFullStream(
                         // Duplicate detected! Generate unique id by appending counter
                         duplicateCounter++;
                         toolCallId = `${part.id}_dup_${duplicateCounter}`;
+                        deleteSideChannelToolResult(options.threadId, toolCallId);
                         minSideSeq = Math.max(minSideSeq, getSideChannelSeq());
                         console.warn(`[processACPFullStream] Duplicate tool_use id detected: ${part.id}, using ${toolCallId} instead`);
                     }
@@ -2815,7 +2857,7 @@ async function* processACPFullStream(
                 case 'tool-input-delta': {
                     const tool = findToolById(part.id);
                     if (tool) {
-                        tool.state = 'input-streaming';
+                        if (isUnfinishedToolState(tool.state)) tool.state = 'input-streaming';
 
                         // Accumulate JSON text from delta
                         const delta = (part as any).delta as string;
@@ -2842,7 +2884,7 @@ async function* processACPFullStream(
 
                         // Update the part state in parts array
                         if (parts[tool.partIndex]) {
-                            (parts[tool.partIndex] as any).state = 'input-streaming';
+                            Object.assign(parts[tool.partIndex], { state: tool.state });
                         }
                         yield buildUIMessage();
                     }
@@ -2851,7 +2893,7 @@ async function* processACPFullStream(
 
                 case 'tool-input-end': {
                     const tool = findToolById(part.id);
-                    if (tool) {
+                    if (tool && isUnfinishedToolState(tool.state)) {
                         applyAcpParent(tool);
                         tool.state = 'input-available';
                         if (parts[tool.partIndex]) {
@@ -2872,10 +2914,9 @@ async function* processACPFullStream(
                         // Extract the actual args if wrapped
                         const toolInput = rawInput.args && typeof rawInput.args === 'object' ? rawInput.args : rawInput;
                         tool.args = toolInput;
-                        tool.state = 'input-available';
+                        if (isUnfinishedToolState(tool.state)) tool.state = 'input-available';
                         if (parts[tool.partIndex]) {
-                            (parts[tool.partIndex] as any).input = toolInput;
-                            (parts[tool.partIndex] as any).state = 'input-available';
+                            Object.assign(parts[tool.partIndex], { input: toolInput, state: tool.state });
                         }
                         yield buildUIMessage();
                     }
@@ -2883,20 +2924,13 @@ async function* processACPFullStream(
                 }
 
                 case 'tool-result': {
-                    let tool = findToolById(part.toolCallId);
-                    // If the found tool already has a terminal state, search for an
-                    // incomplete duplicate. ACP providers may return multiple tool_use
-                    // blocks with the same id, so the direct lookup can land on a tool
-                    // that was already resolved by an earlier tool-result event.
-                    if (tool && (tool.state === 'output-available' || tool.state === 'output-error')) {
-                        for (const [, t] of toolCalls) {
-                            if (t.originalPartId === part.toolCallId && t.state !== 'output-available' && t.state !== 'output-error') {
-                                tool = t;
-                                break;
-                            }
-                        }
-                    }
+                    const tool = findToolForResult(part.toolCallId);
                     if (tool) {
+                        if (keepAcpToolFailure(tool.state, tool.error)) {
+                            // The side channel may just have supplied this denial.
+                            yield buildUIMessage();
+                            break;
+                        }
                         applyAcpParent(tool);
                         // A Task's result closes its subagent: take its last words first.
                         if (tool.originalPartId) syncSubagentText(tool.originalPartId);
@@ -2905,10 +2939,13 @@ async function* processACPFullStream(
                         // AI SDK uses 'output' for tool results
                         const toolOutput = (part as any).output ?? (part as any).result;
                         tool.output = toolOutput;
+                        delete tool.error;
                         tool.state = 'output-available';
-                        if (parts[tool.partIndex]) {
-                            (parts[tool.partIndex] as any).output = toolOutput;
-                            (parts[tool.partIndex] as any).state = 'output-available';
+                        const stored = parts[tool.partIndex] as { state: string; output?: unknown; errorText?: string } | undefined;
+                        if (stored) {
+                            delete stored.errorText;
+                            stored.output = toolOutput;
+                            stored.state = tool.state;
                         }
                         yield buildUIMessage();
                     }
@@ -2916,19 +2953,11 @@ async function* processACPFullStream(
                 }
 
                 case 'tool-error': {
-                    let tool = findToolById(part.toolCallId);
-                    // Same duplicate-id fallback as tool-result above
-                    if (tool && (tool.state === 'output-available' || tool.state === 'output-error')) {
-                        for (const [, t] of toolCalls) {
-                            if (t.originalPartId === part.toolCallId && t.state !== 'output-available' && t.state !== 'output-error') {
-                                tool = t;
-                                break;
-                            }
-                        }
-                    }
-                    if (tool) {
+                    const tool = findToolForResult(part.toolCallId);
+                    if (tool && tool.state !== 'permission-denied') {
                         applyAcpParent(tool);
                         const errorText = typeof part.error === 'string' ? part.error : String(part.error);
+                        if (isAcpRegistrationError(errorText) && !isUnfinishedToolState(tool.state)) break;
                         tool.error = errorText;
                         tool.state = 'output-error';
                         if (parts[tool.partIndex]) {
@@ -5311,6 +5340,13 @@ export class APIServer {
         acpSessionManager.onAgentPreview = (threadId, preview) => {
             this.broadcastThreadSync('agent_preview', { threadId, ...preview });
         };
+        acpSessionManager.onAgentPermission = (threadId, providerId, sessionId, state) => {
+            // An explicit settings PUT owns its write until all configuration is confirmed.
+            if (this.configuringAgents.has(threadId)) return false;
+            const updated = persistAgentPermission(databaseService, threadId, providerId, sessionId, state);
+            if (updated) this.broadcastThreadSync('thread_updated', updated);
+            return !!updated;
+        };
         // Any ACP session update (tool progress, plan, usage, …) proves the agent is alive:
         // reset the turn's stream inactivity watchdog so a long tool isn't cut off as silent.
         acpSessionManager.onSessionActivity = (threadId: string) => {
@@ -5346,30 +5382,27 @@ export class APIServer {
         try {
             const { toolCallId, output, isError, status, threadId, approvalDecision } = result;
 
-            // Track permission denials for ACP auto-continuation and timer management
+            // Each stream yield rewrites the stored row. Remember both results
+            // and denials even if the tool part has not reached the DB yet.
             if (status === 'permission-denied') {
                 this.acpPermissionDeniedThreads.add(threadId);
                 if (!this.deniedAcpToolCallIds.has(threadId)) {
                     this.deniedAcpToolCallIds.set(threadId, new Set());
                 }
                 this.deniedAcpToolCallIds.get(threadId)!.add(toolCallId);
-            }
-
-            // The running stream rewrites the stored row from its own copy of the
-            // part, so it has to learn the result too (toolPartSettlement.ts) —
-            // also when the part has not reached the database yet.
-            if (status === 'completed' || status === 'failed') {
-                recordSideChannelToolResult(toolCallId, { output, isError });
+                if (!recordSideChannelToolResult(threadId, toolCallId, { output, isError: true, denied: true, approvalDecision })) return;
+            } else if (status === 'completed' || status === 'failed') {
+                if (!recordSideChannelToolResult(threadId, toolCallId, { output, isError })) return;
             }
 
             // Find the message containing this tool call
             const messages = databaseService.getMessagesByThreadId(threadId);
-            for (const dbMessage of messages) {
+            // A provider may reuse IDs across turns or within one message. The
+            // stream routes the raw ID to the newest occurrence, including _dup_N.
+            for (let i = messages.length - 1; i >= 0; i--) {
+                const dbMessage = messages[i];
                 const parts = (dbMessage.message.parts || []) as UIPart[];
-                // Match by exact toolCallId first, then fall back to matching with _dup_N suffix stripped.
-                // ACP stream processing deduplicates tool call IDs by appending _dup_N suffixes,
-                // but the permission handler reports the original (un-suffixed) toolCallId.
-                const toolPartIndex = parts.findIndex((part: UIPart) => {
+                const toolPartIndex = parts.findLastIndex((part: UIPart) => {
                     if (!(part && typeof part === 'object' && 'toolCallId' in part)) return false;
                     const partId = (part as any).toolCallId as string;
                     if (partId === toolCallId) return true;
@@ -5383,6 +5416,8 @@ export class APIServer {
 
                 // Update the tool part state
                 const toolPart = parts[toolPartIndex] as any;
+                if (toolPart.state === 'permission-denied' || (status === 'completed' && keepAcpToolFailure(toolPart.state, toolPart.errorText))) return;
+                if (isRepeatedAcpCompletion(toolPart, result)) return;
                 // Nesting: backfill the parent Task id if it's now known (background/async
                 // subagents report their parent only on the completion, after the stream ended).
                 if (result.parentToolCallId && !toolPart.parentToolCallId) {
@@ -5398,7 +5433,7 @@ export class APIServer {
                     // recorded" replaces that error, which every client draws whenever
                     // errorText is set (Discord: spaghetti311).
                     if (!isError) delete toolPart.errorText;
-                    else if (toolPart.errorText === NO_TOOL_RESULT_RECORDED || !toolPart.errorText)
+                    else if (toolPart.errorText === NO_TOOL_RESULT_RECORDED || isAcpRegistrationError(toolPart.errorText) || !toolPart.errorText)
                         toolPart.errorText = typeof output === 'string' && output ? output : 'Tool execution failed';
                 } else if (status === 'permission-requested' || status === 'approval-requested') {
                     toolPart.state = 'approval-requested';
@@ -14693,11 +14728,14 @@ Write it in the same language as the user's message (or the agent's reply if the
                     if (!rawModel.sessionId || (modelId !== 'default' && getAcpCurrentModel(rawModel) !== normalizedModelId))
                         throw new Error('Agent model not confirmed');
                     if (acpConfig.savedAgentSession && acpConfig.savedAgentSession !== rawModel.sessionId) throw new Error('Agent could not resume');
-                    // A recreated or resumed session can fall back to the agent's default mode
-                    // (ZCode after compaction). Re-apply the permission this conversation already
-                    // confirmed; the checks below still reject a value the agent no longer offers.
-                    const state = await restoreAgentPermission(rawModel, agentMeta?.agentPermission);
-                    if (agentMeta?.agentPermission && (state.current !== agentMeta.agentPermission || !state.options.includes(state.current)))
+                    const state = await restoreAgentPermission(rawModel, agentMeta?.agentPermission, provider.acpCommand, agentMeta?.agentPermissionBeforePlan);
+                    // A verified overlay transition can happen while Alma was offline. Other
+                    // mismatches (including an unsupported or removed preset) still block the turn.
+                    const planTransition = provider.acpCommand === 'zcode-acp' && (agentMeta?.agentPermission === 'plan' || state.current === 'plan');
+                    if (
+                        agentMeta?.agentPermission &&
+                        ((!planTransition && state.current !== agentMeta.agentPermission) || !state.current || !state.options.includes(state.current))
+                    )
                         throw new Error('Agent permissions changed');
                     if (agentMeta?.agentEffort && findThoughtLevelConfigOption(rawModel.sessionResponse)?.currentValue !== agentMeta.agentEffort)
                         throw new Error('Agent effort changed');
@@ -14718,7 +14756,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                                           },
                                       }
                                     : {}),
-                                ...(permissionsChanged ? { agentPermission: state.current, agentOptions: state.options } : {}),
+                                ...(permissionsChanged ? permissionMetadata(agentMeta, state) : {}),
                             } as never,
                         });
                         if (updated && permissionsChanged) this.broadcastThreadSync('thread_updated', updated);
@@ -16740,7 +16778,9 @@ Write it in the same language as the user's message (or the agent's reply if the
             const previousChronology = databaseService.getThreadById(id)?.metadata?.chronology;
             // ?tail=N / ?before=<id>&limit=N: one page of a long conversation
             // (threadWindow.ts). No parameter: every message, as before.
-            const window = parseThreadWindow(req.query as Record<string, unknown>);
+            const options = threadReadOptions(req.query, process.env.ALMA_MOBILE_HISTORY !== '0');
+            if (!options) return res.status(400).json({ error: 'Invalid message detail request' });
+            const { window } = options;
             const read = () => (window ? databaseService.getThreadWithMessages(id, window) : databaseService.getThreadWithMessages(id));
             let thread = read();
             const dbTime = Date.now() - startTime;
@@ -16795,7 +16835,14 @@ Write it in the same language as the user's message (or the agent's reply if the
                     metadata: { ...(message.metadata || {}), streamEpoch: live.epoch, streamSeq: live.seq },
                 };
             };
-            res.json({ ...thread, messages: messagesWithExtractedImages.map(message => this.slimMessageForRenderer(overlayLive(message))) });
+            const page = { ...thread, messages: messagesWithExtractedImages.map(message => this.slimMessageForRenderer(overlayLive(message))) };
+            if (!options.mobile) return res.json(page);
+            if (window?.detail) {
+                const detail = mobileHistoryDetail(page, window.detail);
+                if (!detail) return res.status(409).json({ error: 'Message is no longer on the thread path', code: 'window_anchor_gone' });
+                return res.json(detail);
+            }
+            res.json(mobileHistoryPage(page));
         } catch (error) {
             console.error('Error getting thread:', error);
             res.status(500).json({ error: `Failed to get thread: ${error instanceof Error ? error.message : String(error)}` });
@@ -16874,6 +16921,8 @@ Write it in the same language as the user's message (or the agent's reply if the
                 agentContextMode: mode,
                 reasoningEffort: meta.agentEffort ?? null,
                 permissionPreset: meta.agentPermission ?? null,
+                agentPermissionRevision: meta.agentPermissionRevision ?? 0,
+                agentPermissionBeforePlan: meta.agentPermissionBeforePlan ?? null,
                 options: meta.agentOptions ?? [],
                 efforts: meta.agentEfforts ?? [],
             });
@@ -16917,7 +16966,8 @@ Write it in the same language as the user's message (or the agent's reply if the
                     throw new Error('Effort mismatch');
             }
             const targetPermission = permission ?? (resetting && !changingAgent ? meta.agentPermission : undefined);
-            const state = typeof targetPermission === 'string' ? await setPermission(raw, targetPermission) : permissionState(raw);
+            const previous = permissionState(raw).current;
+            const state = typeof targetPermission === 'string' ? await setPermission(raw, targetPermission, provider.acpCommand) : permissionState(raw);
             const required = changingAgent ? undefined : meta.agentPermission;
             if (permission === undefined && required && required !== state.current) throw new Error('Permission changed');
             const before = current();
@@ -16927,14 +16977,14 @@ Write it in the same language as the user's message (or the agent's reply if the
             const efforts = getAcpEffortValues(raw.sessionResponse).filter(Boolean);
             const effectiveEffort = findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue;
             const confirmed = typeof effectiveEffort === 'string' && effectiveEffort ? effectiveEffort : null;
+            const permissions = permissionMetadata(meta, state, previous === 'plan' && !changingAgent ? undefined : previous);
             const updated = databaseService.updateThread(id, {
                 model,
                 ...(confirmed ? { reasoningEffort: confirmed as ReasoningEffort } : {}),
                 metadata: {
                     agentContextMode: requestedMode,
                     agentBinding: binding,
-                    agentPermission: state.current,
-                    agentOptions: state.options,
+                    ...permissions,
                     agentEfforts: efforts,
                     agentEffort: confirmed,
                 } as never,
@@ -16949,6 +16999,8 @@ Write it in the same language as the user's message (or the agent's reply if the
                 reasoningEffort: confirmed,
                 efforts,
                 permissionPreset: state.current,
+                agentPermissionRevision: permissions.agentPermissionRevision,
+                agentPermissionBeforePlan: permissions.agentPermissionBeforePlan,
                 options: state.options,
             });
         } catch {
@@ -17157,7 +17209,16 @@ Write it in the same language as the user's message (or the agent's reply if the
             if (
                 updates.metadata &&
                 Object.keys(updates.metadata).some(k =>
-                    ['agentBinding', 'agentContextMode', 'agentPermission', 'agentEffort', 'agentEfforts', 'agentOptions'].includes(k)
+                    [
+                        'agentBinding',
+                        'agentContextMode',
+                        'agentPermission',
+                        'agentPermissionBeforePlan',
+                        'agentPermissionRevision',
+                        'agentEffort',
+                        'agentEfforts',
+                        'agentOptions',
+                    ].includes(k)
                 )
             )
                 return res.status(400).json({ error: 'USE_AGENT_SETTINGS' });
@@ -18763,6 +18824,8 @@ Write it in the same language as the user's message (or the agent's reply if the
                     part.state = delta.state;
                     if (delta.errorText) {
                         part.errorText = delta.errorText;
+                    } else if (delta.state === 'output-available' && (part.errorText === NO_TOOL_RESULT_RECORDED || isAcpRegistrationError(part.errorText))) {
+                        delete part.errorText;
                     }
                     if (delta.parentToolCallId && !part.parentToolCallId) {
                         part.parentToolCallId = delta.parentToolCallId;
@@ -20437,7 +20500,7 @@ Write it in the same language as the user's message (or the agent's reply if the
             finalizeIngredients: (turn, prepared, toolCallIds) => {
                 const sideChannel: Record<string, unknown> = {};
                 for (const id of toolCallIds) {
-                    const result = getSideChannelToolResult(id);
+                    const result = prepared.isAcpProvider && !prepared.acp ? getSideChannelToolResult(turn.threadId, id) : undefined;
                     if (result) sideChannel[id] = result;
                 }
                 return { generationRequestedAt: prepared.generationRequestedAt, selections: this.postGenSelections(turn, prepared), sideChannel };
@@ -29768,7 +29831,8 @@ ${memoryList}`;
         const toolsInGoFrame =
             attempt.goDriven === true && GO_TURN_TOOLS && goTurnToolsFrameOn() && !isAcpTurn && !(opts?.noTools || forceNoTools);
 
-        // For ACP providers, use acpTools() for MCP tools (it handles merging internally)
+        // ACP: prepare only the selected MCP tools. Each streaming runtime
+        // adds its own non-executable dynamic tool declaration.
         // For other providers (including plugin providers), load ALL tools and use activeTools for filtering
         let selectedTools: Record<string, any> | undefined;
         let initialActiveTools: string[] | undefined;
@@ -29777,8 +29841,6 @@ ${memoryList}`;
             console.log('[Tools] noTools flag set, skipping all tools');
             selectedTools = undefined;
         } else if (provider?.type === 'acp') {
-            const acpSession = acpSessionManager.getSession(threadId, provider.id);
-
             // Extract MCP tool keys from effectiveToolKeys (format: serverName__toolName)
             const mcpToolKeys = effectiveToolKeys.filter(key => key.includes('__'));
 
@@ -29796,17 +29858,8 @@ ${memoryList}`;
                 }
 
                 if (Object.keys(selectedMcpTools).length > 0) {
-                    // First wrap with hooks for plugin event tracking, then wrap with acpTools
-                    const wrappedMcpTools = wrapToolsWithHooks(selectedMcpTools);
-                    selectedTools = (await loadAcpSdk()).acpTools(wrappedMcpTools);
-                    console.log('[ACP] Using acpTools() for MCP tools:', Object.keys(selectedMcpTools));
-                } else {
-                    // No valid MCP tools found, use ACP provider's built-in tools
-                    selectedTools = acpSession?.provider.tools;
+                    selectedTools = wrapToolsWithHooks(selectedMcpTools);
                 }
-            } else {
-                // No MCP tools selected, use ACP provider's built-in tools
-                selectedTools = acpSession?.provider.tools;
             }
         } else if (!toolsInGoFrame) {
             // Load ALL available tools (built-in + MCP) to enable ToolSearch dynamic
@@ -31635,7 +31688,7 @@ ${memoryList}`;
                     const toolCallId = (part as any).toolCallId as string | undefined;
                     const settled = settleUnfinishedToolPart(
                         part as unknown as Record<string, unknown>,
-                        toolCallId ? getSideChannelToolResult(toolCallId) : undefined
+                        toolCallId && prepared.isAcpProvider && !prepared.acp ? getSideChannelToolResult(threadId, toolCallId) : undefined
                     );
                     console.log(`[PostGen] Settled stuck tool: ${toolCallId} from ${(part as any).state} to ${settled.state}`);
                     return settled as unknown as typeof part;
@@ -33290,7 +33343,7 @@ ${memoryList}`;
                 // must degrade gracefully, not kill the whole turn.
                 allowSystemInMessages: true,
                 abortSignal: turn.abortController.signal,
-                tools: selectedTools,
+                tools: isAcpProvider ? await acpStreamTools(selectedTools) : selectedTools,
                 // Self-heal malformed tool calls (wrong param names, stringified
                 // numbers, missing safe defaults) instead of bouncing the
                 // validation error back to the model for a retry round-trip.
@@ -33462,6 +33515,9 @@ ${memoryList}`;
                 providerId: providerId ?? null,
             });
 
+            // Starting an attempt permits raw call IDs to be reused, without
+            // clearing other sessions that may still be running.
+            if (isAcpProvider) clearSideChannelToolResults(threadId);
             const turnMinSideSeq = getSideChannelSeq();
             const result = streamText(streamTextOptions as Parameters<typeof streamText>[0]);
 
@@ -33654,6 +33710,7 @@ ${memoryList}`;
             // ceiling. Only the newest snapshot is ever needed.
             const messageStream = isAcpProvider
                 ? processACPFullStream(result.stream, {
+                      threadId,
                       minSideSeq: turnMinSideSeq,
                       onError: streamError => {
                           console.error('ACP stream error:', streamError);

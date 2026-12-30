@@ -191,32 +191,39 @@ func (t *turn) localIngredients(row *finalizeRow, stale bool) (*nodebridge.TurnF
 		return nil, fmt.Sprintf("ingredients are Node's (tool parts %d, no side channel)", len(row.toolCallIDs))
 	}
 	r := *fw
-	if len(row.toolCallIDs) == 0 {
+	// A non-ACP turn must not inherit the previous agent's tool results.
+	if len(row.toolCallIDs) == 0 || t.p.ACP == nil {
 		return &r, ""
 	}
 	side := jsonx.NewObject()
 	for _, id := range row.toolCallIDs {
-		out, isErr, ok := t.r.SideChannel(id)
+		result, ok := t.r.SideChannel(t.p.ThreadID, id)
 		if !ok {
 			continue
 		}
-		if keyOrderLost(out) {
+		if keyOrderLost(result.Output) {
 			return nil, "a side-channel output whose key order Go lost"
 		}
-		res := jsonx.NewObject()
-		if out != nil {
-			b, err := jsjson.Marshal(out)
-			if err != nil {
-				return nil, "a side-channel output that is not JSON"
-			}
-			v, err := jsonx.Parse(b)
-			if err != nil {
-				return nil, "a side-channel output that is not JSON"
-			}
-			res.Set("output", v)
+		res := jsjson.NewObject()
+		if result.Output != nil {
+			res.Set("output", result.Output)
 		}
-		res.Set("isError", isErr)
-		side.Set(id, res)
+		res.Set("isError", result.IsError)
+		if result.Denied {
+			res.Set("denied", true)
+			if result.ApprovalDecision != nil {
+				res.Set("approvalDecision", result.ApprovalDecision)
+			}
+		}
+		b, err := jsjson.Marshal(res)
+		if err != nil {
+			return nil, "a side-channel result that is not JSON"
+		}
+		v, err := jsonx.Parse(b)
+		if err != nil {
+			return nil, "a side-channel result that is not JSON"
+		}
+		side.Set(id, v)
 	}
 	r.SideChannel = jsonx.Marshal(side)
 	return &r, ""
@@ -548,6 +555,18 @@ func settleToolPart(part, sc *jsonx.Object) *jsonx.Object {
 	n := part.Clone()
 	if sc != nil {
 		out, _ := sc.Get("output")
+		if jsonx.Truthy(sc.Val("denied")) {
+			reason, ok := out.(string)
+			if !ok {
+				reason = "Permission denied"
+			}
+			n.Set("state", "permission-denied")
+			n.Set("errorText", "Permission denied ("+reason+")")
+			if decision, ok := sc.Get("approvalDecision"); ok {
+				n.Set("approvalDecision", decision)
+			}
+			return n
+		}
 		if jsonx.Truthy(sc.Val("isError")) {
 			errorText := "Tool execution failed"
 			if s, ok := out.(string); ok && s != "" {
@@ -561,6 +580,7 @@ func settleToolPart(part, sc *jsonx.Object) *jsonx.Object {
 			out = "" // output ?? ''
 		}
 		n.Set("state", "output-available")
+		n.Delete("errorText")
 		n.Set("output", out)
 		return n
 	}

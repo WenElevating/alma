@@ -35,6 +35,7 @@ import {
 import { ZcodeAppServer, type ZcodeInteraction } from '../integrations/zcode/process.ts';
 import { parseEvent, parseModelSettings, parseSessionInfo, obj, str, type ZcodeModelSettings } from '../integrations/zcode/protocol.ts';
 import { ZcodeSubagentBridge } from './subagent-bridge.ts';
+import { persistedPlanMode, planMode, snapshotPlanMode } from './plan-mode.ts';
 
 /**
  * Alma refreshes its reasoning selector from each model change response.
@@ -132,6 +133,10 @@ function interactionKey(method: string, params: Record<string, unknown>): string
 interface AcpSession {
     settings: ZcodeModelSettings;
     lastSeq: number;
+    currentMode?: string;
+    /** Invalidate asynchronous readbacks on every newer mode event or explicit setter. */
+    modeRevision: number;
+    modeSeq: number;
     interactions: AbortController;
     /** 底层 ZCode 会话 id；正常与外部 ACP id 相同，兼容异常兜底时可能不同。 */
     zcodeId: string;
@@ -372,6 +377,9 @@ export class ZcodeAcpServer {
         this.#sessions.set(info.sessionId, {
             settings: modelSettings,
             lastSeq: 0,
+            currentMode: planMode(result.session)?.currentModeId ?? info.mode,
+            modeRevision: 0,
+            modeSeq: 0,
             interactions: new AbortController(),
             zcodeId: info.sessionId,
             cwd,
@@ -380,7 +388,7 @@ export class ZcodeAcpServer {
         return {
             sessionId: info.sessionId,
             ...(models === undefined ? {} : { models }),
-            modes: toAcpModes(info.mode),
+            modes: { ...toAcpModes(info.mode), ...planMode(result.session) },
             configOptions: configOptions(modelSettings),
         };
     }
@@ -401,8 +409,11 @@ export class ZcodeAcpServer {
         this.#sessions.delete(sessionId);
         let resumed: Record<string, unknown> = {};
         let zcodeId = sessionId;
+        let recreated = false;
         try {
             resumed = obj(await server.request('session/resume', { sessionId }));
+            const owner = str(obj(resumed.session).sessionId);
+            if (owner && owner !== sessionId) throw new JsonRpcError(-32603, 'Wrong session resumed');
             await server.request('session/subscribe', { sessionId, deliveryKind: 'web-remote-replayable' });
         } catch (error) {
             const message = error instanceof Error ? error.message : '';
@@ -420,6 +431,7 @@ export class ZcodeAcpServer {
                 const fresh = parseSessionInfo(obj(created).session) ?? parseSessionInfo(created);
                 if (fresh === null) throw new Error('ZCode did not return a session id');
                 zcodeId = fresh.sessionId;
+                recreated = true;
                 await server.request('session/subscribe', { sessionId: zcodeId, deliveryKind: 'web-remote-replayable' });
                 resumed = created;
             } catch (fallback) {
@@ -428,8 +440,27 @@ export class ZcodeAcpServer {
         }
         const settings = parseModelSettings(resumed);
         const info = parseSessionInfo(resumed.session);
-        this.#sessions.set(sessionId, { settings, lastSeq: 0, interactions: new AbortController(), zcodeId, cwd });
-        return { modes: toAcpModes(info?.mode), models: toAcpModels(settings), configOptions: configOptions(settings) };
+        const last = obj(resumed.runtime).eventSeq;
+        const lastSeq = typeof last === 'number' && Number.isSafeInteger(last) && last > 0 ? last : 0;
+        const session: AcpSession = {
+            settings,
+            lastSeq,
+            modeSeq: lastSeq,
+            modeRevision: 0,
+            currentMode: info?.mode,
+            interactions: new AbortController(),
+            zcodeId,
+            cwd,
+        };
+        this.#sessions.set(sessionId, session);
+        const proof =
+            !recreated && info?.sessionId === sessionId
+                ? ((await snapshotPlanMode(server, sessionId, resumed)) ??
+                  (await persistedPlanMode(this.#options.env?.ZCODE_SESSION_DB_PATH, sessionId, info.mode)))
+                : undefined;
+        if (this.#sessions.get(sessionId) !== session || session.modeRevision !== 0) throw new JsonRpcError(-32603, 'Session changed while loading');
+        session.currentMode = proof?.currentModeId ?? info?.mode;
+        return { modes: { ...toAcpModes(info?.mode), ...proof }, models: toAcpModels(settings), configOptions: configOptions(settings) };
     }
 
     /** 按底层 ZCode 会话 id 找 ACP 会话（恢复失败重建后两者可能不同）。 */
@@ -584,7 +615,11 @@ export class ZcodeAcpServer {
         const server = this.#appServer;
         if (server === null) throw new JsonRpcError(-32603, 'ZCode app-server is not running');
         try {
+            session.modeRevision++;
             await server.request('session/setMode', { sessionId: session.zcodeId, mode: modeId });
+            if (this.#sessions.get(sessionId) !== session) throw new Error('Session changed while setting mode');
+            session.modeSeq = session.lastSeq;
+            session.currentMode = modeId;
         } catch (error) {
             throw new JsonRpcError(-32603, error instanceof Error ? error.message : 'session/setMode failed');
         }
@@ -676,6 +711,11 @@ export class ZcodeAcpServer {
         if (!found || event.seq <= found.session.lastSeq) return;
         const sessionId = found.id;
         found.session.lastSeq = event.seq;
+        if (event.type === 'session.updated') {
+            const mode = planMode(event.payload);
+            if (mode) this.#publishMode(sessionId, found.session, mode);
+            return;
+        }
         const pending = this.#pendingPrompts.get(sessionId);
         if (!pending) return;
         // ZCode 的后台任务完成通知会在主回合结束后自动开启续轮（新 turnId）；
@@ -721,6 +761,11 @@ export class ZcodeAcpServer {
         if (event.type === 'tool.updated' || event.type === 'permission.resolved') {
             const update = toolUpdateFromEvent(event, pending.seenTools, pending.toolInputs, pending.toolNames);
             if (update !== null) this.#notifyUpdate(sessionId, update);
+            // A successful review can still ask for revisions. Confirm the effective bit
+            // rather than treating an approval answer or a tool's text as a mode change.
+            if (update?.status === 'completed' && found.session.currentMode === 'plan' && pending.toolNames.get(str(update.toolCallId)) === 'ExitPlanMode') {
+                void this.#readPlanExit(sessionId, found.session, event.seq);
+            }
             return;
         }
         if (event.type === 'turn.completed') {
@@ -752,6 +797,29 @@ export class ZcodeAcpServer {
             const error = obj(obj(event.payload).error);
             const reason = str(error.message) || 'ZCode turn failed';
             this.#rejectPrompt(sessionId, new JsonRpcError(-32603, reason));
+        }
+    }
+
+    #publishMode(sessionId: string, session: AcpSession, mode: NonNullable<ReturnType<typeof planMode>>): void {
+        session.modeRevision++;
+        session.modeSeq = session.lastSeq;
+        if (session.currentMode === mode.currentModeId) return;
+        session.currentMode = mode.currentModeId;
+        this.#notifyUpdate(sessionId, { sessionUpdate: 'current_mode_update', ...mode });
+    }
+
+    async #readPlanExit(sessionId: string, session: AcpSession, resultSeq: number): Promise<void> {
+        const server = this.#appServer;
+        if (!server) return;
+        const revision = ++session.modeRevision;
+        try {
+            const snapshot = obj(await server.request('session/read', { sessionId: session.zcodeId, contentProfile: 'index', messageLimit: 1 }));
+            const last = obj(snapshot.runtime).eventSeq;
+            if (last !== undefined && (typeof last !== 'number' || last < resultSeq)) return;
+            const mode = await snapshotPlanMode(server, session.zcodeId, snapshot, session.modeSeq);
+            if (mode && this.#sessions.get(sessionId) === session && session.modeRevision === revision) this.#publishMode(sessionId, session, mode);
+        } catch {
+            // A failed read is inconclusive. Keep the last confirmed mode until resume.
         }
     }
 
