@@ -970,6 +970,7 @@ import * as githubService from './githubService';
 import * as conflictResolver from './conflictResolver';
 import { AGY_SUBAGENT_TASK_PREFIX } from './acp-agy-subagents';
 import { AcpAgentStartError, acpSessionManager, agentLaunch, convertMcpServersToACPFormat, type ACPSessionConfig, type ACPToolExecutionResult } from './acp-session-manager';
+import { runZcodeNativeCompact, resolveZcodeCliEntry } from './zcode-native-compact';
 import { SubagentTranscriptReader, readSubagentRun } from './acp-subagent-transcript';
 import { createDefaultSubagentService } from './subagents';
 import { subagentRunHandlers } from './subagents/httpHandlers';
@@ -4522,6 +4523,22 @@ export class APIServer {
      * (its autoCompactWindow), when it is inside the context window: the
      * gauge marks that instead of Alma's threshold (Discord: xiaoyumuxi).
      */
+    private async zcodeCompactWindowFallback(
+        provider: { acpCommand?: string | null },
+        modelId: string,
+        explicit: number | undefined
+    ): Promise<number | undefined> {
+        if (typeof explicit === 'number' && explicit > 0) return explicit;
+        if (provider.acpCommand !== 'zcode-acp') return undefined;
+        try {
+            const caps = await resolveModelCapabilities('zcode-acp', modelId, { forApiResponse: false });
+            const w = caps?.contextWindow;
+            return typeof w === 'number' && w >= 32_000 ? w : undefined;
+        } catch {
+            return undefined;
+        }
+    }
+
     private acpCompactWindowFor(providerId: string, modelId: string, contextWindow: number, threadId?: string): number | undefined {
         const provider = databaseProviderFor(providerId, modelId, threadId);
         if (provider?.type !== 'acp' || !isClaudeCodeAcp(provider.acpCommand, provider.acpArgs)) return undefined;
@@ -14044,8 +14061,11 @@ Write it in the same language as the user's message (or the agent's reply if the
         // The provider's own environment variables, over all of the above.
         apiProviderEnv = withAcpUserEnv(apiProviderEnv, provider.acpEnv);
         // The Context Window the user set on this model, enforced in Claude Code too.
-        const compactWindow = ((provider.availableModels || []) as StoredProviderModel[]).find(m => m.id === modelId)?.capabilityOverrides
+        // ZCode ACP supports native `/compact`: fall back to the model's real window from
+        // ACP `_meta.contextWindow` so native sessions also compact before overflowing.
+        const explicitCompactWindow = ((provider.availableModels || []) as StoredProviderModel[]).find(m => m.id === modelId)?.capabilityOverrides
             ?.contextWindow;
+        const compactWindow = await this.zcodeCompactWindowFallback(provider, modelId, explicitCompactWindow);
         apiProviderEnv = withClaudeCodeCompactWindow(apiProviderEnv, isClaudeCodeAcp(provider.acpCommand, provider.acpArgs), compactWindow);
 
         // Determine the actual target model for the linked provider
@@ -18120,6 +18140,129 @@ Write it in the same language as the user's message (or the agent's reply if the
      * Manually compact the context for a thread
      * POST /api/threads/:id/compact
      */
+    /**
+     * ZCode 手动压缩优先调用 ZCode 原生 `session/compact`（直接作用于底层 ZCode 会话，不更换 sessionId）。
+     * 原生压缩不可用时返回 { handled: false }，由调用方回退到 Alma 的摘要压缩器。
+     */
+    private async tryZcodeNativeCompact(
+        threadId: string,
+        contextWindow: number,
+        dbMessages: { id: string; message: UIMessage; metadata?: Record<string, unknown> }[]
+    ): Promise<{ handled: boolean; status: number; body: Record<string, unknown> }> {
+        const thread = databaseService.getThreadById(threadId);
+        const modelParsed = parseModelString(thread?.model || '');
+        const binding = (thread?.metadata as Record<string, unknown> | undefined)?.agentBinding as
+            | { providerId?: string; sessionId?: string; cwd?: string }
+            | undefined;
+        if (modelParsed?.providerId !== 'zcode-acp' && binding?.providerId !== 'zcode-acp') {
+            return { handled: false, status: 200, body: {} };
+        }
+        if (this.activeGenerations.has(threadId)) return { handled: false, status: 200, body: {} };
+
+        const sessionKey = acpSessionManager.sessionKeyOf(threadId, 'zcode-acp');
+        const goPost = acpSessionManager.goSessions();
+        const workspace = thread?.workspaceId ? databaseService.getAllWorkspaces().find(w => w.id === thread.workspaceId) : undefined;
+        const cwd = binding?.cwd || workspace?.path || process.cwd();
+        const providerEnv = databaseService.getProviderByIdFromDatabaseOnly('zcode-acp')?.acpEnv as Record<string, string> | undefined;
+
+        const outcome = await runZcodeNativeCompact(
+            { threadId, ...(binding?.sessionId ? { zcodeSessionId: binding.sessionId } : {}), cwd },
+            {
+                ...(goPost
+                    ? {
+                          goExt: async (tid, method, params) => {
+                              const r = (await goPost({ op: 'ext', threadId: tid, method, params: { ...params, sessionId: '' } })) as
+                                  | { found?: boolean; result?: Record<string, unknown> }
+                                  | undefined;
+                              return r && r.found && r.result && !('error' in r.result) ? r.result : undefined;
+                          },
+                      }
+                    : {}),
+                nodeExt: async (method, params) => {
+                    const r = (await acpSessionManager.liveNodeExtMethod(sessionKey, method, { ...params, sessionId: '' })) as
+                        | Record<string, unknown>
+                        | undefined;
+                    return r && typeof r === 'object' ? r : undefined;
+                },
+                resolveZcodeEntry: () => resolveZcodeCliEntry({ ...process.env, ...providerEnv }),
+            }
+        );
+
+        if (!outcome.attempted) return { handled: false, status: 200, body: {} };
+        if (!outcome.ok || outcome.state === 'skipped') {
+            if (outcome.state === 'skipped') {
+                this.broadcastThreadSync('context_compacted', {
+                    threadId,
+                    originalTokens: 0,
+                    compactedTokens: 0,
+                    compactedMessageCount: 0,
+                    success: false,
+                });
+                return {
+                    handled: true,
+                    status: 200,
+                    body: { success: false, compactedCount: 0, savedTokens: 0, code: 'nothing_to_compact', error: 'Nothing to compact' },
+                };
+            }
+            if (outcome.code === 'busy') {
+                return {
+                    handled: true,
+                    status: 200,
+                    body: { success: false, compactedCount: 0, savedTokens: 0, code: 'busy', error: 'Session is busy' },
+                };
+            }
+            return { handled: false, status: 200, body: {} };
+        }
+
+        const beforeTokens = outcome.preTokens ?? contextWindow;
+        const afterTokens = outcome.postTokens ?? beforeTokens;
+        this.broadcastThreadSync('context_compaction_started', { threadId, messageCount: dbMessages.length });
+
+        // Non-LLM indicator: no compactionSummary => summaryMessageOf() returns null, never enters any prompt.
+        // compactionNative:true => excluded from getLatestCompactionIndicatorId so the live ZCode session is reused.
+        const indicator: UIMessage = {
+            id: `compaction-${Date.now()}`,
+            role: 'assistant',
+            parts: [{ type: 'text', text: `Context compacted by ZCode (${beforeTokens} → ${afterTokens} tokens)` }],
+        };
+        const indicatorDbMsg = await this.persistCompactionWrites(threadId, [], indicator, {
+            isCompactionIndicator: true,
+            compactionNative: true,
+            compactedMessageCount: 0,
+            originalTokens: beforeTokens,
+            compactedTokens: afterTokens,
+        });
+        this.broadcastThreadSync('message_added', this.enrichMessageForBroadcast(indicatorDbMsg));
+
+        this.broadcastThreadSync('context_compacted', {
+            threadId,
+            originalTokens: beforeTokens,
+            compactedTokens: afterTokens,
+            compactedMessageCount: 0,
+            success: true,
+        });
+        this.broadcastThreadSync('context_usage_update', {
+            threadId,
+            usagePercent: contextWindow > 0 ? Math.round((afterTokens / contextWindow) * 1000) / 10 : 0,
+            totalTokens: afterTokens,
+            contextWindow,
+        });
+        this.compactionThrashState.delete(threadId);
+
+        return {
+            handled: true,
+            status: 200,
+            body: {
+                success: true,
+                compactedCount: 0,
+                native: true,
+                savedTokens: Math.max(0, beforeTokens - afterTokens),
+                originalTokens: beforeTokens,
+                compactedTokens: afterTokens,
+            },
+        };
+    }
+
     private async compactThread(req: express.Request, res: express.Response) {
         const { id: threadId } = req.params;
 
@@ -18229,6 +18372,14 @@ Write it in the same language as the user's message (or the agent's reply if the
                     success: false,
                     error: 'Failed to create AI model for summarization',
                 });
+            }
+
+            // ZCode 会话优先走原生 `session/compact`（直接压缩底层 ZCode 会话，不换 sessionId）。
+            if (conversationParsed.providerId === 'zcode-acp' || parseModelString(thread.model || '')?.providerId === 'zcode-acp') {
+                const native = await this.tryZcodeNativeCompact(threadId, contextWindow, dbMessages);
+                if (native.handled) {
+                    return res.status(native.status).json(native.body);
+                }
             }
 
             // Broadcast compaction start
@@ -19307,6 +19458,14 @@ Write it in the same language as the user's message (or the agent's reply if the
             // Look for the last non-compacted, non-indicator assistant message with usage data
             for (let i = messages.length - 1; i >= 0; i--) {
                 const msg = messages[i];
+                if (msg.metadata?.compactionNative) {
+                    const compacted = Number(msg.metadata?.compactedTokens);
+                    if (Number.isFinite(compacted) && compacted > 0) {
+                        totalTokens = compacted;
+                        usageMessageId = msg.id;
+                    }
+                    break;
+                }
                 if (msg.metadata?.isCompacted) continue;
                 if (msg.metadata?.isCompactionIndicator) continue;
                 const usage = msg.metadata?.usage;

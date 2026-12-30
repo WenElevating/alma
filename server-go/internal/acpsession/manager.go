@@ -64,6 +64,9 @@ type SessionConfig struct {
 	// past it Alma compacts the session (g_compactguard.go). Not part of
 	// the agent's identity (sameAgent).
 	CompactWindow int
+	// AgentCommand is the ACP agent command name (`TurnACPConfig.Agent.Command`, e.g. "zcode-acp");
+	// Command above is the resolved spawn executable.
+	AgentCommand string
 	// CompactionMark is the thread's latest compaction by Alma (its
 	// indicator's id, "" none) when the session started; GetOrCreate sets it.
 	// A newer one means the agent still holds the history Alma compacted, so

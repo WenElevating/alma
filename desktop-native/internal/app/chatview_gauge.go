@@ -268,6 +268,12 @@ func (a *App) cvOnEvent(ev api.Event) {
 	switch ev.Type {
 	case "context_compaction_started":
 		a.cv.compacting = true
+		// A fresh compaction supersedes any stale generation error banner.
+		if ts := a.states[a.current]; ts != nil {
+			ts.lastError = ""
+			ts.lastErrKey = ""
+			ts.errDetailOpen = false
+		}
 	case "context_overflow_detected":
 		a.cv.overflowPending = true
 	case "context_compacted":

@@ -4735,6 +4735,8 @@
         "exitFullscreen": "退出全屏"
     },
     "errors": {
+        "streamIdleTimeout": "模型长时间没有返回数据（空闲超时），可继续或重试",
+        "requestTimeout": "请求超时未完成，可稍后重试",
         "failedToCreateThread": "创建对话失败",
         "failedToLoadModels": "加载模型失败",
         "failedToOpenSettings": "打开设置失败",

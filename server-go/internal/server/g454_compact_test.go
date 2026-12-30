@@ -93,3 +93,23 @@ func TestG454CompactChecks(t *testing.T) {
 		t.Errorf("Node up: %q", why)
 	}
 }
+
+func TestZcodeManualCompactDefersToNodeNative(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "chat_threads.db")
+	ctx := context.Background()
+	if _, err := schema.Migrate(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO chat_threads (id, title, model, metadata, created_at, updated_at) VALUES ('z1', 'z', 'zcode-acp:GLM-5.4', '{}', 1, 1), ('c1', 'c', 'deepseek:chat', '{}', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if !isZcodeAcpThreadForCompact(db, "z1", "") || isZcodeAcpThreadForCompact(db, "c1", "") || isZcodeAcpThreadForCompact(db, "missing", "") {
+		t.Fatal("isZcodeAcpThreadForCompact mismatch")
+	}
+}

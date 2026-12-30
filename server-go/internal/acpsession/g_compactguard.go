@@ -135,7 +135,13 @@ func (s *Session) compactCommand() string {
 	if !s.compactDueFor(s.Config) {
 		return ""
 	}
-	return s.compactCmd()
+	cmd := s.compactCmd()
+	if cmd == "" {
+		return ""
+	}
+	// ZCode 原生 `/compact` 在底层 ZCode 会话原地压缩，native 模式下也允许 Alma 代发；
+	// 其它 agent 在 native 模式下不代发 `/compact`。
+return cmd
 }
 
 // needsFresh: past the window set in cfg with no compact command, so only

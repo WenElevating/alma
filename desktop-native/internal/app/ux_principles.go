@@ -24,6 +24,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/yetone/alma/desktop-native/internal/i18n"
 	"github.com/yetone/alma/desktop-native/internal/theme"
 )
 
@@ -261,8 +262,10 @@ func uxKnownErrorHeadline(s string) string {
 		return "Authentication failed — check your API key."
 	case strings.Contains(lo, "context_length_exceeded") || strings.Contains(lo, "maximum context length") || strings.Contains(lo, "prompt is too long"):
 		return "Conversation exceeded the model's context limit."
+	case strings.Contains(lo, "stream timed out") || strings.Contains(lo, "sent no data for") || strings.Contains(lo, "stream_inactivity_timeout"):
+		return i18n.T("errors.streamIdleTimeout", "The model stopped sending data (idle timeout). You can continue or retry.")
 	case strings.Contains(lo, "context deadline exceeded") || strings.Contains(lo, "timed out") || strings.Contains(lo, "timeout"):
-		return "The request timed out before the server answered."
+		return i18n.T("errors.requestTimeout", "The request timed out before it finished.")
 	case strings.Contains(lo, "connection refused") || strings.Contains(lo, "econnrefused"):
 		return "Could not reach the server (connection refused)."
 	case strings.Contains(lo, "502 bad gateway") || strings.Contains(lo, "503 service unavailable") || strings.Contains(lo, "504 gateway"):

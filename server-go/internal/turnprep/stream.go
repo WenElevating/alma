@@ -117,7 +117,9 @@ func BuildStream(in StreamInputs) *jsonx.Object {
 		auto *= 5
 	case img:
 		auto *= 3
-	case in.Reasoning || in.ACP:
+	case in.ACP:
+		auto *= 10
+	case in.Reasoning:
 		auto *= 4
 	}
 	streamTimeout := auto

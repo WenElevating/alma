@@ -73,6 +73,10 @@ type UpdateHooks struct {
 	RequestApproval      func(ctx context.Context, r ApprovalRequest) (Approval, error)
 	RequestUserQuestion  func(ctx context.Context, r QuestionRequest) (QuestionResult, error)
 	RecordReportedWindow func(key string, window int)
+	// OnSessionActivity is called on every session/update notification from
+	// the agent so the turn's inactivity watchdog can be reset (mirrors
+	// Node's acpSessionManager.onSessionActivity). Optional.
+	OnSessionActivity func(threadID string)
 	// HookContext is toolHooksContext.getContext(): the calling source and
 	// whether a subagent is running ("", false for a chat turn).
 	HookContext func() (source string, subagent bool)
@@ -183,6 +187,9 @@ func (m *Manager) observeUpdate(s *Session, h UpdateHooks, n *jsjson.Object) *js
 	update, _ := plain["update"].(map[string]any)
 	if s.agy != nil && s.agy.fold(plain) {
 		return nil
+	}
+	if h.OnSessionActivity != nil {
+		h.OnSessionActivity(s.requestThread())
 	}
 	changed := false
 	s.noteContextUsed(update) // for compacting at the set window (g_compactguard.go)

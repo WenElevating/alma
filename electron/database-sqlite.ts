@@ -4084,7 +4084,7 @@ export class DatabaseService {
         try {
             const row = this.sqlite
                 .prepare(
-                    `SELECT id FROM chat_messages WHERE thread_id = ? AND metadata LIKE '%"isCompactionIndicator":true%' ORDER BY created_at DESC, id DESC LIMIT 1`
+                    `SELECT id FROM chat_messages WHERE thread_id = ? AND metadata LIKE '%"isCompactionIndicator":true%' AND metadata NOT LIKE '%"compactionNative":true%' ORDER BY created_at DESC, id DESC LIMIT 1`
                 )
                 .get(threadId) as { id: string } | undefined;
             return row?.id ?? '';

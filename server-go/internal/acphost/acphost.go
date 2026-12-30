@@ -194,7 +194,7 @@ func (h *Host) compactionMark(threadID string) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var id string
-	err := db.QueryRowContext(ctx, `SELECT id FROM chat_messages WHERE thread_id = ? AND metadata LIKE '%"isCompactionIndicator":true%' ORDER BY created_at DESC, id DESC LIMIT 1`, threadID).Scan(&id)
+	err := db.QueryRowContext(ctx, `SELECT id FROM chat_messages WHERE thread_id = ? AND metadata LIKE '%"isCompactionIndicator":true%' AND metadata NOT LIKE '%"compactionNative":true%' ORDER BY created_at DESC, id DESC LIMIT 1`, threadID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", true
 	}
@@ -358,6 +358,7 @@ func (h *Host) session(threadID, providerID string, c nodebridge.TurnACPConfig, 
 		AuthMethodID: c.AuthMethodID, APIProviderEnv: c.APIProviderEnv, LinkedProviderID: c.LinkedProviderID,
 		TargetModelID: c.TargetModelID, PassthroughModelIDs: c.PassthroughModelIDs, MCPServers: c.MCPServers,
 		SpawnCwd: c.SpawnCwd, AdditionalDirectories: c.AdditionalDirectories, CompactWindow: c.CompactWindow,
+		AgentCommand: sessionConfigAgentCommand(c),
 	})
 	if err != nil {
 		return nil, err
@@ -372,6 +373,7 @@ func (h *Host) session(threadID, providerID string, c nodebridge.TurnACPConfig, 
 		RequestApproval:      h.requestApproval,
 		RequestUserQuestion:  h.requestQuestion,
 		RecordReportedWindow: h.recordWindow,
+		OnSessionActivity:    h.resetTimer,
 		HookContext: func() (string, bool) {
 			h.mu.Lock()
 			defer h.mu.Unlock()
@@ -760,4 +762,11 @@ func plainToJS(v any) any {
 		return v
 	}
 	return out
+}
+
+func sessionConfigAgentCommand(c nodebridge.TurnACPConfig) string {
+	if c.Agent != nil {
+		return c.Agent.Command
+	}
+	return ""
 }

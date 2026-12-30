@@ -21,7 +21,7 @@ import { withReadableToolError } from './acp-tool-error';
 import { agentTree, backgroundProcesses, formatBackgroundProcesses, killTurnCommands, listProcessesDetailed, turnCommands } from './acp-turn-processes';
 import { agentPreview, confirmedModeUpdate, installAgentSession, protectNativeInput, type AgentMode } from './agent-context';
 import { installAcpSystemPrompt } from './acp-system-prompt';
-import { acpCompactCommand, acpCompactDue, acpCompactWindowFor, acpCompactWindowOf, acpUsedOf } from './acp-compact-guard';
+import { acpCompactCommand, acpCompactDue, acpCompactWindowFor, acpCompactWindowOf, acpUsedOf, isZcodeCompactCommand } from './acp-compact-guard';
 import { guardAcpModel, noteAcpSessionUpdate, softCancelAcpPrompt } from './acp-turn-guard';
 import {
     buildElicitationResponseContent,
@@ -1162,6 +1162,19 @@ class ACPSessionManager {
     }
 
     private compactionMarkOf: ((threadId: string) => string | undefined) | null = null;
+    /** Find a live ACP session key for a thread+provider (same shape as sessionKeyFor). */
+    sessionKeyOf(threadId: string, providerId: string): string {
+        return this.getSessionKey(threadId, providerId);
+    }
+
+    /** Send an ACP extension method on a live Node-owned ACP connection; undefined when this session is not Node-owned. */
+    async liveNodeExtMethod(sessionKey: string, method: string, params: Record<string, unknown>): Promise<unknown | undefined> {
+        const session = this.sessions.get(sessionKey);
+        const conn = (session?.provider as { languageModel?: () => { connection?: { extMethod?: (m: string, p: Record<string, unknown>) => Promise<unknown> } } } | undefined)
+            ?.languageModel?.().connection;
+        if (!conn || typeof conn.extMethod !== 'function') return undefined;
+        return conn.extMethod(method, params);
+    }
 
     /**
      * The thread's latest compaction by Alma: its indicator's id, '' for none,
@@ -1213,7 +1226,9 @@ class ACPSessionManager {
             // Past the window set on the model, an agent with no compact command
             // of its own starts afresh: the new session's first prompt replays
             // the thread within the replay budget (acp-compact-guard.ts).
+            const zcodeNativeCmd = isZcodeCompactCommand(existingSession.config.agent?.command ?? existingSession.config.command);
             const overWindow =
+                !zcodeNativeCmd &&
                 !acpCompactCommand(this.isClaudeCodeSession(existingSession), existingSession.availableCommands) &&
                 acpCompactDue(existingSession.contextUsed, acpCompactWindowFor(config));
             // Alma compacted the thread since the agent started.
@@ -1421,10 +1436,15 @@ class ACPSessionManager {
             // Past the window set on the model the next prompt compacts first:
             // Claude Code before 2.1.304 ignores the window, and other agents
             // are never told it (acp-compact-guard.ts).
-            compactFirst: () =>
-                session.config.agentContextMode !== 'native' && acpCompactDue(session.contextUsed, acpCompactWindowFor(session.config))
-                    ? acpCompactCommand(this.isClaudeCodeSession(session), session.availableCommands)
-                    : undefined,
+            compactFirst: () => {
+                // ZCode 原生 `/compact` 在底层 ZCode 会话原地压缩，不破坏 native 输入约束；
+                // 其它 agent 在 native 模式下仍不由 Alma 代发 `/compact`。
+                const zcodeNative = isZcodeCompactCommand(session.config.agent?.command ?? session.config.command);
+                if (session.config.agentContextMode === 'native' && !zcodeNative) return undefined;
+                if (!acpCompactDue(session.contextUsed, acpCompactWindowFor(session.config))) return undefined;
+                if (zcodeNative) return '/compact';
+                return acpCompactCommand(this.isClaudeCodeSession(session), session.availableCommands);
+            },
             onCancelIgnored: () => {
                 if (this.sessions.get(sessionKey) !== session) return;
                 console.warn(`[ACP] Agent kept running after session/cancel — killing it (${sessionKey})`);

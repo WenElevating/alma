@@ -630,6 +630,18 @@ func usageNum(o *jsonx.Object, k string) (float64, error) {
 // when there is none to use (the estimate follows). Also returns the
 // winning assistant row's DB id.
 func storedUsage(rows []effRow, msgs []any) (float64, string, bool, error) {
+	for i := len(rows) - 1; i >= 0; i-- {
+		meta := rows[i].meta
+		if jsonx.Truthy(meta.Val("compactionNative")) {
+			// In-place native ZCode compact: its post-compact token count is the live
+			// context size until a newer assistant turn reports fresh usage.
+			t, ok := meta.Val("compactedTokens").(float64)
+			if !ok {
+				return 0, "", false, nil
+			}
+			return t, "", true, nil
+		}
+	}
 	lastIndicator := -1
 	for i := len(rows) - 1; i >= 0; i-- {
 		if jsonx.Truthy(rows[i].meta.Val("isCompactionIndicator")) {

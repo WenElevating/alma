@@ -15,6 +15,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -79,6 +80,11 @@ func (s *Server) planCompactManual(ctx context.Context, threadID, model string) 
 		return nil, 0, nil, why
 	}
 	db := s.DB()
+	if isZcodeAcpThreadForCompact(db, threadID, model) {
+		// ZCode 会话的手动压缩在 Node 走原生 `session/compact`（直接压缩底层 ZCode 会话），
+		// 不用 Go 起 `#alma-summary-*` 子会话做二次摘要。
+		return node("zcode native compact")
+	}
 	switch {
 	case s.turns == nil:
 		return node("compact: no Go turns")
@@ -233,4 +239,17 @@ func (s *Server) planCompactManual(ctx context.Context, threadID, model string) 
 		return node(why)
 	}
 	return plan, 0, nil, ""
+}
+
+// isZcodeAcpThreadForCompact reports whether a manual compact targets a ZCode ACP thread.
+func isZcodeAcpThreadForCompact(db *sql.DB, threadID, model string) bool {
+	if db != nil {
+		var mdl, meta string
+		if err := db.QueryRow(`SELECT COALESCE(model, ''), COALESCE(metadata, '{}') FROM chat_threads WHERE id = ?`, threadID).Scan(&mdl, &meta); err == nil {
+			if strings.HasPrefix(mdl, "zcode-acp:") || strings.Contains(meta, `"providerId":"zcode-acp"`) {
+				return true
+			}
+		}
+	}
+	return strings.HasPrefix(model, "zcode-acp:")
 }

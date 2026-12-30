@@ -45,6 +45,18 @@ export function acpCompactWindowOf(env: object | undefined | null): number | und
 }
 
 /** The window set on the model, for any agent: the config's, else the Claude Code variable. */
+export function isZcodeCompactCommand(command: string | null | undefined): boolean {
+    return command === 'zcode-acp';
+}
+
+/** Whether this agent's compact command can also run inside native agent context (it compacts the agent's own session in place). */
+export function acpNativeCompactSupported(
+    config: { agentContextMode?: string; agent?: { command?: string | null } | null; command?: string } | undefined | null
+): boolean {
+    const cmd = config?.agent?.command ?? config?.command;
+    return isZcodeCompactCommand(cmd) && (config?.agentContextMode === undefined || config?.agentContextMode === 'native');
+}
+
 export function acpCompactWindowFor(config: { compactWindow?: number; apiProviderEnv?: object } | undefined | null): number | undefined {
     const w = config?.compactWindow;
     if (typeof w === 'number' && Number.isFinite(w) && w >= 1000 && w <= IMPLAUSIBLE_WINDOW) return Math.floor(w);
@@ -59,7 +71,14 @@ export function acpCompactWindowFor(config: { compactWindow?: number; apiProvide
  */
 export function acpCompactCommand(isClaudeCode: boolean, commands: ReadonlyArray<{ name?: unknown }> | undefined | null): string | undefined {
     if (isClaudeCode) return '/compact';
-    const names = new Set((commands ?? []).map(c => String(c?.name ?? '').replace(/^\//, '').trim().toLowerCase()));
+    const names = new Set(
+        (commands ?? []).map(c =>
+            String(c?.name ?? '')
+                .replace(/^\//, '')
+                .trim()
+                .toLowerCase()
+        )
+    );
     if (names.has('compact')) return '/compact';
     if (names.has('compress')) return '/compress';
     return undefined;

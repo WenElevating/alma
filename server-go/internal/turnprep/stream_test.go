@@ -26,7 +26,7 @@ func TestG7BuildStream(t *testing.T) {
 		{StreamInputs{ModelID: "Imagen-4", IdleTimeout: 900000},
 			`{"modelSupportsReasoning":false,"modelServiceTiers":null,"streamTimeoutMs":900000,"toolTimeoutMs":600000,"chattyTimeoutMs":null,"requestHeaders":{},"overflowDir":""}`},
 		{StreamInputs{ModelID: "gemini-4-hydrogen-high", ACP: true},
-			`{"modelSupportsReasoning":false,"modelServiceTiers":null,"streamTimeoutMs":240000,"toolTimeoutMs":600000,"chattyTimeoutMs":60000,"requestHeaders":{},"overflowDir":""}`},
+			`{"modelSupportsReasoning":false,"modelServiceTiers":null,"streamTimeoutMs":600000,"toolTimeoutMs":600000,"chattyTimeoutMs":60000,"requestHeaders":{},"overflowDir":""}`},
 		{StreamInputs{ModelID: "o3", Reasoning: true, IdleTimeout: 20000},
 			`{"modelSupportsReasoning":true,"modelServiceTiers":null,"streamTimeoutMs":20000,"toolTimeoutMs":600000,"chattyTimeoutMs":null,"requestHeaders":{},"overflowDir":""}`},
 	} {

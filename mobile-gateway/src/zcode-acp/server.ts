@@ -36,6 +36,17 @@ import { ZcodeAppServer, type ZcodeInteraction } from '../integrations/zcode/pro
 import { parseEvent, parseModelSettings, parseSessionInfo, obj, str, type ZcodeModelSettings } from '../integrations/zcode/protocol.ts';
 import { ZcodeSubagentBridge } from './subagent-bridge.ts';
 import { persistedPlanMode, planMode, snapshotPlanMode } from './plan-mode.ts';
+import {
+    compactSignalToStatusText,
+    compactTimelineSignal,
+    contextUsageFromRead,
+    contextWindowOfSettings,
+    extractLatestCompactSummary,
+    parseCompactCommand,
+    toHeartbeatUpdate,
+    toUsageUpdate,
+    type ZcodeContextUsage,
+} from './context.ts';
 
 /**
  * Alma refreshes its reasoning selector from each model change response.
@@ -103,6 +114,10 @@ export interface ZcodeAcpServerOptions {
     backgroundSettleMs?: number;
     /** 回合结束时查询 ZCode 会话快照（后台任务）的超时；失败按无后台任务处理。 */
     backgroundCheckTimeoutMs?: number;
+    /** 主回合结束后最多等待后台任务续轮的总时长（默认 25 分钟；超过则先交付已有回复，避免无限挂起）。 */
+    backgroundWaitTimeoutMs?: number;
+    /** 等待后台任务/原生压缩期间向 Alma 发送 session_info_update 心跳的间隔（默认 30 秒，测试可调小）。 */
+    heartbeatIntervalMs?: number;
     /** 测试注入的子代理产物根目录（默认 `~/.zcode/cli/agents`）。 */
     subagentAgentsRootDir?: string;
     /** 测试注入的子代理文件读取器。 */
@@ -138,6 +153,8 @@ interface AcpSession {
     modeRevision: number;
     modeSeq: number;
     interactions: AbortController;
+    /** 最近一次已知的真实上下文占用（usage_update 用，避免使用回合累计值）。 */
+    contextUsage?: ZcodeContextUsage;
     /** 底层 ZCode 会话 id；正常与外部 ACP id 相同，兼容异常兜底时可能不同。 */
     zcodeId: string;
     cwd: string;
@@ -169,6 +186,20 @@ interface PendingPrompt {
     cancelSettleTimer?: NodeJS.Timeout;
     /** 回合结束后的后台任务确认/静默宽限计时。 */
     settleTimer?: NodeJS.Timeout;
+    /** 等待后台续轮或原生压缩期间的轻量心跳定时器。 */
+    heartbeatTimer?: NodeJS.Timeout;
+    /** 进入后台等待的起始时间戳。 */
+    backgroundSince?: number;
+    /** 本回合最近一次已知的真实上下文占用。 */
+    lastUsage?: ZcodeContextUsage;
+    /** 本轮是否为 `/compact` 原生压缩（结束不自动续接后续后台任务）。 */
+    compactRun?: boolean;
+    /** 压缩期间是否已经发过 Compacting...（避免重复触发 UI 动画）。 */
+    compactStarted?: boolean;
+    /** 压缩前上下文 token 数（用于计算压缩节省量）。 */
+    compactPreTokens?: number;
+    /** 压缩完成后的 token 数（压缩时间线给出时记录）。 */
+    compactPostTokens?: number;
     /** 后台任务仍在跑/等待 ZCode 自动续轮；prompt 保持打开。 */
     awaitingBackground: boolean;
     /** 每个被接受的事件自增；异步确认回来发现变化就放弃本次收尾。 */
@@ -180,6 +211,18 @@ interface PendingPrompt {
     resolve: (value: Record<string, unknown>) => void;
     /** 失败时拒绝。 */
     reject: (error: Error) => void;
+}
+
+interface ExternalCompactWaiter {
+    heartbeatTimer?: NodeJS.Timeout;
+    resolve(value: { state: 'compacted' | 'skipped' | 'failed'; message: string }): void;
+    timer?: NodeJS.Timeout;
+    preTokens?: number;
+}
+
+/** ACP PromptResponse.usage（zUsage: inputTokens/outputTokens/totalTokens/cachedReadTokens?）。 */
+function toAcpUsage(usage: ZcodeContextUsage): Record<string, number> {
+    return { inputTokens: usage.used, outputTokens: 0, totalTokens: usage.used, cachedReadTokens: 0 };
 }
 
 /**
@@ -303,6 +346,7 @@ export class ZcodeAcpServer {
             case 'session/set_config_option':
                 return await this.#setConfigOption(params);
             default: {
+                if (method === '_alma/zcode/compact') return await this.#compactSession(params);
                 if (method.startsWith('_alma/zcode/')) {
                     const handled = await this.#subagents.handle(method, params);
                     if (handled !== undefined) return handled;
@@ -463,6 +507,11 @@ export class ZcodeAcpServer {
         return { modes: { ...toAcpModes(info?.mode), ...proof }, models: toAcpModels(settings), configOptions: configOptions(settings) };
     }
 
+    /** 外部触发的原生压缩等待器（key 为 ACP sessionId）。 */
+    readonly #externalCompact = new Map<string, ExternalCompactWaiter>();
+    /** 每个 ACP 会话当前是否处于 ZCode 自身的压缩过程中。 */
+    readonly #autoCompacting = new Set<string>();
+
     /** 按底层 ZCode 会话 id 找 ACP 会话（恢复失败重建后两者可能不同）。 */
     #sessionByZcodeId(zcodeId: string): { id: string; session: AcpSession } | undefined {
         for (const [id, session] of this.#sessions) {
@@ -486,7 +535,10 @@ export class ZcodeAcpServer {
         if (text.trim() === '' && attachments.length === 0) throw new JsonRpcError(-32602, 'Prompt text or image is required');
         const server = this.#appServer;
         if (server === null) throw new JsonRpcError(-32603, 'ZCode app-server is not running');
-        const zcodeId = this.#sessions.get(sessionId)!.zcodeId;
+        const session = this.#sessions.get(sessionId)!;
+        const zcodeId = session.zcodeId;
+        const compactCommand = attachments.length === 0 ? parseCompactCommand(text) : undefined;
+        if (compactCommand !== undefined) return this.#runNativeCompactPrompt(sessionId, session, compactCommand.instructions);
         return new Promise((resolve, reject) => {
             const pending: PendingPrompt = {
                 resolve,
@@ -505,8 +557,10 @@ export class ZcodeAcpServer {
                 activity: 0,
                 stop: () => void server.request('session/stop', { sessionId: zcodeId }).catch(() => {}),
             };
+            pending.lastUsage = session.contextUsage;
             this.#pendingPrompts.set(sessionId, pending);
             this.#armPromptTimeout(sessionId, pending);
+            this.#armHeartbeat(sessionId, pending);
             void this.#sendPromptWithRetry(server, sessionId, pending, zcodeId, text, attachments).catch(error => {
                 if (this.#pendingPrompts.get(sessionId) === pending && !pending.cancelling) {
                     const busy = isActivePromptError(error);
@@ -561,6 +615,12 @@ export class ZcodeAcpServer {
                 // 主回合已结束、后台任务还在跑时没有活跃回合可停；继续等它的续轮事件，
                 // 不把正常的长后台任务当成超时。用户仍可显式取消。
                 if (pending.awaitingBackground && !pending.turnRunning) {
+                    const maxWait = this.#options.backgroundWaitTimeoutMs ?? 25 * 60_000;
+                    if (pending.backgroundSince !== undefined && Date.now() - pending.backgroundSince >= maxWait) {
+                        // 后台任务等得太久仍未触发续轮：先交付已有结果，不拖死会话。
+                        this.#finishPrompt(sessionId, pending);
+                        return;
+                    }
                     this.#armPromptTimeout(sessionId, pending);
                     return;
                 }
@@ -570,6 +630,174 @@ export class ZcodeAcpServer {
             this.#options.promptTimeoutMs ?? 30 * 60_000
         );
         pending.timer.unref?.();
+    }
+
+    /**
+     * 周期性发 `session_info_update` 心跳：Node(mcpc-tech) 与 Go 的流式转换都不把它变成正文，
+     * 但 Alma 的 onSessionActivity 会据此重置 240s 空闲看门狗。这样等待后台 Bash/子代理续轮
+     * 或 ZCode 原生压缩时，Alma 不会把正常的长等待误判成流式超时。
+     */
+    #armHeartbeat(sessionId: string, pending: PendingPrompt): void {
+        if (pending.heartbeatTimer !== undefined) clearTimeout(pending.heartbeatTimer);
+        pending.heartbeatTimer = setTimeout(
+            () => {
+                pending.heartbeatTimer = undefined;
+                if (this.#pendingPrompts.get(sessionId) !== pending || pending.cancelling) return;
+                this.#notifyUpdate(sessionId, toHeartbeatUpdate());
+                this.#armHeartbeat(sessionId, pending);
+            },
+            Math.max(50, this.#options.heartbeatIntervalMs ?? 30_000)
+        );
+        pending.heartbeatTimer.unref?.();
+    }
+
+    /** ACP `session/prompt` 收到 `/compact`：走 ZCode 原生压缩，完成后返回精简响应（不进正文）。 */
+    #runNativeCompactPrompt(sessionId: string, session: AcpSession, instructions?: string): Promise<Record<string, unknown>> {
+        return new Promise((resolve, reject) => {
+            const pending: PendingPrompt = {
+                resolve,
+                reject,
+                cancelling: false,
+                turnRunning: true,
+                turnIndex: 0,
+                seenTools: new Set<string>(),
+                toolInputs: new Map<string, StreamedToolInput>(),
+                toolNames: new Map<string, string>(),
+                sentText: true,
+                streamedText: '',
+                turnTextStarted: false,
+                emittedText: true,
+                awaitingBackground: false,
+                activity: 0,
+                compactRun: true,
+                compactStarted: true,
+                stop: () => void this.#appServer?.request('session/stop', { sessionId: session.zcodeId }).catch(() => {}),
+            };
+            this.#pendingPrompts.set(sessionId, pending);
+            this.#notifyUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Compacting...' } });
+            this.#armPromptTimeout(sessionId, pending);
+            this.#armHeartbeat(sessionId, pending);
+            void this.#callSessionCompact(session.zcodeId, instructions).catch(error => {
+                if (this.#pendingPrompts.get(sessionId) !== pending) return;
+                this.#rejectPrompt(sessionId, error instanceof Error ? error : new Error('session/compact failed'), false);
+            });
+        });
+    }
+
+    async #callSessionCompact(zcodeId: string, instructions?: string): Promise<unknown> {
+        const server = this.#appServer ?? (await this.#ensureAppServer(this.#options.cwd));
+        return server.request('session/compact', { sessionId: zcodeId, ...(instructions ? { instructions } : {}) });
+    }
+
+    /**
+     * `_alma/zcode/compact` 扩展：供 Alma 手动压缩在原生 ZCode 会话上执行 `session/compact`。
+     * 等待压缩终态后读取 `session/messages` 的最近摘要返回给 Alma 落库，不替换底层 sessionId。
+     */
+    async #compactSession(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+        const sessionId = str(params.sessionId);
+        const instructions = str(params.instructions);
+        let session = this.#sessions.get(sessionId);
+        if (!session) {
+            await this.#loadSession({ sessionId, cwd: this.#options.cwd });
+            session = this.#sessions.get(sessionId);
+        }
+        if (!session) return { ok: false, code: 'session_not_found' };
+        const active = this.#pendingPrompts.get(sessionId);
+        if (active && (active.turnRunning || active.compactRun)) return { ok: false, code: 'busy' };
+        const before = await this.#readContextUsage(session);
+        const existing = this.#pendingPrompts.get(sessionId);
+        if (existing) this.#finishPrompt(sessionId, existing);
+        const server = this.#appServer ?? (await this.#ensureAppServer(session.cwd));
+        try {
+            const accepted = obj(
+                await server.request('session/compact', {
+                    sessionId: session.zcodeId,
+                    ...(instructions ? { instructions } : {}),
+                })
+            );
+            const state = str(obj(accepted.compact).state);
+            if (state !== 'already_running') {
+                const outcome = await this.#waitExternalCompact(sessionId, before);
+                if (outcome.state === 'failed') return outcome;
+                if (outcome.state === 'skipped') return { ok: true, state: 'skipped', message: outcome.message };
+            }
+            const after = await this.#readContextUsage(session);
+            const extracted = await this.#readLatestCompactSummary(session);
+            return {
+                ok: true,
+                state: 'compacted',
+                ...(before ? { preTokens: before.used } : {}),
+                ...(after ? { postTokens: after.used } : extracted?.postTokens !== undefined ? { postTokens: extracted.postTokens } : {}),
+                ...(extracted ? { summary: extracted.summary } : {}),
+            };
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (/method not found|-32601/iu.test(message)) return { ok: false, code: 'unsupported', error: message };
+            return { ok: false, code: 'failed', error: message };
+        }
+    }
+
+    /** 外部触发的 `session/compact`：等对应压缩回合结束。 */
+    async #waitExternalCompact(
+        sessionId: string,
+        before: ZcodeContextUsage | undefined
+    ): Promise<{ state: 'compacted' | 'skipped' | 'failed'; message: string }> {
+        const timeoutMs = this.#options.promptTimeoutMs ?? 15 * 60_000;
+        return new Promise(resolve => {
+            const token: ExternalCompactWaiter = { resolve };
+            if (before) token.preTokens = before.used;
+            this.#externalCompact.set(sessionId, token);
+            const beatMs = Math.max(50, this.#options.heartbeatIntervalMs ?? 30_000);
+            const beat = () => {
+                if (this.#externalCompact.get(sessionId) !== token) return;
+                this.#notifyUpdate(sessionId, toHeartbeatUpdate());
+                token.heartbeatTimer = setTimeout(beat, beatMs);
+                token.heartbeatTimer.unref?.();
+            };
+            token.heartbeatTimer = setTimeout(beat, beatMs);
+            token.heartbeatTimer.unref?.();
+            token.timer = setTimeout(() => {
+                if (this.#externalCompact.get(sessionId) !== token) return;
+                this.#externalCompact.delete(sessionId);
+                if (token.heartbeatTimer) clearTimeout(token.heartbeatTimer);
+                resolve({ state: 'failed', message: 'session/compact timed out' });
+            }, timeoutMs);
+            token.timer.unref?.();
+        });
+    }
+
+    async #readContextUsage(session: AcpSession): Promise<ZcodeContextUsage | undefined> {
+        const server = this.#appServer;
+        if (!server) return session.contextUsage;
+        try {
+            const result = await server.request('session/read', { sessionId: session.zcodeId, contentProfile: 'index', messageLimit: 1 });
+            const usage = contextUsageFromRead(result);
+            if (usage) {
+                // 优先使用桥目录里该模型的真实窗口（ZCode session/read 的 size 有时回落到 200k 默认值）。
+                session.contextUsage = { ...usage, size: contextWindowOfSettings(session.settings) ?? usage.size };
+            }
+            return session.contextUsage;
+        } catch {
+            return session.contextUsage;
+        }
+    }
+
+    async #readLatestCompactSummary(session: AcpSession): Promise<{ summary: string; postTokens?: number } | undefined> {
+        const server = this.#appServer;
+        if (!server) return undefined;
+        try {
+            const result = obj(
+                await server.request('session/messages', {
+                    sessionId: session.zcodeId,
+                    direction: 'newest',
+                    limit: 40,
+                })
+            );
+            const messages = Array.isArray(result.messages) ? result.messages : [];
+            return extractLatestCompactSummary(messages);
+        } catch {
+            return undefined;
+        }
     }
 
     /**
@@ -714,10 +942,29 @@ export class ZcodeAcpServer {
         if (event.type === 'session.updated') {
             const mode = planMode(event.payload);
             if (mode) this.#publishMode(sessionId, found.session, mode);
+            // 原生自动压缩 / 手动压缩时间线与模型重试状态：刷新桥空闲计时，并向 ACP 转发状态/心跳。
+            const pendingForSession = this.#pendingPrompts.get(sessionId);
+            if (pendingForSession && !pendingForSession.cancelling) {
+                pendingForSession.activity++;
+                this.#armPromptTimeout(sessionId, pendingForSession);
+            }
+            this.#onSessionUpdated(sessionId, found.session, obj(event.payload), pendingForSession);
             return;
         }
         const pending = this.#pendingPrompts.get(sessionId);
-        if (!pending) return;
+        if (!pending) {
+            if (event.type === 'turn.failed' || event.type === 'turn.completed') {
+                const external = this.#externalCompact.get(sessionId);
+                if (external) {
+                    this.#externalCompact.delete(sessionId);
+                    if (external.timer) clearTimeout(external.timer);
+                    if (external.heartbeatTimer) clearTimeout(external.heartbeatTimer);
+                    const message = assistantTextFromCompleted(event) || 'Compact ended';
+                    external.resolve(event.type === 'turn.failed' ? { state: 'failed', message } : { state: 'compacted', message });
+                }
+            }
+            return;
+        }
         // ZCode 的后台任务完成通知会在主回合结束后自动开启续轮（新 turnId）；
         // 它们属于同一个逻辑 prompt，不能按 turnId 过滤掉。
         pending.activity++;
@@ -735,6 +982,7 @@ export class ZcodeAcpServer {
             pending.turnRunning = true;
             pending.turnIndex++;
             pending.awaitingBackground = false;
+            pending.backgroundSince = undefined;
             pending.sentText = false;
             pending.streamedText = '';
             pending.turnTextStarted = false;
@@ -769,6 +1017,29 @@ export class ZcodeAcpServer {
             return;
         }
         if (event.type === 'turn.completed') {
+            const external = this.#externalCompact.get(sessionId);
+            if (external) {
+                this.#externalCompact.delete(sessionId);
+                if (external.timer) clearTimeout(external.timer);
+                if (external.heartbeatTimer) clearTimeout(external.heartbeatTimer);
+                const text = assistantTextFromCompleted(event);
+                const failed = str(obj(event.payload).resultType) === 'failed' || str(obj(event.payload).resultType) === 'error';
+                const skipped = /no compression needed|up to date/iu.test(text);
+                external.resolve(
+                    failed
+                        ? { state: 'failed', message: text || 'Compact failed' }
+                        : skipped
+                          ? { state: 'skipped', message: text }
+                          : { state: 'compacted', message: text || 'Compacted' }
+                );
+            }
+            if (pending.compactRun) {
+                if (obj(event.payload).resultType !== 'cancelled') {
+                    this.#notifyUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Compacting completed.' } });
+                }
+                this.#resolvePrompt(sessionId, { stopReason: obj(event.payload).resultType === 'cancelled' ? 'cancelled' : 'end_turn' });
+                return;
+            }
             if (obj(event.payload).resultType === 'failed') {
                 this.#rejectPrompt(sessionId, new JsonRpcError(-32603, str(obj(event.payload?.error).message) || 'ZCode turn failed'));
                 return;
@@ -782,6 +1053,10 @@ export class ZcodeAcpServer {
                 this.#resolvePrompt(sessionId, { stopReason: 'cancelled' });
                 return;
             }
+            void this.#readContextUsage(found.session).then(usage => {
+                if (!usage || this.#pendingPrompts.get(sessionId) !== pending) return;
+                pending.lastUsage = usage;
+            });
             // 这个 ZCode 回合结束不代表逻辑任务结束：后台子代理/任务完成会自动
             // 开始续轮。先确认还有没有后台任务；没有也要等一个短静默窗，避免
             // 后台通知续轮恰好正在启动时把 prompt 过早关掉。
@@ -866,8 +1141,9 @@ export class ZcodeAcpServer {
         if (!this.#isCurrentPrompt(sessionId, pending)) return;
         if (pending.turnRunning || pending.activity !== activity) return;
         if (busy) {
-            // 后台任务仍在跑：保持 prompt 打开，等它们的工具事件与续轮。
+            // 后台任务仍在跑：保持 prompt 打开，等它们的工具事件与续轮（心跳定时器持续保活 Alma 看门狗）。
             pending.awaitingBackground = true;
+            pending.backgroundSince ??= Date.now();
             return;
         }
         pending.settleTimer = setTimeout(() => {
@@ -875,13 +1151,71 @@ export class ZcodeAcpServer {
             if (!this.#isCurrentPrompt(sessionId, pending)) return;
             if (pending.turnRunning || pending.activity !== activity) return;
             pending.awaitingBackground = false;
-            this.#resolvePrompt(sessionId, { stopReason: 'end_turn' });
+            this.#finishPrompt(sessionId, pending);
         }, this.#options.backgroundSettleMs ?? 200);
         pending.settleTimer.unref?.();
     }
 
     #isCurrentPrompt(sessionId: string, pending: PendingPrompt): boolean {
         return this.#pendingPrompts.get(sessionId) === pending && !pending.cancelling;
+    }
+
+    /** 无后台续轮时兑现回合结束：在流关闭前发一次真实 usage_update（Alma 据此锚定上下文用量），再结束 prompt。 */
+    #finishPrompt(sessionId: string, pending: PendingPrompt): void {
+        if (pending.lastUsage) {
+            const session = this.#sessions.get(sessionId);
+            this.#notifyUpdate(sessionId, toUsageUpdate(pending.lastUsage, contextWindowOfSettings(session?.settings)));
+        }
+        this.#resolvePrompt(sessionId, { stopReason: 'end_turn', ...(pending.lastUsage ? { usage: toAcpUsage(pending.lastUsage) } : {}) });
+    }
+
+    /** 处理 `session.updated`：压缩时间线转标准 Compacting 状态，普通模型状态发心跳保活。 */
+    #onSessionUpdated(sessionId: string, _session: AcpSession, payload: Record<string, unknown>, pending: PendingPrompt | undefined): void {
+        const signal = compactTimelineSignal(payload);
+        if (signal) {
+            const active = pending ?? this.#pendingPrompts.get(sessionId);
+            const external = this.#externalCompact.get(sessionId);
+            if (signal.kind === 'started') {
+                this.#autoCompacting.add(sessionId);
+                const preTokens = typeof payload.preCompactTokenCount === 'number' ? payload.preCompactTokenCount : undefined;
+                if (active) {
+                    if (preTokens !== undefined && active.compactPreTokens === undefined) active.compactPreTokens = preTokens;
+                    if (!active.compactStarted) {
+                        active.compactStarted = true;
+                        this.#notifyUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Compacting...' } });
+                    }
+                }
+                if (external && external.preTokens === undefined && preTokens !== undefined) external.preTokens = preTokens;
+            } else {
+                // 压缩过程中的重试/进度信号也发一次无正文心跳，保证 Alma 的空闲看门狗持续续期。
+                if (signal.kind === 'progress') this.#notifyUpdate(sessionId, toHeartbeatUpdate());
+                const wasAuto = this.#autoCompacting.has(sessionId);
+                if (signal.kind === 'completed' || signal.kind === 'skipped' || signal.kind === 'failed') this.#autoCompacting.delete(sessionId);
+                if (signal.kind === 'completed' && signal.postTokens !== undefined && active) {
+                    active.compactPostTokens = signal.postTokens;
+                }
+                const text = compactSignalToStatusText(signal);
+                if (text !== null && (active || wasAuto || external)) {
+                    this.#notifyUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+                }
+                if (external && (signal.kind === 'completed' || signal.kind === 'skipped' || signal.kind === 'failed')) {
+                    this.#externalCompact.delete(sessionId);
+                    if (external.timer) clearTimeout(external.timer);
+                    if (external.heartbeatTimer) clearTimeout(external.heartbeatTimer);
+                    external.resolve(
+                        signal.kind === 'completed'
+                            ? { state: 'compacted', message: 'Compacted' }
+                            : signal.kind === 'skipped'
+                              ? { state: 'skipped', message: signal.reason ?? 'skipped' }
+                              : { state: 'failed', message: signal.reason }
+                    );
+                }
+            }
+            return;
+        }
+        if (pending || this.#autoCompacting.has(sessionId)) {
+            this.#notifyUpdate(sessionId, toHeartbeatUpdate());
+        }
     }
 
     /** ZCode 会话快照里是否有未结束的后台任务；老协议/查询失败按无处理。 */
@@ -1010,6 +1344,8 @@ export class ZcodeAcpServer {
         if (pending === undefined) return;
         clearTimeout(pending.timer);
         clearTimeout(pending.cancelSettleTimer);
+        if (pending.heartbeatTimer !== undefined) clearTimeout(pending.heartbeatTimer);
+        pending.heartbeatTimer = undefined;
         pending.cancelSettleTimer = undefined;
         this.#clearSettleTimer(pending);
         this.#pendingPrompts.delete(sessionId);
@@ -1031,9 +1367,18 @@ export class ZcodeAcpServer {
         if (pending === undefined) return;
         clearTimeout(pending.timer);
         clearTimeout(pending.cancelSettleTimer);
+        if (pending.heartbeatTimer !== undefined) clearTimeout(pending.heartbeatTimer);
+        pending.heartbeatTimer = undefined;
         pending.cancelSettleTimer = undefined;
         this.#clearSettleTimer(pending);
         this.#pendingPrompts.delete(sessionId);
+        const external = this.#externalCompact.get(sessionId);
+        if (external) {
+            this.#externalCompact.delete(sessionId);
+            if (external.timer) clearTimeout(external.timer);
+            if (external.heartbeatTimer) clearTimeout(external.heartbeatTimer);
+            external.resolve({ state: 'failed', message: error.message });
+        }
         pending.reject(error);
     }
 }

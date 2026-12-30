@@ -10,7 +10,7 @@ describe('autoStreamIdleTimeoutMs', () => {
         expect(autoStreamIdleTimeoutMs(base, { ...turn, imageGen: true })).toBe(180_000);
         expect(autoStreamIdleTimeoutMs(base, { ...turn, cron: true, acp: true })).toBe(300_000);
     });
-    it('gives an ACP agent the thinking tier, whatever its model id (Discord: oneideals)', () => {
-        expect(autoStreamIdleTimeoutMs(base, { ...turn, acp: true })).toBe(240_000);
+    it('gives an ACP agent the 10-minute model-stream idle budget so silent native compaction is not cut off', () => {
+        expect(autoStreamIdleTimeoutMs(base, { ...turn, acp: true })).toBe(600_000);
     });
 });

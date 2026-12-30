@@ -4737,6 +4737,8 @@
         "exitFullscreen": "Exit Full Screen"
     },
     "errors": {
+        "streamIdleTimeout": "The model stopped sending data (idle timeout). You can continue or retry.",
+        "requestTimeout": "The request timed out before it finished.",
         "failedToCreateThread": "Failed to create thread",
         "failedToLoadModels": "Failed to load models",
         "failedToOpenSettings": "Failed to open settings",

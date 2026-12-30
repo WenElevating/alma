@@ -1,0 +1,232 @@
+/**
+ * ZCode 原生压缩（`session/compact`）接入层。
+ *
+ * 原则：
+ * - 只在 ZCode ACP 会话上进行；直接调用桥的扩展方法 `_alma/zcode/compact`，
+ *   由底层 ZCode app-server 执行它自己的压缩（与 ZCode 自动压缩同一套逻辑）。
+ * - 不更换底层 ZCode `sessionId`：因此写入的指示行标 `compactionNative: true`、
+ *   不带 `compactionSummary`，并排除在 `compactionMark` 之外——ACP 会话管理器
+ *   不会把已原地压缩的 ZCode 会话误杀掉重建。
+ * - 无任何活跃桥时，若知道底层 ZCode `sessionId`，临时拉起一个桥进程 `session/load`
+ *   挂载原 ZCode 会话执行原生压缩，完成后关闭该临时桥，不污染用户正在用的会话。
+ */
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { resolveZcodeAcpScript } from './acp-launch';
+
+export interface ZcodeNativeCompactOutcome {
+    attempted: boolean;
+    ok: boolean;
+    state?: 'compacted' | 'skipped' | 'failed' | 'unsupported';
+    code?: string;
+    message?: string;
+    preTokens?: number;
+    postTokens?: number;
+    summary?: string;
+}
+
+interface BridgeHostOptions {
+    zcodeEntry: string;
+    cwd: string;
+    sessionId: string;
+    env?: Record<string, string>;
+    timeoutMs?: number;
+}
+
+/** 临时挂载指定 ZCode 会话并执行原生压缩（用于没有活跃桥持有该会话的情况）。 */
+export async function runZcodeCompactViaTempBridge(options: BridgeHostOptions): Promise<ZcodeNativeCompactOutcome> {
+    const script = resolveZcodeAcpScript();
+    if (!script || !fs.existsSync(script) || !fs.existsSync(options.zcodeEntry)) {
+        return { attempted: false, ok: false, code: 'bridge_missing', message: 'ZCode bridge or CLI entry missing' };
+    }
+    const timeoutMs = options.timeoutMs ?? 10 * 60_000;
+    return new Promise(resolve => {
+        let settled = false;
+        let child: ReturnType<typeof import('node:child_process').spawn>;
+        try {
+            child = spawn(process.execPath, [script], {
+                cwd: options.cwd,
+                env: {
+                    ...process.env,
+                    ...options.env,
+                    ZCODE_BIN: options.zcodeEntry,
+                    ZCODE_WORKSPACE_ROOT: options.cwd,
+                },
+                stdio: ['pipe', 'pipe', 'pipe'],
+                windowsHide: true,
+            });
+        } catch (error) {
+            resolve({ attempted: false, ok: false, code: 'spawn_failed', message: error instanceof Error ? error.message : String(error) });
+            return;
+        }
+        const finish = (outcome: ZcodeNativeCompactOutcome) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            try {
+                child.kill();
+            } catch {
+                /* ignore */
+            }
+            resolve(outcome);
+        };
+        const timer = setTimeout(() => {
+            finish({ attempted: true, ok: false, state: 'failed', code: 'timeout', message: 'session/compact timed out' });
+        }, timeoutMs);
+        timer.unref?.();
+
+        let seq = 1;
+        const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+        const rl = createInterface({ input: child.stdout! });
+        rl.on('line', line => {
+            let frame: { id?: number; method?: string; result?: unknown; error?: { message?: string } };
+            try {
+                frame = JSON.parse(line);
+            } catch {
+                return;
+            }
+            if (frame.method === 'session/request_permission') {
+                child.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: { outcome: { outcome: 'cancelled' } } }) + '\n');
+                return;
+            }
+            if (frame.id !== undefined && pending.has(frame.id)) {
+                const p = pending.get(frame.id)!;
+                pending.delete(frame.id);
+                if (frame.error) p.reject(new Error(frame.error.message || 'bridge error'));
+                else p.resolve(frame.result);
+            }
+        });
+        child.on('error', error => finish({ attempted: false, ok: false, code: 'spawn_error', message: error.message }));
+        child.on('exit', code => {
+            if (!settled) finish({ attempted: false, ok: false, code: 'bridge_exit', message: `bridge exited (${code})` });
+        });
+
+        const call = (method: string, params: Record<string, unknown>) =>
+            new Promise<unknown>((res, rej) => {
+                const id = seq++;
+                pending.set(id, { resolve: res, reject: rej });
+                child.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+            });
+
+        (async () => {
+            try {
+                await call('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } } });
+                await call('session/load', { sessionId: options.sessionId, cwd: options.cwd, mcpServers: [] });
+                const raw = (await call('_alma/zcode/compact', { sessionId: options.sessionId })) as Record<string, unknown>;
+                if (!raw || typeof raw !== 'object') {
+                    finish({ attempted: true, ok: false, code: 'bad_response', message: 'Invalid compact response' });
+                    return;
+                }
+                finish({
+                    attempted: true,
+                    ok: raw.ok === true,
+                    ...(raw.state ? { state: raw.state as ZcodeNativeCompactOutcome['state'] } : {}),
+                    ...(raw.code ? { code: String(raw.code) } : {}),
+                    ...(raw.message ? { message: String(raw.message) } : {}),
+                    ...(raw.error ? { message: String(raw.error) } : {}),
+                    ...(typeof raw.preTokens === 'number' ? { preTokens: raw.preTokens } : {}),
+                    ...(typeof raw.postTokens === 'number' ? { postTokens: raw.postTokens } : {}),
+                    ...(typeof raw.summary === 'string' ? { summary: raw.summary } : {}),
+                });
+            } catch (error) {
+                finish({ attempted: true, ok: false, state: 'failed', message: error instanceof Error ? error.message : String(error) });
+            }
+        })();
+    });
+}
+
+export interface LiveExtCallers {
+    goExt?: (threadId: string, method: string, params: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>;
+    nodeExt?: (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>;
+    tempCompact?: (opts: BridgeHostOptions) => Promise<ZcodeNativeCompactOutcome>;
+    resolveZcodeEntry?: () => string | undefined;
+}
+
+/** 依次尝试 Go 活跃桥、Node 活跃桥、临时只挂载桥，执行 ZCode 原生压缩。 */
+export async function runZcodeNativeCompact(
+    input: { threadId: string; zcodeSessionId?: string; cwd?: string; instructions?: string },
+    callers: LiveExtCallers
+): Promise<ZcodeNativeCompactOutcome> {
+    const params: Record<string, unknown> = { sessionId: input.zcodeSessionId ?? '' };
+    if (input.instructions) params.instructions = input.instructions;
+
+    const unwrap = (value: unknown): ZcodeNativeCompactOutcome | undefined => {
+        if (!value || typeof value !== 'object') return undefined;
+        const v = value as Record<string, unknown>;
+        if (v.ok === true) {
+            return {
+                attempted: true,
+                ok: true,
+                ...(v.state ? { state: v.state as ZcodeNativeCompactOutcome['state'] } : { state: 'compacted' }),
+                ...(typeof v.preTokens === 'number' ? { preTokens: v.preTokens } : {}),
+                ...(typeof v.postTokens === 'number' ? { postTokens: v.postTokens } : {}),
+                ...(typeof v.summary === 'string' ? { summary: v.summary } : {}),
+            };
+        }
+        const code = typeof v.code === 'string' ? v.code : undefined;
+        if (code === 'busy' || v.state === 'skipped') {
+            return {
+                attempted: true,
+                ok: false,
+                ...(v.state === 'skipped' ? { state: 'skipped' as const } : {}),
+                ...(code ? { code } : {}),
+                message: typeof v.message === 'string' ? v.message : (code ?? 'busy'),
+            };
+        }
+        if (code === 'unsupported') {
+            return { attempted: true, ok: false, state: 'unsupported', code, message: String(v.error ?? 'unsupported') };
+        }
+        if (typeof v.error === 'string' && v.error !== '' && v.attempted === undefined) {
+            // LiveExtMethod returns {error: msg} when the ACP call threw (not a structured unsupported reply).
+            return undefined;
+        }
+        return undefined;
+    };
+
+    if (callers.goExt) {
+        try {
+            const res = await callers.goExt(input.threadId, '_alma/zcode/compact', params);
+            const mapped = unwrap(res);
+            if (mapped) return mapped;
+        } catch {
+            /* try next */
+        }
+    }
+    if (callers.nodeExt) {
+        try {
+            const res = await callers.nodeExt('_alma/zcode/compact', params);
+            const mapped = unwrap(res);
+            if (mapped) return mapped;
+        } catch {
+            /* fall back */
+        }
+    }
+    if (input.zcodeSessionId && input.cwd && callers.resolveZcodeEntry) {
+        const entry = callers.resolveZcodeEntry();
+        if (entry && fs.existsSync(entry)) {
+            const fn = callers.tempCompact ?? runZcodeCompactViaTempBridge;
+            return fn({ zcodeEntry: entry, cwd: input.cwd, sessionId: input.zcodeSessionId });
+        }
+    }
+    return { attempted: false, ok: false, code: 'unavailable', message: 'No live ZCode bridge for this session' };
+}
+
+/** Resolve ZCode CLI entry (`zcode.cjs`) from provider env or standard install locations. */
+export function resolveZcodeCliEntry(env: NodeJS.ProcessEnv = process.env): string | undefined {
+    const fromEnv = env.ZCODE_BIN?.trim();
+    if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+    const candidates = [
+        env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Programs', 'ZCode', 'resources', 'glm', 'zcode.cjs') : '',
+        process.platform === 'win32' ? 'D:/ZCode/resources/glm/zcode.cjs' : '',
+        process.platform === 'darwin' ? '/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs' : '',
+    ].filter(Boolean);
+    for (const c of candidates) if (fs.existsSync(c)) return c;
+    return undefined;
+}
+
+export function zcodeNativeCompactMarker(): string {
+    return `zcode-native-${randomUUID().slice(0, 8)}`;
+}

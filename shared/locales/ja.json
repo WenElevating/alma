@@ -4693,6 +4693,8 @@
         "exitFullscreen": "フルスクリーンを解除"
     },
     "errors": {
+        "streamIdleTimeout": "モデルからの応答がタイムアウトしました。続行または再試行してください",
+        "requestTimeout": "リクエストがタイムアウトしました",
         "failedToCreateThread": "会話の作成に失敗しました",
         "failedToLoadModels": "モデルの読み込みに失敗しました",
         "failedToOpenSettings": "設定を開くのに失敗しました",

@@ -4729,6 +4729,8 @@
         "exitFullscreen": "Выйти из полноэкранного режима"
     },
     "errors": {
+        "streamIdleTimeout": "Модель долго не присылала данные (тайм-аут). Можно продолжить или повторить",
+        "requestTimeout": "Время ожидания ответа истекло",
         "failedToCreateThread": "Не удалось создать беседу",
         "failedToLoadModels": "Не удалось загрузить модели",
         "failedToOpenSettings": "Не удалось открыть настройки",
