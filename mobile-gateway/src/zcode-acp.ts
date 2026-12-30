@@ -8,6 +8,7 @@
  * @module dsh-remote/zcode-acp
  */
 import { prepareOfficialProviderConfig } from './integrations/zcode/provider-config.ts';
+import { prepareZcodeIsolation } from './integrations/zcode/isolation.ts';
 import { ZcodeAcpServer } from './zcode-acp/server.ts';
 
 /**
@@ -35,9 +36,21 @@ function main(): void {
     }
     preferMergedProviderConfig();
     const cwd = process.env.ZCODE_WORKSPACE_ROOT ?? process.cwd();
+    let isolationEnv: Record<string, string> | undefined;
+    try {
+        isolationEnv = prepareZcodeIsolation({
+            log: message => {
+                process.stderr.write(`[zcode-acp] isolation: ${message}\n`);
+            },
+        })?.env;
+    } catch (error) {
+        // 隔离失败不阻断 ACP：退回共享 ZCode 家目录，只留一条诊断日志。
+        process.stderr.write(`[zcode-acp] isolation setup failed: ${error instanceof Error ? error.message : 'unknown'}\n`);
+    }
     const server = new ZcodeAcpServer({
         zcodeEntry,
         cwd,
+        ...(isolationEnv === undefined ? {} : { env: isolationEnv }),
         input: process.stdin,
         output: process.stdout,
         log: message => {
