@@ -405,7 +405,7 @@ func c3CopyFile(from, to string) error {
 func (u *Updater) Prewarm(ctx context.Context) error {
 	c := u.Config
 	basePath := u.c3BasePath()
-	if c == nil || basePath == "" {
+	if c == nil || basePath == "" || officialDesktopSource(c.URL) {
 		return nil
 	}
 	if u.c3InFlight.Load() > 0 {

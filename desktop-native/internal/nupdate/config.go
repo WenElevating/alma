@@ -3,6 +3,7 @@ package nupdate
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -161,6 +162,20 @@ func (c *Config) FeedURL() string {
 	return strings.TrimRight(c.URL, "/") + "/" + FeedName(c.Channel, c.GOOS, c.GOARCH)
 }
 
+// This fork takes upstream changes through source merges. Keep the native
+// updater registered so an official feed cannot fall through to MyGo's updater.
+// Match the host, including old app-update.yml files and environment overrides.
+var errOfficialUpdatesDisabled = errors.New("official desktop updates disabled for this fork")
+
+func officialDesktopSource(raw string) bool {
+	source, err := url.Parse(raw)
+	if err != nil {
+		return false // Invalid sources are rejected by checkURL before use.
+	}
+	official, _ := url.Parse(DefaultURL)
+	return strings.EqualFold(strings.TrimSuffix(source.Hostname(), "."), official.Hostname())
+}
+
 // Enabled reports whether the app can update itself: the target is an
 // installed app whose parent directory it can write (an app installed by a
 // package manager, such as a .deb under /usr, or an AppImage, is updated
@@ -173,6 +188,9 @@ func (c *Config) Enabled() bool { return c.DisabledReason() == "" }
 func (c *Config) DisabledReason() string {
 	if c == nil || c.Target == "" {
 		return "no install target"
+	}
+	if officialDesktopSource(c.URL) {
+		return errOfficialUpdatesDisabled.Error()
 	}
 	if c.GOOS == "linux" && os.Getenv("APPIMAGE") != "" && c.K2Kind != K2KindAppImage {
 		return "the AppImage could not be found"

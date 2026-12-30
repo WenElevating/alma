@@ -108,6 +108,9 @@ func (u *Updater) Check(ctx context.Context) (*Update, error) {
 	if c == nil {
 		return nil, ErrNotPackaged
 	}
+	if officialDesktopSource(c.URL) {
+		return nil, errOfficialUpdatesDisabled
+	}
 	feedURL, err := checkURL(c.FeedURL())
 	if err != nil {
 		return nil, err
@@ -215,6 +218,11 @@ func (u *Updater) MarkRelaunch() error {
 func (up *Update) Install(ctx context.Context, progress func(done, total int64)) error {
 	u := up.u
 	c := u.Config
+	// An offer can outlive the configuration that produced it. Refuse both
+	// official feeds and official binaries before creating any staging files.
+	if officialDesktopSource(c.URL) || officialDesktopSource(up.URL) {
+		return errOfficialUpdatesDisabled
+	}
 	if u.hd1AlreadyStaged(up.Version) {
 		return nil // hd1_supersede.go: downloaded once already
 	}

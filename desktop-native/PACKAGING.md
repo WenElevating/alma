@@ -7,6 +7,12 @@ is configured, notarized when credentials are, plus an update zip and an
 electron-builder feed on Electron's own `latest` channel, so installed
 Electron apps update to it (see "Taking over Electron Alma").
 
+This fork takes desktop updates through manual source merges. The native
+updater ignores the official Alma feed, including background archive
+prewarming and offers left over from earlier checks. The generated
+`app-update.yml` stays in the bundle. A separately configured private feed
+still works. The Android stable channel is independent of this setting.
+
 The [mobile.v1 gateway](../mobile-gateway/README.md) builds from this
 checkout and ships in `alma-server/mobile-host/`. Windows packaging uses
 Node 24.11.1. The gateway guide covers local checks, pins and rollback.
