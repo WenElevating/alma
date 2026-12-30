@@ -157,6 +157,8 @@ interface AcpSession {
     contextUsage?: ZcodeContextUsage;
     /** 底层 ZCode 会话 id；正常与外部 ACP id 相同，兼容异常兜底时可能不同。 */
     zcodeId: string;
+    /** A missing persisted session was recreated, so it cannot prove a previous plan exit. */
+    recreated?: boolean;
     cwd: string;
 }
 
@@ -346,6 +348,7 @@ export class ZcodeAcpServer {
             case 'session/set_config_option':
                 return await this.#setConfigOption(params);
             default: {
+                if (method === '_alma/zcode/planState') return await this.#readPlanState(params);
                 if (method === '_alma/zcode/compact') return await this.#compactSession(params);
                 if (method.startsWith('_alma/zcode/')) {
                     const handled = await this.#subagents.handle(method, params);
@@ -494,17 +497,59 @@ export class ZcodeAcpServer {
             currentMode: info?.mode,
             interactions: new AbortController(),
             zcodeId,
+            recreated,
             cwd,
         };
         this.#sessions.set(sessionId, session);
         const proof =
             !recreated && info?.sessionId === sessionId
                 ? ((await snapshotPlanMode(server, sessionId, resumed)) ??
-                  (await persistedPlanMode(this.#options.env?.ZCODE_SESSION_DB_PATH, sessionId, info.mode)))
+                  (await persistedPlanMode(this.#options.env?.ZCODE_SESSION_DB_PATH, sessionId, cwd, info.mode ?? null)))
                 : undefined;
         if (this.#sessions.get(sessionId) !== session || session.modeRevision !== 0) throw new JsonRpcError(-32603, 'Session changed while loading');
         session.currentMode = proof?.currentModeId ?? info?.mode;
         return { modes: { ...toAcpModes(info?.mode), ...proof }, models: toAcpModels(settings), configOptions: configOptions(settings) };
+    }
+
+    /** Inspect the exact live owner only. Loading a missing session here can create a blank one. */
+    async #readPlanState(params: Record<string, unknown>) {
+        const sessionId = str(params.sessionId);
+        const session = this.#sessions.get(sessionId);
+        const server = this.#appServer;
+        const unknown = { known: false };
+        if (!session || !server || session.recreated || session.zcodeId !== sessionId || session.cwd !== params.cwd) return unknown;
+        const revision = session.modeRevision;
+        const busy = () => this.#pendingPrompts.has(sessionId) || this.#autoCompacting.has(sessionId) || this.#externalCompact.has(sessionId);
+        if (busy()) return unknown;
+        try {
+            const snapshot = obj(await server.request('session/read', { sessionId, contentProfile: 'index', messageLimit: 1 }));
+            const owner = obj(snapshot.session);
+            const cwd = obj(owner.workspace).workspacePath;
+            const last = obj(snapshot.runtime).eventSeq;
+            if (
+                owner.sessionId !== sessionId ||
+                owner.parentSessionId != null ||
+                owner.sessionKind === 'subagent' ||
+                (cwd != null && cwd !== session.cwd) ||
+                (owner.planEnabled !== undefined && !planMode(owner)) ||
+                (last !== undefined && (typeof last !== 'number' || !Number.isSafeInteger(last) || last < session.lastSeq)) ||
+                (last === undefined && session.lastSeq > 0)
+            )
+                return unknown;
+            const mode = await snapshotPlanMode(server, sessionId, snapshot);
+            if (
+                !mode ||
+                mode._meta.zcodeBaseMode === 'plan' ||
+                this.#sessions.get(sessionId) !== session ||
+                this.#appServer !== server ||
+                session.modeRevision !== revision ||
+                busy()
+            )
+                return unknown;
+            return { known: true, sessionId, mode: mode._meta.zcodeBaseMode, planEnabled: mode._meta.zcodePlanEnabled };
+        } catch {
+            return unknown;
+        }
     }
 
     /** 外部触发的原生压缩等待器（key 为 ACP sessionId）。 */

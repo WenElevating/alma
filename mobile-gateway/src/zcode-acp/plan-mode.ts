@@ -1,4 +1,4 @@
-import { isAbsolute } from 'node:path';
+import { isAbsolute, relative } from 'node:path';
 import { obj, parseEvent } from '../integrations/zcode/protocol.ts';
 import type { ZcodeAppServer } from '../integrations/zcode/process.ts';
 import { isZcodeMode } from './mapping.ts';
@@ -55,18 +55,27 @@ export async function snapshotPlanMode(server: ZcodeAppServer, sessionId: string
     }
 }
 
-/** Cold resume only. The bridge launch config supplies the exact database used by its child.
- * Never open a guessed path or create a database when the CLI has no matching state. */
-export async function persistedPlanMode(file: string | undefined, sessionId: string, base: unknown) {
-    if (!file || !isAbsolute(file) || !isZcodeMode(base)) return;
+/** Offline evidence must join the bound root and its execution state in a single SQLite snapshot.
+ * A cold resume additionally has to agree with the base reported by the new process. */
+export async function persistedPlanMode(file: string | undefined, sessionId: string, cwd: string, base?: unknown) {
+    if (!file || !isAbsolute(file) || !sessionId || !isAbsolute(cwd) || (base !== undefined && !isZcodeMode(base))) return;
     try {
         const { DatabaseSync } = await import('node:sqlite');
         const db = new DatabaseSync(file, { readOnly: true, timeout: 50 });
         try {
-            const rows = db.prepare("SELECT data FROM session_entry WHERE session_id=? AND type='runtime/execution_state' LIMIT 2").all(sessionId);
+            const rows = db
+                .prepare(
+                    `SELECT s.directory,s.path,e.data FROM session s JOIN session_entry e ON e.session_id=s.id
+                WHERE s.id=? AND s.parent_id IS NULL AND s.time_deleted IS NULL AND s.time_archived IS NULL
+                AND s.time_compacting IS NULL AND e.type='runtime/execution_state' LIMIT 2`
+                )
+                .all(sessionId);
             if (rows.length !== 1 || typeof rows[0]?.data !== 'string') return;
+            for (const path of [rows[0].directory, rows[0].path]) {
+                if (typeof path !== 'string' || !isAbsolute(path) || relative(cwd, path) !== '') return;
+            }
             const state = obj(JSON.parse(rows[0].data));
-            if (state.mode === base) return planMode(state);
+            if (state.mode !== 'plan' && (base === undefined || state.mode === base)) return planMode(state);
         } finally {
             db.close();
         }

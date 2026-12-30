@@ -27,6 +27,71 @@ function page(messages: ChatMessage[], offset = 0) {
 }
 
 describe('mobile-v1 history', () => {
+    it('requires the exact opt-in on an enabled mobile page, never on a detail read', () => {
+        const query = { view: 'mobile-v1', toolPreview: '1' };
+        expect(threadReadOptions(query, true)).toMatchObject({ mobile: true, toolPreview: true });
+        expect(threadReadOptions(query, false)).not.toHaveProperty('toolPreview');
+        expect(threadReadOptions({ ...query, detail: 'x' }, true)).not.toHaveProperty('toolPreview');
+        expect(threadReadOptions({ ...query, view: 'other' }, true)).not.toHaveProperty('toolPreview');
+        for (const toolPreview of ['0', 'true', ['1'], null]) {
+            expect(threadReadOptions({ ...query, toolPreview }, true)).not.toHaveProperty('toolPreview');
+        }
+    });
+
+    it('defers expensive inputs and outputs independently, keeping the original row for details', () => {
+        const input = { args: { command: huge, description: 'Build file', privateData: huge } };
+        const answer = row('a', 'assistant', [
+            { ...tool, input, output: 'ok' },
+            { ...tool, input: { command: 'ls' } },
+            {
+                ...tool,
+                input: { content: huge, file_path: 'file.ts' },
+                errorText: "Model tried to call unavailable tool 'acp.acp_provider_agent_dynamic_tool'.",
+            },
+            { ...tool, input: { content: huge }, output: 'ok' },
+            text('answer'),
+        ]);
+        const old = mobileHistoryPage(page([answer]));
+        expect(old).not.toHaveProperty('toolPreview');
+        expect(old.messages[0].message.parts[0]).toMatchObject({ input, output: 'ok' });
+        const preview = mobileHistoryPage(page([answer]), true);
+        expect(preview).toMatchObject({ toolPreview: true, messages: [{ mobileDeferred: true }] });
+        const parts = preview.messages[0].message.parts;
+        expect(parts[0]).toMatchObject({ mobileDeferred: true, mobileInputDeferred: true, input: 'Build file', output: 'ok' });
+        expect(parts[0]).not.toHaveProperty('mobileOutputDeferred');
+        expect(parts[1]).toMatchObject({ mobileDeferred: true, mobileOutputDeferred: true, input: { command: 'ls' } });
+        expect(parts[1]).not.toHaveProperty('mobileInputDeferred');
+        expect(parts[2]).toMatchObject({ mobileInputDeferred: true, mobileOutputDeferred: true, input: 'file.ts' });
+        expect(parts[3]).toMatchObject({ mobileInputDeferred: true, input: '…' });
+        expect(parts[4]).toEqual(text('answer'));
+        expect(JSON.stringify(preview)).not.toContain('privateData');
+        expect(mobileHistoryDetail(page([answer]), 'a')?.messages[0].message.parts[0]).toMatchObject({ input });
+    });
+
+    it('keeps decisions, failures, children, and active tools intact under the opt-in', () => {
+        const part = { ...tool, input: { command: huge } };
+        const protectedRow = row('a', 'assistant', [
+            ...['Task', 'Agent', 'ExitPlanMode', 'AskUserQuestion', 'TodoWrite', 'request_user_input', 'create_goal', 'TaskStop'].map(toolName => ({
+                ...part,
+                toolName,
+            })),
+            { ...part, state: 'output-error' },
+            { ...part, state: 'output-denied' },
+            { ...part, state: 'input-available' },
+            { ...part, approval: { id: 'a' } },
+            { ...part, approvalDecision: 'denied' },
+            { ...part, parentToolCallId: 'parent' },
+            { ...part, errorText: 'real failure' },
+            { ...part, output: { success: false, content: huge } },
+            { ...part, output: { isError: true, text: huge } },
+            { ...part, output: JSON.stringify({ success: false, content: huge }) },
+        ]);
+        const live = row('live', 'assistant', [part], { streamEpoch: 'epoch', streamSeq: 2 });
+        const active = row('active', 'assistant', [part]);
+        const rows = [protectedRow, live, active];
+        expect(mobileHistoryPage({ ...page(rows), isGenerating: true }, true).messages).toEqual(rows);
+    });
+
     it('leaves old clients, unknown views and disabled pages on the existing window API', () => {
         expect(threadReadOptions({}, true)).toEqual({ mobile: false, window: undefined });
         expect(threadReadOptions({ view: 'other', tail: '9', detail: 'a' }, true)).toEqual({ mobile: false, window: { tail: 9 } });

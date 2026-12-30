@@ -170,7 +170,7 @@ function lineReader(response: Response): { next(): Promise<FollowItem> } {
     };
 }
 
-test('a phone reconnecting during desktop startup receives the slow profile before its first conversation', async t => {
+test('a cold hello can show the directory while the first conversation still gets the configured profile', async t => {
     const { fake, instance, base, deviceToken } = await startPairedHost();
     t.after(async () => {
         await instance.close();
@@ -178,10 +178,16 @@ test('a phone reconnecting during desktop startup receives the slow profile befo
     });
     fake.state.defaultsDelayMs = 5300;
     fake.state.defaultPermission = 'read-only';
-    const hello = await rpc<{ new_session?: { permission_preset: string } }>(base, 'hello', deviceToken, {
+    const hello = await rpc<{ new_session?: { permission_preset?: string; catalog: { agents: { providerId: string }[] } } }>(base, 'hello', deviceToken, {
         supported_protocols: [{ major: 1, minor: WIRE_MINOR }],
     });
-    assert.equal(hello.value?.new_session?.permission_preset, 'read-only');
+    assert.equal(hello.value?.new_session?.catalog.agents[0]?.providerId, 'p1');
+    assert.equal(hello.value?.new_session?.permission_preset, undefined);
+    const created = await rpc<{ result: { initial_permissions: { permission_preset: string } } }>(base, 'create', deviceToken, {
+        command_id: 'cold-profile',
+        workspace_id: 'ws-1',
+    });
+    assert.equal(created.value?.result.initial_permissions.permission_preset, 'read-only');
 });
 
 test('hello offers native DSH defaults without creating threads or exposing unrelated providers', async t => {

@@ -371,11 +371,13 @@ export async function startFakeAlma(initial?: Partial<FakeAlmaState>): Promise<F
             return;
         }
         if (method === 'GET' && path === '/api/agent-catalog') {
-            const wantsDefaults = url.searchParams.get('defaults') === '1';
-            if (wantsDefaults && state.defaultsDelayMs) await new Promise(resolve => setTimeout(resolve, state.defaultsDelayMs));
+            const preview = url.searchParams.get('defaults') === 'preview';
+            const wantsDefaults = preview || url.searchParams.get('defaults') === '1';
+            if (!preview && wantsDefaults && state.defaultsDelayMs) await new Promise(resolve => setTimeout(resolve, state.defaultsDelayMs));
             const agent = state.models.find(row => row.providerType === 'acp');
             sendJson(response, 200, {
                 version: 1,
+                ...(preview ? { defaultsFresh: !state.defaultsDelayMs } : {}),
                 ...(wantsDefaults
                     ? {
                           defaults:

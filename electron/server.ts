@@ -397,6 +397,7 @@ import {
     restoreAgentPermission,
     type AgentBinding,
 } from './agent-context';
+import { AgentPermissionReconciler, agentSettingsVersion, agentSettingsView, matchesAgentSettings } from './agent-plan-reconcile';
 import { DshDefaults, selectDshDefault } from './dsh-defaults';
 import { findThoughtLevelConfigOption, resolveAcpEffortValue } from './acp-session-model';
 import { extractTrailingAcpNotices, setAcpPendingNotices } from './acp-system-prompt';
@@ -6333,12 +6334,14 @@ export class APIServer {
         this.app.delete('/api/threads/:id/scheduled-send', this.clearScheduledSendApi.bind(this));
         this.app.get('/api/agent-catalog', async (req, res) => {
             const agents = this.agentCatalog();
-            if (req.query.defaults !== '1') return res.json({ version: 1, agents });
-            const defaults = await this.newDshDefaults(agents).catch(() => null);
-            return res.json({ version: 1, agents, defaults });
+            const preview = req.query.defaults === 'preview';
+            if (!preview && req.query.defaults !== '1') return res.json({ version: 1, agents });
+            const result = await this.newDshDefaults(agents, preview).catch(() => null);
+            return res.json({ version: 1, agents, defaults: result?.defaults ?? null, ...(preview && { defaultsFresh: result?.fresh ?? false }) });
         });
         this.app.get('/api/threads/:id/agent-settings', this.agentSettings.bind(this));
         this.app.put('/api/threads/:id/agent-settings', this.agentSettings.bind(this));
+        this.app.post('/api/threads/:id/agent-settings/reconcile', this.agentSettings.bind(this));
         this.app.post('/api/threads', this.createThread.bind(this));
         this.app.post('/api/tool-group-summary', this.handleToolGroupSummary.bind(this));
         this.app.post('/api/tool-group-summary/batch', this.handleToolGroupSummaryBatch.bind(this));
@@ -16862,7 +16865,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                 if (!detail) return res.status(409).json({ error: 'Message is no longer on the thread path', code: 'window_anchor_gone' });
                 return res.json(detail);
             }
-            res.json(mobileHistoryPage(page));
+            res.json(mobileHistoryPage(page, options.toolPreview));
         } catch (error) {
             console.error('Error getting thread:', error);
             res.status(500).json({ error: `Failed to get thread: ${error instanceof Error ? error.message : String(error)}` });
@@ -16889,7 +16892,7 @@ Write it in the same language as the user's message (or the agent's reply if the
     private readonly dshDefaults = new DshDefaults();
 
     /** Probe the installed provider with its real launch arguments. Never install software or create a thread on connect. */
-    private async newDshDefaults(agents: ReturnType<typeof this.agentCatalog>) {
+    private async newDshDefaults(agents: ReturnType<typeof this.agentCatalog>, preview: boolean) {
         const preferred = parseStoredSettings(databaseService.getSettings()).chat?.defaultModel;
         const agent = agents.find(a => a.dsh && a.providerId + ':' + a.model === preferred) ?? agents.find(a => a.dsh);
         if (!agent) return null;
@@ -16897,15 +16900,22 @@ Write it in the same language as the user's message (or the agent's reply if the
         if (!provider?.enabled || !provider.acpCommand || !isDshCommand(provider.acpCommand)) return null;
         if (resolveAcpLaunch(provider.acpCommand, provider.acpArgs ?? []).launcher !== 'local') return null;
         const config = await this.buildAcpSessionConfig(provider, agent.model, undefined, undefined, 'native');
-        const profile = await this.dshDefaults.read(config);
-        return selectDshDefault(
-            agents.filter(a => a.providerId === agent.providerId),
-            preferred,
-            profile
-        );
+        const { profile, fresh } = preview ? this.dshDefaults.preview(config) : { profile: await this.dshDefaults.read(config), fresh: true };
+        const available = agents.filter(a => a.providerId === agent.providerId);
+        return { defaults: selectDshDefault(available, preferred, profile), fresh };
     }
 
     private readonly configuringAgents = new Set<string>();
+    private readonly agentPermissions = new AgentPermissionReconciler({
+        db: databaseService,
+        sessions: acpSessionManager,
+        busy: id => this.configuringAgents.has(id) || this.agentSessionBusy(id),
+        publish: row => this.broadcastThreadSync('thread_updated', row),
+    });
+
+    private agentSessionBusy(id: string) {
+        return this.activeGenerations.has(id) || this.compactionInFlight.has(id) || this.compactingThreads.has(id);
+    }
 
     /** Bind the selected thread to its actual live Agent. No arbitrary commands or paths are accepted. */
     private async agentSettings(req: express.Request, res: express.Response) {
@@ -16917,7 +16927,9 @@ Write it in the same language as the user's message (or the agent's reply if the
         if (!mode) return res.status(404).json({ error: 'LEGACY_THREAD' });
         const current = () => databaseService.getThreadById(id);
         const saved = meta.agentBinding as AgentBinding | undefined;
-        const selection = req.method === 'PUT' ? req.body : {};
+        const selection = req.method === 'PUT' ? (req.body ?? {}) : {};
+        if ((req.method === 'PUT' || req.method === 'POST') && !matchesAgentSettings(thread, req.body ?? {}))
+            return res.status(409).json({ error: 'AGENT_SETTINGS_CONFLICT' });
         const model = selection?.model ?? thread.model;
         const candidate = this.agentCatalog().find(entry => entry.providerId + ':' + entry.model === model);
         if (!candidate) return res.status(409).json({ error: 'AGENT_UNAVAILABLE' });
@@ -16934,20 +16946,18 @@ Write it in the same language as the user's message (or the agent's reply if the
         const resetting = requestedMode !== mode || changingAgent;
         const hasMessages = () => (databaseService.getThreadWithMessages(id, { tail: 1 })?.messagesTotal ?? 1) > 0;
         if (resetting && hasMessages()) return res.status(409).json({ error: 'NEW_THREAD_REQUIRED' });
-        if (req.method === 'GET') {
-            return res.json({
-                id,
-                model: thread.model,
-                agentContextMode: mode,
-                reasoningEffort: meta.agentEffort ?? null,
-                permissionPreset: meta.agentPermission ?? null,
-                agentPermissionRevision: meta.agentPermissionRevision ?? 0,
-                agentPermissionBeforePlan: meta.agentPermissionBeforePlan ?? null,
-                options: meta.agentOptions ?? [],
-                efforts: meta.agentEfforts ?? [],
-            });
+        if (req.method === 'POST') {
+            const reconcileStatus = await this.agentPermissions.reconcile(id);
+            const row = current();
+            if (reconcileStatus === 'busy') return res.status(409).json({ error: 'BUSY' });
+            if (reconcileStatus === 'conflict' || !row) return res.status(409).json({ error: 'AGENT_SETTINGS_CONFLICT' });
+            return res.json({ ...agentSettingsView(row), reconcileStatus });
         }
-        if (thread.isGenerating || this.activeGenerations.has(id) || this.configuringAgents.has(id)) return res.status(409).json({ error: 'BUSY' });
+        if (req.method !== 'PUT') return res.json(agentSettingsView(thread));
+        if (thread.isGenerating || this.agentSessionBusy(id) || this.configuringAgents.has(id)) return res.status(409).json({ error: 'BUSY' });
+        const version = agentSettingsVersion(thread, provider);
+        const conflict = new Error('Stale configuration');
+        let owned: ReturnType<typeof acpSessionManager.getSession>;
         this.configuringAgents.add(id);
         const started = Date.now();
         const trace = req.get('x-alma-trace-id');
@@ -16970,10 +16980,32 @@ Write it in the same language as the user's message (or the agent's reply if the
             const config = await this.buildAcpSessionConfig(provider, candidate.model, workspace.path, id, requestedMode);
             config.agentContextMode = requestedMode;
             if (resetting) config.savedAgentSession = undefined;
+            if (!resetting && saved && config.savedAgentSession !== saved.sessionId) throw conflict;
             const agent = await acpSessionManager.getOrCreateSession(id, provider.id, config);
+            owned = acpSessionManager.getSession(id, provider.id);
+            if (!owned || owned.provider !== agent) throw conflict;
             await acpSessionManager.startSession(id, provider.id);
             acpSessionManager.setupSessionUpdateHandler(id, provider.id);
             const raw = agent.languageModel() as unknown as AcpLanguageModelLike;
+            // No stale client may change a new binding. Check before the remote setter and again
+            // under the SQLite writer lock since either the model or the workspace can change during I/O.
+            const assertCurrent = () => {
+                const row = current();
+                const latest = databaseService.getProviderByIdFromDatabaseOnly(provider.id);
+                if (
+                    !row ||
+                    !latest ||
+                    row.workspaceId !== workspace.id ||
+                    databaseService.getWorkspaceById(workspace.id)?.path !== config.cwd ||
+                    row.isGenerating ||
+                    this.agentSessionBusy(id) ||
+                    acpSessionManager.getSession(id, provider.id) !== owned ||
+                    (config.savedAgentSession && config.savedAgentSession !== raw.sessionId) ||
+                    agentSettingsVersion(row, latest) !== version
+                )
+                    throw conflict;
+            };
+            assertCurrent();
             await syncAcpSessionModel(raw, candidate.model);
             const actual = getAcpCurrentModel(raw);
             if (!raw.sessionId || (candidate.model !== 'default' && actual !== candidate.model)) throw new Error('Model mismatch');
@@ -16987,47 +17019,38 @@ Write it in the same language as the user's message (or the agent's reply if the
             }
             const targetPermission = permission ?? (resetting && !changingAgent ? meta.agentPermission : undefined);
             const previous = permissionState(raw).current;
+            assertCurrent();
             const state = typeof targetPermission === 'string' ? await setPermission(raw, targetPermission, provider.acpCommand) : permissionState(raw);
             const required = changingAgent ? undefined : meta.agentPermission;
             if (permission === undefined && required && required !== state.current) throw new Error('Permission changed');
-            const before = current();
-            if (!before || before.workspaceId !== workspace.id || before.model !== thread.model || before.isGenerating || this.activeGenerations.has(id))
-                throw new Error('Stale configuration');
             const binding: AgentBinding = { providerId: provider.id, sessionId: raw.sessionId, cwd: config.cwd, command: provider.acpCommand! };
             const efforts = getAcpEffortValues(raw.sessionResponse).filter(Boolean);
             const effectiveEffort = findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue;
             const confirmed = typeof effectiveEffort === 'string' && effectiveEffort ? effectiveEffort : null;
             const permissions = permissionMetadata(meta, state, previous === 'plan' && !changingAgent ? undefined : previous);
-            const updated = databaseService.updateThread(id, {
-                model,
-                ...(confirmed ? { reasoningEffort: confirmed as ReasoningEffort } : {}),
-                metadata: {
-                    agentContextMode: requestedMode,
-                    agentBinding: binding,
-                    ...permissions,
-                    agentEfforts: efforts,
-                    agentEffort: confirmed,
-                } as never,
+            const updated = databaseService.writeTransaction(() => {
+                assertCurrent();
+                return databaseService.updateThread(id, {
+                    model,
+                    ...(confirmed ? { reasoningEffort: confirmed as ReasoningEffort } : {}),
+                    metadata: {
+                        agentContextMode: requestedMode,
+                        agentBinding: binding,
+                        ...permissions,
+                        agentEfforts: efforts,
+                        agentEffort: confirmed,
+                    } as never,
+                });
             });
             if (!updated) throw new Error('Thread unavailable');
             this.broadcastThreadSync('thread_updated', updated);
             console.log('[AgentSettings]', JSON.stringify({ traceId, mode: requestedMode, ms: Date.now() - started, result: 'confirmed' }));
-            return res.json({
-                id,
-                model,
-                agentContextMode: requestedMode,
-                reasoningEffort: confirmed,
-                efforts,
-                permissionPreset: state.current,
-                agentPermissionRevision: permissions.agentPermissionRevision,
-                agentPermissionBeforePlan: permissions.agentPermissionBeforePlan,
-                options: state.options,
-            });
-        } catch {
+            return res.json(agentSettingsView(updated));
+        } catch (error) {
             // A partial write must not be reused as a successfully configured session.
-            await acpSessionManager.cleanupSessionForProvider(id, provider.id);
+            if (owned && acpSessionManager.getSession(id, provider.id) === owned) await acpSessionManager.cleanupSessionForProvider(id, provider.id);
             console.warn('[AgentSettings]', JSON.stringify({ traceId, ms: Date.now() - started, result: 'unconfirmed' }));
-            return res.status(409).json({ error: 'CONFIG_NOT_CONFIRMED' });
+            return res.status(409).json({ error: error === conflict ? 'AGENT_SETTINGS_CONFLICT' : 'CONFIG_NOT_CONFIRMED' });
         } finally {
             this.configuringAgents.delete(id);
         }

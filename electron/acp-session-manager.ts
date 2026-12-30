@@ -31,7 +31,8 @@ import {
     type AskUserQuestionParsed,
 } from './acp-ask-user-question';
 import { AgySubagentFolder } from './acp-agy-subagents';
-import { buildAcpEnv, codexAcpAuthMethodId, isAgyCommand, isDshCommand } from './acp-launch';
+import { acpUserEnv, buildAcpEnv, codexAcpAuthMethodId, isAgyCommand, isDshCommand } from './acp-launch';
+import { resolveZcodeSessionDatabase } from '../mobile-gateway/src/integrations/zcode/isolation.ts';
 import { pinAgentSpawnCwd, remoteAcpAgentScript, remoteAcpExitHint, remoteAcpSshCommand } from './acp-remote-launch';
 import { AcpAgentExitedError, AcpAgentSpawnError, acpStartupFailureText, watchAcpAgentExit } from './acp-startup-error';
 import { buildSshArgs, getRemoteHost, resolveHostIdForPath, sshBin } from './remote/remoteHostService';
@@ -1165,6 +1166,12 @@ class ACPSessionManager {
     /** Find a live ACP session key for a thread+provider (same shape as sessionKeyFor). */
     sessionKeyOf(threadId: string, providerId: string): string {
         return this.getSessionKey(threadId, providerId);
+    }
+
+    /** Mirror the managed bridge's environment precedence without launching it or exposing injected secrets. */
+    zcodeSessionDatabase(cwd: string, providerEnv: unknown) {
+        if (resolveHostIdForPath(cwd)) return;
+        return resolveZcodeSessionDatabase({ cwd, env: { ...process.env, ...this.secretEnv(), ...acpUserEnv(providerEnv) } });
     }
 
     /** Send an ACP extension method on a live Node-owned ACP connection; undefined when this session is not Node-owned. */

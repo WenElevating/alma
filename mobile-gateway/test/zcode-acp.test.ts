@@ -54,6 +54,47 @@ function modeNotifications(client: AcpTestClient) {
         .map(update => update.currentModeId);
 }
 
+test('read-only planState only inspects a live bound session and uses bounded replay', async t => {
+    const { host, client } = bridge(t);
+    const check = (sessionId = 'new-1', cwd = '/tmp/demo') => client.request('_alma/zcode/planState', { sessionId, cwd });
+    assert.deepEqual(await check(), { known: false });
+    assert.equal(host.received.length, 0);
+    await client.request('session/new', {});
+    host.received.length = 0;
+    assert.deepEqual(await check('other'), { known: false });
+    assert.deepEqual(await check('new-1', '/other'), { known: false });
+    assert.equal(host.received.length, 0);
+    host.defaultResponses['session/read'] = { session: { sessionId: 'new-1', mode: 'guarded' }, runtime: { eventSeq: 83 } };
+    host.defaultResponses['session/events'] = { events: [modeEvent(81, true), modeEvent(82, false)] };
+    assert.deepEqual(await check(), { known: true, sessionId: 'new-1', mode: 'guarded', planEnabled: false });
+    assert.deepEqual(
+        host.received.map(frame => frame.method),
+        ['session/read', 'session/events']
+    );
+    assert.deepEqual(host.received[1]?.params, { sessionId: 'new-1', afterSeq: 19, limit: 64 });
+    assert.deepEqual(modeNotifications(client), []);
+    for (const session of [
+        { sessionId: 'wrong', mode: 'guarded', planEnabled: true },
+        { sessionId: 'new-1', mode: 'guarded', planEnabled: true, workspace: { workspacePath: '/other' } },
+        { sessionId: 'new-1', mode: 'guarded', planEnabled: true, parentSessionId: 'parent' },
+        { sessionId: 'new-1', mode: 'guarded', planEnabled: 'invalid' },
+    ]) {
+        host.defaultResponses['session/read'] = { session, runtime: { eventSeq: 83 } };
+        assert.deepEqual(await check(), { known: false });
+    }
+});
+
+test('a read-only planState response racing a newer mode event is discarded', async t => {
+    const { host, client } = bridge(t);
+    await client.request('session/new', {});
+    delete host.defaultResponses['session/read'];
+    const request = client.request('_alma/zcode/planState', { sessionId: 'new-1', cwd: '/tmp/demo' });
+    const read = await host.waitFor(f => f.method === 'session/read');
+    host.push('session/event', modeEvent(4, true));
+    host.respond(read.id!, { session: { sessionId: 'new-1', mode: 'guarded', planEnabled: false }, runtime: { eventSeq: 3 } });
+    assert.deepEqual(await request, { known: false });
+});
+
 test('ZCode plan is a separate bit over the base mode, including on resume and after approval', async t => {
     const { host, client } = bridge(t);
     host.defaultResponses['session/resume'] = { session: { sessionId: 'new-1', mode: 'guarded' }, runtime: { eventSeq: 6 } };
@@ -156,15 +197,28 @@ test('a cold resume reads only matching persisted plan evidence from the configu
     assert.equal(existsSync(file), false);
     const db = new DatabaseSync(file);
     db.exec('CREATE TABLE session_entry (session_id TEXT, type TEXT, data TEXT)');
+    db.exec(
+        'CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, path TEXT, parent_id TEXT, time_archived INTEGER, time_deleted INTEGER, time_compacting INTEGER)'
+    );
+    const owner = db.prepare("INSERT INTO session VALUES(?,'/tmp/demo','/tmp/demo',NULL,NULL,NULL,NULL)");
+    for (const id of ['active', 'done', 'stale', 'wrong-cwd', 'child', 'deleted', 'archived', 'compacting', 'duplicate']) owner.run(id);
+    db.exec(`UPDATE session SET path='/another' WHERE id='wrong-cwd';
+             UPDATE session SET parent_id='parent' WHERE id='child';
+             UPDATE session SET time_deleted=1 WHERE id='deleted';
+             UPDATE session SET time_archived=1 WHERE id='archived';
+             UPDATE session SET time_compacting=1 WHERE id='compacting'`);
     const write = db.prepare("INSERT INTO session_entry VALUES(?,'runtime/execution_state',?)");
     write.run('active', JSON.stringify({ mode: 'guarded', planEnabled: true }));
     write.run('done', JSON.stringify({ mode: 'guarded', planEnabled: false }));
     write.run('stale', JSON.stringify({ mode: 'yolo', planEnabled: false }));
+    const untrusted = ['wrong-cwd', 'child', 'deleted', 'archived', 'compacting', 'orphan', 'duplicate', 'duplicate'];
+    for (const id of untrusted) write.run(id, JSON.stringify({ mode: 'guarded', planEnabled: false }));
     db.close();
     assert.equal((await resume('active')).modes.currentModeId, 'plan');
     assert.equal((await resume('done')).modes._meta?.zcodePlanEnabled, false);
     assert.equal((await resume('stale')).modes._meta?.zcodePlanEnabled, undefined);
     assert.equal((await resume('foreign')).modes._meta?.zcodePlanEnabled, undefined);
+    for (const id of untrusted) assert.equal((await resume(id)).modes._meta?.zcodePlanEnabled, undefined, id);
 });
 
 test('ACP refuses an unsubscribed new or resumed session and accepts a later successful load', async t => {

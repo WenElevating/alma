@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { prepareZcodeIsolation, ZCODE_ISOLATED_PLUGINS } from '../src/integrations/zcode/isolation.ts';
+import { prepareZcodeIsolation, resolveZcodeSessionDatabase, ZCODE_ISOLATED_PLUGINS } from '../src/integrations/zcode/isolation.ts';
 
 function writeFile(path: string, text: string): void {
     mkdirSync(join(path, '..'), { recursive: true });
@@ -34,6 +34,23 @@ function makeRealHome(root: string): string {
     writeFile(join(realHome, '.zcode/v2/provider_config.json'), '{"providers":[]}');
     return realHome;
 }
+
+test('offline checks resolve the same database without preparing or writing an isolated home', t => {
+    const root = mkdtempSync(join(tmpdir(), 'alma-zcode-read-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const realHome = makeRealHome(root);
+    const homeDir = join(root, 'should-not-exist');
+    const env = { ZCODE_SESSION_DB_PATH: join(root, 'override.sqlite') };
+    assert.equal(resolveZcodeSessionDatabase({ env, realHome, homeDir }), join(realHome, 'custom', 'db.sqlite'));
+    assert.equal(resolveZcodeSessionDatabase({ env: { ...env, ALMA_ZCODE_ISOLATE: '0' }, realHome }), env.ZCODE_SESSION_DB_PATH);
+    const config = join(realHome, '.zcode/cli/config.json');
+    writeFile(config, JSON.stringify({ storage: { dir: 'project' } }));
+    assert.equal(resolveZcodeSessionDatabase({ env, realHome, cwd: root }), join(root, 'project/cli/db/db.sqlite'));
+    writeFile(config, 'broken');
+    assert.equal(resolveZcodeSessionDatabase({ env, realHome, homeDir }), undefined);
+    assert.equal(existsSync(homeDir), false);
+    assert.equal(readFileSync(config, 'utf8'), 'broken');
+});
 
 test('isolation home keeps user config, suppresses heavy plugins and shares session data', () => {
     const root = mkdtempSync(join(tmpdir(), 'alma-zcode-iso-'));

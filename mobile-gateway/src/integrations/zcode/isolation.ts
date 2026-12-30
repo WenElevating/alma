@@ -57,10 +57,40 @@ type JsonObject = Record<string, unknown>;
 const isObject = (value: unknown): value is JsonObject => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** `~/foo` 展开到真实家目录；其余相对路径按 cwd 解析。 */
-function expandUserPath(raw: string, realHome: string): string {
+function expandUserPath(raw: string, realHome: string, cwd = process.cwd()): string {
     if (raw === '~') return realHome;
     if (raw.startsWith('~/') || raw.startsWith('~\\')) return join(realHome, raw.slice(2));
-    return resolve(raw);
+    return resolve(cwd, raw);
+}
+
+/** The bridge and offline reader must resolve relative storage paths against the same agent cwd. */
+function storagePaths(storage: JsonObject, realHome: string, cwd?: string) {
+    const root = typeof storage.dir === 'string' && storage.dir.trim() ? expandUserPath(storage.dir.trim(), realHome, cwd) : join(realHome, '.zcode');
+    const realCliRoot = basename(root) === 'cli' ? root : join(root, 'cli');
+    const realDbPath =
+        typeof storage.sessionDbPath === 'string' && storage.sessionDbPath.trim()
+            ? expandUserPath(storage.sessionDbPath.trim(), realHome, cwd)
+            : join(realCliRoot, 'db', 'db.sqlite');
+    return { realCliRoot, realDbPath };
+}
+
+/** Read only. Preparing isolation would rewrite configuration and create links even on a failed probe. */
+export function resolveZcodeSessionDatabase(options: ZcodeIsolationOptions & { cwd?: string } = {}): string | undefined {
+    const env = options.env ?? process.env;
+    const home = resolve(options.realHome ?? env.USERPROFILE?.trim() ?? env.HOME?.trim() ?? homedir());
+    const shared = env.ALMA_ZCODE_ISOLATE === '0';
+    if (shared && env.ZCODE_SESSION_DB_PATH?.trim()) return expandUserPath(env.ZCODE_SESSION_DB_PATH.trim(), home, options.cwd);
+    let storage: JsonObject = {};
+    try {
+        const config: unknown = JSON.parse(readFileSync(join(home, '.zcode', 'cli', 'config.json'), 'utf8'));
+        if (!isObject(config) || (config.storage !== undefined && !isObject(config.storage))) return;
+        if (isObject(config.storage)) storage = config.storage;
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return;
+    }
+    if (shared && env.ZCODE_STORAGE_DIR?.trim()) storage = { ...storage, dir: env.ZCODE_STORAGE_DIR };
+    if ([storage.dir, storage.sessionDbPath].some(value => value !== undefined && typeof value !== 'string')) return;
+    return storagePaths(storage, home, options.cwd).realDbPath;
 }
 
 /** 写进 ZCode config.json 的路径统一用 `/`（ZCode 的 resolvePath 接受）。 */
@@ -150,13 +180,7 @@ export function prepareZcodeIsolation(options: ZcodeIsolationOptions = {}): Zcod
     const realConfigPath = join(realHome, '.zcode', 'cli', 'config.json');
     const realConfig = readJsonObject(realConfigPath, log);
     const realStorage = isObject(realConfig.storage) ? realConfig.storage : {};
-    const realStorageDir =
-        typeof realStorage.dir === 'string' && realStorage.dir.trim() !== '' ? expandUserPath(realStorage.dir.trim(), realHome) : join(realHome, '.zcode');
-    const realCliRoot = basename(realStorageDir) === 'cli' ? realStorageDir : join(realStorageDir, 'cli');
-    const realDbPath =
-        typeof realStorage.sessionDbPath === 'string' && realStorage.sessionDbPath.trim() !== ''
-            ? expandUserPath(realStorage.sessionDbPath.trim(), realHome)
-            : join(realCliRoot, 'db', 'db.sqlite');
+    const { realCliRoot, realDbPath } = storagePaths(realStorage, realHome);
 
     const isoZcode = join(isoHome, '.zcode');
     const isoCli = join(isoZcode, 'cli');

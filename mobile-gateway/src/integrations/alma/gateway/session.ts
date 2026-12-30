@@ -356,14 +356,15 @@ export class AlmaSessionGateway implements SessionGateway {
     async newSessionDefaults(signal: AbortSignal) {
         const models = await this.#runtime.http.listModels(signal);
         if (!models.some(row => row.providerType === 'acp')) return;
-        // 默认预选依赖 Alma 探测 DSH profile，冷启动可能拖到 hello 超时；
-        // 目录本身不依赖探测：并行读取，预选失败或超时也仍下发 Agent 目录。
-        const [list, withDefaults] = await Promise.all([this.#agentList(signal), this.#agentCatalog(signal).catch(() => undefined)]);
+        // Hello may preselect a fresh profile. A stale label must never preselect permissions.
+        const list = await this.#runtime.http.request<AgentCatalog & { defaultsFresh?: boolean }>(
+            'GET',
+            '/api/agent-catalog?defaults=preview',
+            undefined,
+            signal
+        );
         if (list.version !== 1 || !Array.isArray(list.agents)) return fail('UNAVAILABLE');
-        const agents: AgentCatalog =
-            withDefaults && withDefaults.version === 1 && Array.isArray(withDefaults.agents)
-                ? withDefaults
-                : { version: list.version, agents: list.agents, defaults: null };
+        const agents: AgentCatalog = { ...list, defaults: list.defaultsFresh === true ? list.defaults : null };
         const available = agents.agents.filter(item =>
             models.some(row => row.providerType === 'acp' && row.providerId === item.providerId && row.id === item.model)
         );

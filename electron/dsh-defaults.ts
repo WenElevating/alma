@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { disposeAcpProvider } from './acp-dispose';
 import { buildAcpEnv } from './acp-launch';
 import type { ACPSessionConfig } from './acp-session-manager';
@@ -9,6 +10,12 @@ import { permissionIds } from './agent-context';
 type Launch = Pick<ACPSessionConfig, 'command' | 'args' | 'cwd' | 'apiProviderEnv' | 'agent'>;
 type Profile = { model: string; permissionPreset: string; options: string[] };
 type Agent = { providerId: string; model: string; dsh: boolean };
+type CachedProfile = {
+    key: string;
+    expires: number;
+    result: Promise<Profile | null>;
+    lastGood?: { profile: Profile; expires: number };
+};
 
 /** A desktop selection can override the profile route only when it is enabled on this DSH provider. */
 export function selectDshDefault(agents: Agent[], preferred: string | undefined, profile: Profile | null) {
@@ -33,26 +40,45 @@ function parseProfile(line: string): Profile | null {
 
 /** A bounded, single-flight read of the same installed ACP profile used by the desktop. */
 export class DshDefaults {
-    private cached?: { key: string; expires: number; result: Promise<Profile | null> };
+    private cached?: CachedProfile;
     private cancel?: () => void;
 
-    /** Invalidate changes to the launch, including edits to a configured profile patch. */
+    /** Only creation may wait for a probe. It must never consume an expired preview. */
     read(config: Launch): Promise<Profile | null> {
+        return this.refresh(config).result;
+    }
+
+    /** A slow provider must not delay the directory. Old labels are usable only on the same launch. */
+    preview(config: Launch) {
+        const { lastGood } = this.refresh(config);
+        const now = Date.now();
+        const profile = lastGood && lastGood.expires + 120_000 > now ? lastGood.profile : null;
+        return { profile, fresh: !!lastGood && lastGood.expires > now };
+    }
+
+    /** Invalidate changes to the launch, including edits to a configured profile patch. */
+    private refresh(config: Launch): CachedProfile {
         const args = config.agent?.args ?? [];
-        const patches = args.filter((_, i) => args[i - 1] === '--patch').map(file => statSync(file, { throwIfNoEntry: false })?.mtimeMs);
+        const patches = args
+            .filter((_, i) => args[i - 1] === '--patch')
+            .map(file => {
+                const stat = statSync(resolve(config.cwd || process.cwd(), file), { throwIfNoEntry: false });
+                return [file, stat?.size, stat?.mtimeMs];
+            });
         const key = createHash('sha256')
-            .update(JSON.stringify([config.command, config.args, config.cwd, config.apiProviderEnv, patches]))
+            .update(JSON.stringify([config.command, config.args, config.cwd, config.apiProviderEnv, args, patches]))
             .digest('hex');
         const cached = this.cached;
-        if (cached?.key === key && cached.expires > Date.now()) return cached.result;
+        if (cached?.key === key && cached.expires > Date.now()) return cached;
         this.close();
         const result = this.probe(config).catch(() => null);
-        const entry = { key, result, expires: Date.now() + 60_000 };
+        const entry: CachedProfile = { key, result, expires: Infinity, lastGood: cached?.key === key ? cached.lastGood : undefined };
         this.cached = entry;
         void result.then(value => {
-            if (!value) entry.expires = Date.now() + 2_000;
+            entry.expires = Date.now() + (value ? 60_000 : 2_000);
+            if (value) entry.lastGood = { profile: value, expires: entry.expires };
         });
-        return result;
+        return entry;
     }
 
     /** Release the entire launcher tree on shutdown or when a different provider takes over. */

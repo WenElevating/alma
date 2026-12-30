@@ -169,8 +169,8 @@ export async function startAlmaHost(options: AlmaHostOptions) {
                             return scopes.includes('read.session') && scopes.includes('control.session');
                         };
                         if (!canCreate()) return hello;
-                        // Cover Alma's 8 s probe, leaving time for the phone's 10 s response-header deadline.
-                        const timeout = AbortSignal.timeout(8500);
+                        // Directory metadata is optional. Only an actual create may wait for the ACP profile.
+                        const timeout = AbortSignal.timeout(1500);
                         const defaults = await host.gateways.session
                             .newSessionDefaults(signal ? AbortSignal.any([signal, timeout]) : timeout)
                             .catch(() => undefined);

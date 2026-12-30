@@ -17,8 +17,11 @@ func TestB22MobileHistoryRouting(t *testing.T) {
 	db, reg, _ := setupB22(t, nil)
 	settled(t, db)
 	const page = "/api/threads/t?view=mobile-v1&tail=1"
+	const preview = page + "&toolPreview=1"
 	const detail = page + "&detail=u"
 	isDefer(t, reg, "GET", page, "")
+	isDefer(t, reg, "GET", preview, "")
+	routetest.Obj(t, reg, "GET", "/api/threads/t?toolPreview=1&tail=1", "", 200)
 	isDefer(t, reg, "GET", "/api/threads/t?before=a&limit=10&view=mobile-v1", "")
 	isDefer(t, reg, "GET", detail, "")
 	routetest.Obj(t, reg, "GET", "/api/threads/t?view=other&tail=1", "", 200)
@@ -34,13 +37,16 @@ func TestB22MobileHistoryRouting(t *testing.T) {
 			return true
 		},
 	})
-	if got := routetest.Obj(t, goReg, "GET", page, "", 200); got.Val("overlay") != true {
-		t.Fatal("Go turn lost its live overlay")
+	for _, path := range []string{page, preview} {
+		if got := routetest.Obj(t, goReg, "GET", path, "", 200); got.Val("overlay") != true || got.Has("toolPreview") {
+			t.Fatal("Go turn lost its live overlay or claimed a preview it did not produce")
+		}
 	}
 	isDefer(t, goReg, "GET", detail, "")
 
 	t.Setenv("ALMA_MOBILE_HISTORY", "0")
 	routetest.Obj(t, reg, "GET", page, "", 200)
+	routetest.Obj(t, reg, "GET", preview, "", 200)
 	isDefer(t, reg, "GET", detail, "") // pre-rollback previews still expand
 }
 

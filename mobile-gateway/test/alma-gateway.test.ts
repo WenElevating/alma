@@ -656,6 +656,20 @@ test('DSH defaults come from the configured profile before creation and track ch
     assert.equal(fake.state.threads.length, count + 1);
 });
 
+test('the hello directory never waits for an authoritative launch probe', async t => {
+    const fake = await startFakeAlma();
+    const { gateways } = makeGateways(fake);
+    t.after(async () => {
+        await gateways.close();
+        await fake.close();
+    });
+    fake.state.defaultsDelayMs = 500;
+    const draft = await gateways.session.newSessionDefaults(AbortSignal.timeout(2000));
+    assert.ok(draft?.catalog?.agents.length);
+    assert.equal(draft?.permission_preset, undefined);
+    assert.equal(fake.state.threads.length, 1);
+});
+
 test('slow DSH defaults timeout still delivers the Agent catalog', async t => {
     const fake = await startFakeAlma();
     const { gateways } = makeGateways(fake);

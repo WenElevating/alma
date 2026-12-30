@@ -28,3 +28,33 @@
 - 推送丢失时手机只读设置，约 4.2 秒后停止短时等待。恢复时按绑定的 ZCode 会话核实模式。没有可靠证据时保留最后确认的状态，按提示重新选择权限。不要根据工具成功或超时推断权限。
 - 分别执行无副作用的成功命令、返回非零退出码的命令和明确拒绝的操作。核对桌面与手机的结果、拒绝理由和调用标识。另开并发会话复用相同调用 ID，两个结果必须独立。历史兼容仅针对已确认成功且残留指定 ACP 动态工具注册错误的记录。
 - 放量前另验 Android 真机、真实 ZCode 模型、公网 Relay 或 FRP、网络切换和长时间运行。回环服务和模拟器结果不能替代这些数据。
+
+## 0.7.75 的协议边界与复测方法
+
+- 历史请求在原路径追加 `&toolPreview=1`。只有支持的宿主才回显 `toolPreview: true`。成功的普通工具输入和输出可以分别延迟，旧客户端继续使用原来的投影。完整详情按原存储行与部件索引回填。未回填之前禁止复制摘要为命令。
+- 权限读取仍为 GET。需要核实时调用 `POST /api/threads/:id/agent-settings/reconcile`，返回设置和 `reconcileStatus`。校正和手动写入携带 `expectedPermissionRevision` 与 `expectedAgentBinding`。409 后只回读，不自动重试。校正不创建会话、不重放审批，证据不足时由用户选择权限。
+- `GET /api/agent-catalog?defaults=preview` 会触发同配置的单次后台刷新。仅 `defaultsFresh=true` 的值可以用于预选。创建时用 `defaults=1` 读取有效配置。配置失效不能用第一行 DSH 模型代替。
+- 自动连接按网络类型排序，第二个候选延迟 150ms，最多两个并发。只有已核验目标桌面的连接可以订阅。认证可用、订阅和目录同步分别计时。
+
+### 合成负载
+
+在 Alma 根目录设置 `ALMA_HISTORY_BENCHMARK_DIR` 为独立的临时目录，执行
+`pnpm exec vitest run electron/mobileThreadHistory.performance.test.ts`。
+在 server-go 目录使用同一环境运行
+`go test ./internal/mobilerelay -count=1 -run TestHistoryPreviewWire -v`。
+该测试用真实隧道响应体记录 wireBytes，输出两份 gzip 样本。勿将用户记录写入夹具。
+
+在 dsh-mobile 的 apps/mobile 下执行
+`flutter build windows --profile -t tool/alma_history_profile.dart`。
+设置 `ALMA_HISTORY_GZIP` 指向上述 history-preview.json.gz，`ALMA_PROFILE_OUTPUT` 指向可写的结果文件后启动 Profile/mobile.exe。
+默认网络为 50ms RTT、10Mbps、零丢包，预热 5 轮，冷开和缓存重进各 30 次。
+以最新正文标记进入视口并完成栅格化的第一帧统计 P95，分别小于 900ms 和 200ms，定位超时必须为零。
+发送就绪和可读首帧分别统计。
+
+在 server-go 下运行 `go run ./internal/mobilerelay/testdata/connectionbench <server.pem> <server.key>`，
+使用小鲸 test/fixtures/tls 的测试证书。将其输出的三段回环端点整行传入 `DSH_ALMA_RACE_FIXTURE`。
+在 apps/mobile 下执行 `android/gradlew -p tool/alma-jvm jar`，
+将 `DSH_ALMA_RACE_JVM_JAR` 设为 build/alma-jvm/libs/alma-jvm.jar 的绝对路径，
+再运行 `flutter test test/app/alma_connection_perf_test.dart -r expanded`。
+测试结束关闭夹具。认证可用 P95 应小于 1s。常驻 JVM 用于模拟 Android 的进程生命周期，
+此结果独立于 Windows 首屏测试，不能相加推算公网耗时。

@@ -123,12 +123,12 @@ interface ObservedPermission extends PermissionState {
 /** A plan transition can toggle only the overlay. Switching the underlying
  * permission requires the separate user-initiated settings RPC. Old threads
  * may lack a predecessor, which is never sufficient to infer full access. */
-function validPlanTransition(state: PermissionState, proof: Record<string, unknown> | undefined | null, saved: unknown, beforePlan: unknown) {
+export function validPlanTransition(state: PermissionState, proof: Record<string, unknown> | undefined | null, saved: unknown, beforePlan: unknown) {
     const base = proof?.zcodeBaseMode;
     if (!state.current || !state.options.includes(state.current) || typeof base !== 'string' || base === 'plan' || !state.options.includes(base)) return false;
     if (proof?.zcodePlanEnabled !== (state.current === 'plan') || (state.current !== 'plan' && state.current !== base)) return false;
     const expected = saved === 'plan' ? beforePlan : saved;
-    return typeof expected === 'string' ? base === expected : base !== 'yolo';
+    return typeof expected === 'string' ? base === expected : base === 'guarded' || base === 'build';
 }
 
 /** Keep the confirmed preset and its predecessor in one metadata write. A revision
@@ -137,11 +137,13 @@ export function permissionMetadata(meta: Record<string, unknown> | undefined, st
     const prior = previous !== undefined ? previous : meta?.agentPermission === 'plan' ? meta.agentPermissionBeforePlan : meta?.agentPermission;
     const revision = meta?.agentPermissionRevision;
     const last = typeof revision === 'number' && Number.isSafeInteger(revision) && revision > 0 ? revision : 0;
+    const before = state.current === 'plan' && typeof prior === 'string' && prior !== 'plan' && state.options.includes(prior) ? prior : null;
+    const changed = state.current !== meta?.agentPermission || before !== (meta?.agentPermissionBeforePlan ?? null);
     return {
         agentPermission: state.current,
         agentOptions: state.options,
-        agentPermissionBeforePlan: state.current === 'plan' && typeof prior === 'string' && prior !== 'plan' && state.options.includes(prior) ? prior : null,
-        agentPermissionRevision: last + (state.current !== meta?.agentPermission ? 1 : 0),
+        agentPermissionBeforePlan: before,
+        agentPermissionRevision: last + Number(changed),
     };
 }
 
@@ -157,8 +159,10 @@ export function persistAgentPermission(
     const meta = db.getThreadById(threadId)?.metadata as Record<string, unknown> | undefined;
     const binding = meta?.agentBinding as AgentBinding | undefined;
     if (!agentMode(meta) || binding?.providerId !== providerId || binding.sessionId !== sessionId || binding.command !== 'zcode-acp') return;
-    if (!validPlanTransition(state, state.proof, meta?.agentPermission, meta?.agentPermissionBeforePlan) || meta?.agentPermission === state.current) return;
-    return db.updateThread(threadId, { metadata: permissionMetadata(meta, state) as never });
+    if (!validPlanTransition(state, state.proof, meta?.agentPermission, meta?.agentPermissionBeforePlan)) return;
+    const next = permissionMetadata(meta, state, state.proof.zcodeBaseMode);
+    if (next.agentPermissionRevision === (meta?.agentPermissionRevision ?? 0)) return;
+    return db.updateThread(threadId, { metadata: next as never });
 }
 
 /** The SDK delivers mode changes as notifications without updating sessionResponse.

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DshDefaults, selectDshDefault } from './dsh-defaults';
 import { permissionState } from './agent-context';
 
@@ -12,6 +12,27 @@ function launch(value: unknown) {
 }
 
 describe('new DSH conversations', () => {
+    it('returns previews immediately and shares expired refreshes without authorizing stale defaults', async () => {
+        const reader = new DshDefaults();
+        const config = launch(snapshot);
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+        try {
+            expect(reader.preview(config)).toEqual({ profile: null, fresh: false });
+            expect(await reader.read(config)).toEqual(snapshot);
+            expect(reader.preview(config)).toEqual({ profile: snapshot, fresh: true });
+            clock.mockReturnValue(62_000);
+            expect(reader.preview(config)).toEqual({ profile: snapshot, fresh: false });
+            const pending = reader.read(config);
+            expect(reader.read(config)).toBe(pending);
+            expect(reader.preview(launch(null))).toEqual({ profile: null, fresh: false });
+            expect(await pending).toBeNull();
+            expect(await reader.read(launch(null))).toBeNull();
+        } finally {
+            reader.close();
+            clock.mockRestore();
+        }
+    });
+
     it('uses the configured route and only honors a desktop override inside this Agent', () => {
         expect(selectDshDefault(agents, undefined, snapshot)?.model).toBe(route);
         expect(selectDshDefault(agents, 'other:elsewhere', snapshot)?.model).toBe(route);

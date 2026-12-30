@@ -54,6 +54,15 @@ describe('managed ACP session', () => {
         });
     });
 
+    it('versions a recovered predecessor even when the visible mode remains plan', () => {
+        const meta = { agentPermission: 'plan', agentPermissionRevision: 7, agentPermissionBeforePlan: null };
+        const state = permissionState(zcodeModel('plan'));
+        const repaired = permissionMetadata(meta, state, 'guarded');
+        expect(repaired).toMatchObject({ agentPermission: 'plan', agentPermissionRevision: 8, agentPermissionBeforePlan: 'guarded' });
+        expect(permissionMetadata(repaired, state)).toEqual(repaired);
+        expect(permissionMetadata(repaired, { ...state, options: ['plan'] }).agentPermissionRevision).toBe(9);
+    });
+
     it('requires an actionable re-confirmation for an empty ZCode session recreated at its default, then allows the first turn', async () => {
         const fresh = zcodeModel('build', false);
         await expect(restoreAgentPermission(fresh, 'plan', 'zcode-acp', 'guarded')).rejects.toThrow(/select.*permission.*settings/i);
