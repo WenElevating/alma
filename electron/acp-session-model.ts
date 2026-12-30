@@ -332,10 +332,20 @@ function pinFor(model: AcpLanguageModelLike): PinState {
  * opens later (lazy reconnect, a fresh session for newly attached client tools) gets the
  * same model before its first prompt instead of silently falling back to the agent default.
  */
-export async function syncAcpSessionModel(model: AcpLanguageModelLike, modelId: string): Promise<AcpModelApplyMethod> {
+export async function syncAcpSessionModel(
+    model: AcpLanguageModelLike,
+    modelId: string,
+    options?: { acceptSessionReadback: boolean }
+): Promise<AcpModelApplyMethod> {
     const state = pinFor(model);
     state.modelId = modelId;
     try {
+        // Only a fresh response for this exact session is authoritative. The local
+        // currentModelId fallback can reflect an intent the adapter never accepted.
+        if (options?.acceptSessionReadback && model.sessionId && model.sessionResponse?.sessionId === model.sessionId) {
+            const reported = findModelConfigOption(model.sessionResponse)?.currentValue ?? model.sessionResponse.models?.currentModelId;
+            if (reported === modelId) return 'skipped';
+        }
         return await applyAcpSessionModel(model, modelId);
     } finally {
         // Also on rejection: retrying the same id on every prompt cannot succeed.

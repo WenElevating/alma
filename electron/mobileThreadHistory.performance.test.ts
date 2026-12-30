@@ -110,6 +110,24 @@ describe('mobile tool preview volume', () => {
         if (dir) {
             writeFileSync(join(dir, 'history-v1.json'), JSON.stringify(baseline));
             writeFileSync(join(dir, 'history-preview.json'), JSON.stringify(preview));
+            // Match the observed four-row payload by size, without any transcript data.
+            const sample = structuredClone(history);
+            const extra = structuredClone(sample.messages[1]);
+            extra.id = extra.slotId = extra.message.id = 'extra';
+            const text = { type: 'text' as const, text: '' };
+            extra.message.parts = [text];
+            sample.messages.splice(2, 0, extra);
+            const size = 345189 - Buffer.byteLength(JSON.stringify(mobileHistoryPage(sample, true)));
+            let seed = 95;
+            for (let i = 0; i < size; i++) {
+                seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+                text.text += i < 22430 ? 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_ '[seed >>> 26] : ' ';
+            }
+            const shaped = mobileHistoryPage(sample, true);
+            expect(shaped.messages).toHaveLength(4);
+            const encoded = JSON.stringify(shaped);
+            expect(Buffer.byteLength(encoded)).toBe(345189);
+            writeFileSync(join(dir, 'history-shaped.json'), encoded);
         }
         const parts = preview.messages[2].message.parts;
         expect(parts).toHaveLength(567);

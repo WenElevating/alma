@@ -1,0 +1,122 @@
+import { isDeepStrictEqual } from 'node:util';
+import { permissionMetadata, permissionState, setPermission } from './agent-context';
+import type { ACPSessionConfig } from './acp-session-manager';
+import {
+    findThoughtLevelConfigOption,
+    getAcpCurrentModel,
+    getAcpEffortValues,
+    resolveAcpEffortValue,
+    syncAcpSessionEffort,
+    syncAcpSessionModel,
+    type AcpLanguageModelLike,
+} from './acp-session-model';
+
+/** Monotonic timings only. Never include launch arguments, agent responses or workspace paths. */
+export class AgentStages {
+    private previous = performance.now();
+    readonly ms: Record<string, number> = {};
+
+    /** Record each sequential stage separately, including a failed operation's elapsed time. */
+    mark(stage: 'cleanup' | 'config' | 'provider' | 'initialize' | 'model' | 'effort' | 'permission' | 'persist' | 'verify' | 'failure') {
+        const now = performance.now();
+        this.ms[stage] = Math.round(now - this.previous);
+        this.previous = now;
+    }
+}
+
+interface Preparation {
+    model: string;
+    effort: unknown;
+    permission: unknown;
+    command: string;
+    raw: AcpLanguageModelLike & { agentProcess?: { exitCode: number | null; signalCode: string | null; killed: boolean } | null };
+    config: ACPSessionConfig;
+    current: { config: ACPSessionConfig; activePrompts: number; handlerSetUp: boolean };
+    confirm: boolean;
+    start(): Promise<void>;
+    verify(): void;
+    stages: AgentStages;
+    meta: Record<string, unknown>;
+    changingAgent: boolean;
+    resetting: boolean;
+}
+
+/** An existing process is reusable only for its own verified launch and workspace.
+ * savedAgentSession is populated after the initial write, so compare it to the live ID separately. */
+function canConfirm(p: Preparation) {
+    const child = p.raw.agentProcess;
+    const { savedAgentSession, ...requested } = p.config;
+    const { savedAgentSession: original, ...running } = p.current.config;
+    return (
+        p.confirm &&
+        !p.resetting &&
+        savedAgentSession &&
+        (!original || original === savedAgentSession) &&
+        p.raw.sessionId === savedAgentSession &&
+        p.raw.sessionResponse?.sessionId === savedAgentSession &&
+        p.raw.connection &&
+        p.current.handlerSetUp &&
+        child?.exitCode === null &&
+        child.signalCode === null &&
+        !child.killed &&
+        isDeepStrictEqual(requested, running)
+    );
+}
+
+/** Separate read-only confirmation from the explicit settings write. Revalidate ownership
+ * after async calls, and let the caller fence the final SQLite transaction. */
+export async function prepareAgent(p: Preparation) {
+    const { raw, meta, stages, model, effort, permission } = p;
+    if (p.current.activePrompts !== 0) throw new Error('Agent busy');
+    const fresh = !p.current.handlerSetUp;
+    if (!p.confirm || fresh) {
+        // A cold provider may resume the saved session, but a confirmation must
+        // never rewrite the resumed permissions or manufacture a replacement.
+        await p.start();
+        stages.mark('initialize');
+    }
+    p.verify();
+    if (p.confirm) {
+        if (!canConfirm(p)) throw new Error('Agent binding changed');
+        const state = permissionState(raw);
+        const currentEffort = findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue ?? null;
+        if (
+            (model !== 'default' && getAcpCurrentModel(raw) !== model) ||
+            (effort ?? null) !== currentEffort ||
+            (permission ?? null) !== state.current ||
+            !isDeepStrictEqual(meta.agentOptions, state.options) ||
+            !isDeepStrictEqual(meta.agentEfforts, getAcpEffortValues(raw.sessionResponse).filter(Boolean))
+        )
+            throw new Error('Live Agent settings changed');
+        stages.mark('verify');
+        return { reused: true } as const;
+    }
+
+    await syncAcpSessionModel(raw, model, { acceptSessionReadback: fresh && process.env.ALMA_DISABLE_AGENT_CONFIRM !== '1' });
+    stages.mark('model');
+    if (!raw.sessionId || (model !== 'default' && getAcpCurrentModel(raw) !== model)) throw new Error('Model mismatch');
+    if (typeof effort === 'string') {
+        p.verify();
+        const applied = await syncAcpSessionEffort(raw, effort);
+        if (
+            applied === 'unsupported' ||
+            findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue !== resolveAcpEffortValue(effort, getAcpEffortValues(raw.sessionResponse))
+        )
+            throw new Error('Effort mismatch');
+    }
+    stages.mark('effort');
+    const target = permission ?? (p.resetting && !p.changingAgent ? meta.agentPermission : undefined);
+    const previous = permissionState(raw).current;
+    p.verify();
+    const state = typeof target === 'string' ? await setPermission(raw, target, p.command) : permissionState(raw);
+    if (permission === undefined && !p.changingAgent && meta.agentPermission && meta.agentPermission !== state.current) throw new Error('Permission changed');
+    stages.mark('permission');
+    const value = findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue;
+    return {
+        reused: false,
+        sessionId: raw.sessionId,
+        confirmed: typeof value === 'string' && value ? value : null,
+        efforts: getAcpEffortValues(raw.sessionResponse).filter(Boolean),
+        permissions: permissionMetadata(meta, state, previous === 'plan' && !p.changingAgent ? undefined : previous),
+    } as const;
+}

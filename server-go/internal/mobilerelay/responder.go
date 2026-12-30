@@ -373,6 +373,7 @@ func (r *Responder) openHTTPRequestLocked(req *jsonx.Object) func() {
 	if _, ok := req.Get("path"); !ok {
 		path = "undefined"
 	}
+	started := time.Now()
 	headers := requestHeaders(req.Val("headers"))
 	wantsGzip := headers.Get(GzipRequestHeader) == "1"
 	headers.Del(GzipRequestHeader)
@@ -416,6 +417,10 @@ func (r *Responder) openHTTPRequestLocked(req *jsonx.Object) func() {
 		}
 
 		var status int
+		var localHeaders time.Duration
+		defer func() {
+			r.cfg.Traffic.timing(headers.Get("x-alma-trace-id"), path, status, started, localHeaders)
+		}()
 		var resHeaders *jsonx.Object
 		var resBody io.ReadCloser
 		pathOnly, _, _ := strings.Cut(path, "?")
@@ -479,6 +484,7 @@ func (r *Responder) openHTTPRequestLocked(req *jsonx.Object) func() {
 			}
 			status, resHeaders, resBody = resp.StatusCode, responseHeaders(resp.Header), resp.Body
 		}
+		localHeaders = time.Since(started)
 		defer resBody.Close()
 		doETag := wantsETag && status == http.StatusOK && supportsWeakETag(resHeaders)
 		doGzip := GzipsAnswer(wantsGzip, resHeaders)
@@ -492,6 +498,7 @@ func (r *Responder) openHTTPRequestLocked(req *jsonx.Object) func() {
 				tag := weakETag(raw)
 				resHeaders.Set("etag", tag)
 				if etagMatches(ifNoneMatch, tag) {
+					status = http.StatusNotModified
 					resHeaders.Delete("content-length")
 					resHeaders.Delete("content-encoding")
 					r.send(frameOf("t", "hres", "id", rawID, "status", float64(http.StatusNotModified), "headers", resHeaders))

@@ -15,7 +15,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 )
 
-// TestHistoryPreviewWire reads the two synthetic pages exported by
+// TestHistoryPreviewWire reads the synthetic pages exported by
 // mobileThreadHistory.performance.test.ts. Measure the same decrypted hchunk
 // payload as the phone's wireBytes, not a second implementation of gzip.
 func TestHistoryPreviewWire(t *testing.T) {
@@ -23,7 +23,7 @@ func TestHistoryPreviewWire(t *testing.T) {
 	if dir == "" {
 		t.Skip("set ALMA_HISTORY_BENCHMARK_DIR to the synthetic mobile history export")
 	}
-	for _, name := range []string{"history-v1.json", "history-preview.json"} {
+	for _, name := range []string{"history-v1.json", "history-preview.json", "history-shaped.json"} {
 		t.Run(name, func(t *testing.T) {
 			raw, err := os.ReadFile(filepath.Join(dir, name))
 			if err != nil {
@@ -71,6 +71,9 @@ func TestHistoryPreviewWire(t *testing.T) {
 			t.Logf("wireBytes=%d decodedBytes=%d", len(body), len(decoded))
 			if err := os.WriteFile(filepath.Join(dir, name+".gz"), body, 0600); err != nil {
 				t.Fatal(err)
+			}
+			if name == "history-shaped.json" && (len(body) < 91000 || len(body) > 100000 || len(decoded) != 345189) {
+				t.Errorf("expected approximately 95 KB of compressed history")
 			}
 			if name == "history-preview.json" && len(body) >= 100000 {
 				t.Errorf("mobile history preview exceeds transport budget")

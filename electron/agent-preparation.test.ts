@@ -1,0 +1,159 @@
+import { once } from 'node:events';
+import type { ChildProcess } from 'node:child_process';
+import { describe, expect, it, vi } from 'vitest';
+import { loadAcpSdk } from './acp-sdk';
+import { AgentStages, prepareAgent } from './agent-preparation';
+
+/** A local, idle ACP provider with a confirmed permission and a live child. */
+function fixture() {
+    const options = ['build', 'plan'];
+    const raw = {
+        sessionId: 's',
+        currentModelId: 'model',
+        setModel: vi.fn(async () => {}),
+        connection: { setSessionMode: vi.fn() },
+        agentProcess: { exitCode: null as number | null, signalCode: null, killed: false },
+        sessionResponse: { sessionId: 's', modes: { currentModeId: 'build', availableModes: options.map(id => ({ id })) } },
+    };
+    const config = { cwd: 'work', command: 'zcode-acp', args: [], agentContextMode: 'native' as const, mcpServers: [] };
+    const start = vi.fn(async () => {});
+    const verify = vi.fn();
+    const input = {
+        model: 'model',
+        effort: null,
+        permission: 'build',
+        command: 'zcode-acp',
+        raw,
+        current: { config, activePrompts: 0, handlerSetUp: true },
+        config: { ...config, savedAgentSession: 's' },
+        confirm: true,
+        start,
+        verify,
+        stages: new AgentStages(),
+        meta: { agentPermission: 'build', agentOptions: options, agentEfforts: [] },
+        changingAgent: false,
+        resetting: false,
+    };
+    return { input, raw, verify, start };
+}
+
+describe('Agent preparation', () => {
+    it('validates a matching live binding without starting or rewriting it', async () => {
+        const { input, raw, start, verify } = fixture();
+        expect(await prepareAgent(input)).toEqual({ reused: true });
+        expect(verify).toHaveBeenCalled();
+        expect(start).not.toHaveBeenCalled();
+        expect(raw.connection.setSessionMode).not.toHaveBeenCalled();
+    });
+
+    it('never applies stale permissions during first-send validation', async () => {
+        const { input, raw } = fixture();
+        raw.sessionResponse.modes.currentModeId = 'plan';
+        await expect(prepareAgent(input)).rejects.toThrow();
+        expect(raw.connection.setSessionMode).not.toHaveBeenCalled();
+    });
+
+    it('does not silently repair a changed binding with a setter during confirmation', async () => {
+        const { input, start, raw } = fixture();
+        input.config.command = 'different';
+        await expect(prepareAgent(input)).rejects.toThrow();
+        expect(start).not.toHaveBeenCalled();
+        expect(raw.setModel).not.toHaveBeenCalled();
+        expect(raw.connection.setSessionMode).not.toHaveBeenCalled();
+    });
+
+    it('rejects a response for another session even when the live process ID matches', async () => {
+        const { input, raw } = fixture();
+        raw.sessionResponse.sessionId = 'previous';
+        await expect(prepareAgent(input)).rejects.toThrow();
+    });
+
+    it('does not overwrite an active plan when a cold provider resumes an existing session', async () => {
+        const { input, raw } = fixture();
+        input.current.handlerSetUp = false;
+        input.start.mockImplementation(async () => {
+            input.current.handlerSetUp = true;
+            raw.sessionResponse.modes.currentModeId = 'plan';
+        });
+        await expect(prepareAgent(input)).rejects.toThrow();
+        expect(raw.connection.setSessionMode).not.toHaveBeenCalled();
+        expect(raw.setModel).not.toHaveBeenCalled();
+    });
+
+    it('verifies first send through the real SDK with no second session or setting RPC', async () => {
+        // The fixture accepts only initialize and session/new. No real profile, credentials or prompt.
+        const script = `require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+            const {method, id} = JSON.parse(line);
+            if (id === undefined) return;
+            const result = method === 'initialize'
+                ? {protocolVersion: 1, agentCapabilities: {}, authMethods: []}
+                : method === 'session/new' ? {
+                    sessionId: 's', models: {currentModelId: 'model', availableModels: [{modelId: 'model', name: 'Model'}]},
+                    modes: {currentModeId: 'build', availableModes: [{id: 'build', name: 'Build'}, {id: 'plan', name: 'Plan'}]}
+                } : null;
+            const reply = result ? {result} : {error:{code:-32601, message:'Unexpected setting RPC'}};
+            console.log(JSON.stringify({jsonrpc:'2.0',id,...reply}));
+        });`;
+        const { createACPProvider } = await loadAcpSdk();
+        const config = { command: process.execPath, args: ['-e', script], cwd: process.cwd(), mcpServers: [] };
+        const provider = createACPProvider({ command: config.command, args: config.args, session: { cwd: config.cwd, mcpServers: [] }, persistSession: true });
+        const raw = provider.languageModel() as unknown as Parameters<typeof prepareAgent>[0]['raw'] & {
+            initSession(): Promise<unknown>;
+            forceCleanup(): void;
+            agentProcess: ChildProcess | null;
+        };
+        const start = vi.fn(async () => {
+            await raw.initSession();
+        });
+        const current = { config, handlerSetUp: false, activePrompts: 0 };
+        const { input } = fixture();
+        try {
+            const initial = await prepareAgent({ ...input, raw, start, current, config, confirm: false, permission: undefined });
+            expect(initial).toMatchObject({ reused: false, sessionId: 's' });
+            current.handlerSetUp = true;
+            const request = { ...input, raw, start, current, config: { ...config, savedAgentSession: 's' } };
+            expect(await prepareAgent(request)).toEqual({ reused: true });
+            expect(start).toHaveBeenCalledTimes(1);
+        } finally {
+            const child = raw.agentProcess;
+            const exit = child && child.exitCode === null && child.signalCode === null ? once(child, 'exit') : undefined;
+            raw.forceCleanup();
+            await exit;
+        }
+    });
+
+    it('a dead process or changed launch cannot use the fast path', async () => {
+        for (const change of ['exit', 'cwd', 'command', 'binding', 'busy']) {
+            const { input, raw, start } = fixture();
+            if (change === 'exit') raw.agentProcess.exitCode = 1;
+            if (change === 'cwd') input.config.cwd = 'other';
+            if (change === 'command') input.config.command = 'other';
+            if (change === 'binding') input.config.savedAgentSession = 'other';
+            if (change === 'busy') input.current.activePrompts = 1;
+            start.mockRejectedValue(new Error('cannot resume'));
+            await expect(prepareAgent(input)).rejects.toThrow();
+        }
+    });
+
+    it('pins an already confirmed initial model without a redundant setter', async () => {
+        const { input, raw } = fixture();
+        input.confirm = false;
+        input.current.handlerSetUp = false;
+        Object.assign(raw.sessionResponse, { sessionId: 's', models: { currentModelId: 'model' } });
+        await prepareAgent(input);
+        expect(raw.setModel).not.toHaveBeenCalled();
+    });
+
+    it('initializes once and rechecks ownership before applying a permission', async () => {
+        const { input, raw, start, verify } = fixture();
+        input.confirm = false;
+        verify
+            .mockImplementationOnce(() => {})
+            .mockImplementationOnce(() => {
+                throw new Error('stale');
+            });
+        await expect(prepareAgent(input)).rejects.toThrow('stale');
+        expect(start).toHaveBeenCalledTimes(1);
+        expect(raw.connection.setSessionMode).not.toHaveBeenCalled();
+    });
+});

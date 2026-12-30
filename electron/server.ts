@@ -390,8 +390,6 @@ import {
     agentMode,
     runNativeTurn,
     steerNativeTurn,
-    setPermission,
-    permissionState,
     permissionMetadata,
     persistAgentPermission,
     restoreAgentPermission,
@@ -399,7 +397,8 @@ import {
 } from './agent-context';
 import { AgentPermissionReconciler, agentSettingsVersion, agentSettingsView, matchesAgentSettings } from './agent-plan-reconcile';
 import { DshDefaults, selectDshDefault } from './dsh-defaults';
-import { findThoughtLevelConfigOption, resolveAcpEffortValue } from './acp-session-model';
+import { findThoughtLevelConfigOption } from './acp-session-model';
+import { AgentStages, prepareAgent } from './agent-preparation';
 import { extractTrailingAcpNotices, setAcpPendingNotices } from './acp-system-prompt';
 import type { LanguageModelV3 } from '@ai-sdk/provider';
 import { acpSummaryLanguageModelV3 } from './acp-summary-model';
@@ -16955,9 +16954,23 @@ Write it in the same language as the user's message (or the agent's reply if the
         }
         if (req.method !== 'PUT') return res.json(agentSettingsView(thread));
         if (thread.isGenerating || this.agentSessionBusy(id) || this.configuringAgents.has(id)) return res.status(409).json({ error: 'BUSY' });
+        const confirm = selection.confirmCurrent === true && process.env.ALMA_DISABLE_AGENT_CONFIRM !== '1';
+        if (
+            confirm &&
+            (!saved ||
+                resetting ||
+                !Object.hasOwn(selection, 'expectedAgentBinding') ||
+                !Object.hasOwn(selection, 'expectedPermissionRevision') ||
+                thread.model !== model ||
+                (meta.agentEffort ?? null) !== (effort ?? null) ||
+                (meta.agentPermission ?? null) !== (permission ?? null))
+        )
+            return res.status(409).json({ error: 'AGENT_SETTINGS_CONFLICT' });
+        const stages = new AgentStages();
         const version = agentSettingsVersion(thread, provider);
         const conflict = new Error('Stale configuration');
         let owned: ReturnType<typeof acpSessionManager.getSession>;
+        let initializing = false;
         this.configuringAgents.add(id);
         const started = Date.now();
         const trace = req.get('x-alma-trace-id');
@@ -16977,15 +16990,16 @@ Write it in the same language as the user's message (or the agent's reply if the
                 // Only a still-empty conversation can acquire a fresh execution context.
                 if (hasMessages()) return res.status(409).json({ error: 'NEW_THREAD_REQUIRED' });
             }
+            stages.mark('cleanup');
             const config = await this.buildAcpSessionConfig(provider, candidate.model, workspace.path, id, requestedMode);
+            stages.mark('config');
             config.agentContextMode = requestedMode;
             if (resetting) config.savedAgentSession = undefined;
             if (!resetting && saved && config.savedAgentSession !== saved.sessionId) throw conflict;
             const agent = await acpSessionManager.getOrCreateSession(id, provider.id, config);
             owned = acpSessionManager.getSession(id, provider.id);
             if (!owned || owned.provider !== agent) throw conflict;
-            await acpSessionManager.startSession(id, provider.id);
-            acpSessionManager.setupSessionUpdateHandler(id, provider.id);
+            stages.mark('provider');
             const raw = agent.languageModel() as unknown as AcpLanguageModelLike;
             // No stale client may change a new binding. Check before the remote setter and again
             // under the SQLite writer lock since either the model or the workspace can change during I/O.
@@ -17005,29 +17019,33 @@ Write it in the same language as the user's message (or the agent's reply if the
                 )
                     throw conflict;
             };
-            assertCurrent();
-            await syncAcpSessionModel(raw, candidate.model);
-            const actual = getAcpCurrentModel(raw);
-            if (!raw.sessionId || (candidate.model !== 'default' && actual !== candidate.model)) throw new Error('Model mismatch');
-            if (typeof effort === 'string') {
-                const applied = await syncAcpSessionEffort(raw, effort);
-                if (
-                    applied === 'unsupported' ||
-                    findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue !== resolveAcpEffortValue(effort, getAcpEffortValues(raw.sessionResponse))
-                )
-                    throw new Error('Effort mismatch');
+            const prepared = await prepareAgent({
+                model: candidate.model,
+                effort,
+                permission,
+                command: provider.acpCommand!,
+                current: owned,
+                config,
+                raw,
+                confirm,
+                resetting,
+                changingAgent,
+                meta,
+                stages,
+                verify: assertCurrent,
+                start: async () => {
+                    initializing = true;
+                    await acpSessionManager.startSession(id, provider.id);
+                    acpSessionManager.setupSessionUpdateHandler(id, provider.id);
+                },
+            });
+            if (prepared.reused) {
+                assertCurrent();
+                console.log('[AgentSettings]', JSON.stringify({ traceId, ms: Date.now() - started, result: 'verified', stages: stages.ms }));
+                return res.json(agentSettingsView(thread));
             }
-            const targetPermission = permission ?? (resetting && !changingAgent ? meta.agentPermission : undefined);
-            const previous = permissionState(raw).current;
-            assertCurrent();
-            const state = typeof targetPermission === 'string' ? await setPermission(raw, targetPermission, provider.acpCommand) : permissionState(raw);
-            const required = changingAgent ? undefined : meta.agentPermission;
-            if (permission === undefined && required && required !== state.current) throw new Error('Permission changed');
-            const binding: AgentBinding = { providerId: provider.id, sessionId: raw.sessionId, cwd: config.cwd, command: provider.acpCommand! };
-            const efforts = getAcpEffortValues(raw.sessionResponse).filter(Boolean);
-            const effectiveEffort = findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue;
-            const confirmed = typeof effectiveEffort === 'string' && effectiveEffort ? effectiveEffort : null;
-            const permissions = permissionMetadata(meta, state, previous === 'plan' && !changingAgent ? undefined : previous);
+            const { confirmed, permissions, efforts, sessionId } = prepared;
+            const binding: AgentBinding = { providerId: provider.id, sessionId, cwd: config.cwd, command: provider.acpCommand! };
             const updated = databaseService.writeTransaction(() => {
                 assertCurrent();
                 return databaseService.updateThread(id, {
@@ -17044,12 +17062,15 @@ Write it in the same language as the user's message (or the agent's reply if the
             });
             if (!updated) throw new Error('Thread unavailable');
             this.broadcastThreadSync('thread_updated', updated);
-            console.log('[AgentSettings]', JSON.stringify({ traceId, mode: requestedMode, ms: Date.now() - started, result: 'confirmed' }));
+            stages.mark('persist');
+            console.log('[AgentSettings]', JSON.stringify({ traceId, mode: requestedMode, ms: Date.now() - started, result: 'confirmed', stages: stages.ms }));
             return res.json(agentSettingsView(updated));
         } catch (error) {
             // A partial write must not be reused as a successfully configured session.
-            if (owned && acpSessionManager.getSession(id, provider.id) === owned) await acpSessionManager.cleanupSessionForProvider(id, provider.id);
-            console.warn('[AgentSettings]', JSON.stringify({ traceId, ms: Date.now() - started, result: 'unconfirmed' }));
+            if (initializing && owned && acpSessionManager.getSession(id, provider.id) === owned)
+                await acpSessionManager.cleanupSessionForProvider(id, provider.id);
+            stages.mark('failure');
+            console.warn('[AgentSettings]', JSON.stringify({ traceId, ms: Date.now() - started, result: 'unconfirmed', stages: stages.ms }));
             return res.status(409).json({ error: error === conflict ? 'AGENT_SETTINGS_CONFLICT' : 'CONFIG_NOT_CONFIRMED' });
         } finally {
             this.configuringAgents.delete(id);

@@ -42,7 +42,7 @@
 `pnpm exec vitest run electron/mobileThreadHistory.performance.test.ts`。
 在 server-go 目录使用同一环境运行
 `go test ./internal/mobilerelay -count=1 -run TestHistoryPreviewWire -v`。
-该测试用真实隧道响应体记录 wireBytes，输出两份 gzip 样本。勿将用户记录写入夹具。
+该测试用真实隧道响应体记录 wireBytes，输出三份 gzip 样本。勿将用户记录写入夹具。
 
 在 dsh-mobile 的 apps/mobile 下执行
 `flutter build windows --profile -t tool/alma_history_profile.dart`。
@@ -58,3 +58,39 @@
 再运行 `flutter test test/app/alma_connection_perf_test.dart -r expanded`。
 测试结束关闭夹具。认证可用 P95 应小于 1s。常驻 JVM 用于模拟 Android 的进程生命周期，
 此结果独立于 Windows 首屏测试，不能相加推算公网耗时。
+
+## 自动连接和恢复
+
+以自动选路开始为计时起点，预热 5 次后正式采集 100 次，按最近秩记录 P50、P95、P99 和最大值。单列失败和超时。首次配对、有效证书缓存下的重连、网络更换和前台恢复分别统计。真机还要从应用启动测到目录可用，包含系统调度、本地数据读取和网络类型探测。
+
+| 阶段 | 结束条件 | 观测方式 |
+| --- | --- | --- |
+| `authenticated` | 加密握手完成，`/api/health` 返回已绑定桌面的身份 | Relay P95 尽量低于 300 ms。记录超出幅度，不为达标省略身份校验。 |
+| `subscribed` | 三个内层订阅都收到 `wopened` | 对照 `authenticated` 识别桥接耗时。 |
+| `directory` | 工作区、会话、审批、问题四项回读完成 | 50 ms RTT、10 Mbps 的流水模拟中，P95 目标为 500 ms 以内。 |
+| `resume_verified` | 保留的连接再次核验身份 | 仅在原有提醒设置允许保活时适用。 |
+| `resubscribed` | 单通道重开并回读快照 | 单独从内层通道关闭开始计时，核对是否出现不必要的外层重拨。 |
+
+- 自动选路仅在同一绑定、同一网络内优先使用最近五分钟已验证的线路。候选仍最多两个并发。显式 Relay、FRP 沿用指定路径。记录 `tcpMs`、`tlsMs`、`upgradeMs`、`e2eMs` 和 `identityMs`。缺失的阶段不可视为零。
+- 只缓存固定证书连接使用的公开信任锚，限定来源与叶证书指纹，最迟七天或证书过期失效。命中时仍需校验 TLS、主机名、有效期和叶证书。缓存缺失或损坏时恢复原来的握手流程。
+- 内层订阅丢失时立即尝试恢复，再按 200 和 500 ms 间隔补试。超时或三轮失败时完整重连。线程通道恢复前暂停发送，重读目录和聚焦历史。审批或提问通道恢复前阻止使用旧卡。队列回执不明时等待原 `optimisticId` 的回显或权威快照，禁止自动重放。
+- 同一连接内仅对模型、工作区和线程列表请求 ETag 和 gzip。每个接口最多缓存 1 MiB 的响应字节。304 重新解码，缺失基线或标签冲突时最多补一次普通 GET。历史、设置、审批、问题和写操作均不使用这个缓存。
+- 模型目录共享 30 秒，线程统计按模型及内容变化失效，最多保留 16 个线程、每项 4 秒。普通线程更新只刷新线程列表。历史首屏显示后才启动次要读取，空会话或未出帧时最多等待 2 秒。
+- 新建页连续切换 Agent 时合并 150 ms 内的选择。可以继续输入，主动发送会结束合并等待并等待真实设置回执。已绑定的会话携带 `expectedAgentBinding`、`expectedPermissionRevision` 和 `confirmCurrent`。进程、工作区、配置、会话身份、模型、推理档位和权限一致时无需再次写入。若恢复出的会话处于新的计划模式，保留原状并要求重新确认。旧客户端可继续使用原设置路径。
+- 用同一个 `traceId` 对照手机 RPC 的 `firstByteMs`、`wireBytes`、`revalidated`，Go 的 `headersMs`、`totalMs`，以及 Node 的 `[AgentSettings]` 阶段耗时。时间区间有重叠，不能相加。只记录分类与耗时，不输出配对信息、路径、命令行、提示词或工具内容。
+
+### 重现和回退
+
+在前述回环夹具启动前设置 `ALMA_BENCH_PROFILE=paced`、`ALMA_BENCH_RTT_MS=50`。手机测试进程设置 `DSH_ALMA_BENCH_PROFILE=paced`，再设为 `legacy` 做同网络下 LAN 优先且不使用信任缓存的对照。两端均设为 `lan` 可以验证本地直连。Go 未配置时沿用逐次读写延迟的旧夹具，不跨夹具计算改进比例。设置 `DSH_ALMA_SOAK_SECONDS=7200` 会在每轮加入并行读取和资源释放检查。历史测试用 `history-shaped.json.gz` 和 `ALMA_PROFILE_SAMPLES=100` 复现四行、345189 字节的合成负载。
+
+按需使用 `--dart-define=<名称>=false` 重新构建手机，各开关默认启用。
+
+| 开关 | 关闭后的行为 |
+| --- | --- |
+| `DSH_ALMA_TLS_CACHE` | 每次重新建立固定证书的信任链 |
+| `DSH_ALMA_ADAPTIVE_ROUTE` | 使用原有的按网络类型选路顺序 |
+| `DSH_ALMA_REPAIR_SUBSCRIPTIONS` | 内层订阅中断时完整重连 |
+| `DSH_ALMA_READ_CACHE` | 禁用条件 GET、模型和统计缓存，线程变化时全量读取目录 |
+| `DSH_ALMA_BACKGROUND_PREPARATION` | 准备时锁定输入框并恢复 60 ms 等待 |
+
+宿主启动时设置 `ALMA_DISABLE_AGENT_CONFIRM=1` 可回退到完整设置流程，原有绑定与权限修订检查仍保留。上线前分别检查新旧端组合、真实 Agent 冷启动、移动网络切换、前后台恢复和公网 Relay。

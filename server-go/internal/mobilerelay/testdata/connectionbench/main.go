@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -31,6 +32,10 @@ func listen() net.Listener {
 	}
 	return l
 }
+
+// Keep the original per-read fixture by default for regression comparisons.
+var rtt = 50 * time.Millisecond
+
 func main() {
 	if len(os.Args) != 3 {
 		log.Fatal("expected test certificate and key")
@@ -104,6 +109,33 @@ func main() {
 		}
 	})
 	go func() { log.Fatal(http.Serve(control, metadata)) }()
+	switch os.Getenv("ALMA_BENCH_PROFILE") {
+	case "lan":
+		direct := listen()
+		go func() { log.Fatal(http.Serve(direct, mux)) }()
+		fmt.Println(control.Addr(), tls.Addr(), direct.Addr())
+		log.Fatal(http.ServeTLS(tls, mux, os.Args[1], os.Args[2]))
+	case "paced":
+		if raw := os.Getenv("ALMA_BENCH_RTT_MS"); raw != "" {
+			value, err := strconv.Atoi(raw)
+			if err != nil || value < 1 || value > 400 {
+				log.Fatal("Invalid RTT")
+			}
+			rtt = time.Duration(value) * time.Millisecond
+		}
+		proxy := listen()
+		go func() {
+			for {
+				peer, err := proxy.Accept()
+				if err != nil {
+					return
+				}
+				go forward(peer, tls.Addr().String())
+			}
+		}()
+		fmt.Println(control.Addr(), proxy.Addr(), blocked.Addr())
+		log.Fatal(http.ServeTLS(tls, mux, os.Args[1], os.Args[2]))
+	}
 	fmt.Println(control.Addr(), tls.Addr(), blocked.Addr())
 	log.Fatal(http.ServeTLS(shaped{tls}, mux, os.Args[1], os.Args[2]))
 }
@@ -129,4 +161,60 @@ func (n line) Read(b []byte) (int, error) {
 func (n line) Write(b []byte) (int, error) {
 	time.Sleep(time.Millisecond*25 + time.Duration(len(b))*time.Second/1250000)
 	return n.Conn.Write(b)
+}
+
+// Include one RTT for establishment of a fresh TCP connection. Individual writes
+// queue in order at wire rate; propagation of successive packets can overlap.
+func forward(peer net.Conn, addr string) {
+	defer peer.Close()
+	time.Sleep(rtt)
+	host, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		return
+	}
+	defer host.Close()
+	done := make(chan struct{})
+	defer close(done)
+	go stream(peer, host, done)
+	stream(host, peer, done)
+}
+
+type packet struct {
+	data []byte
+	due  time.Time
+}
+
+// stream models bandwidth independently per direction, retaining packet order.
+func stream(src, dst net.Conn, done <-chan struct{}) {
+	q := make(chan packet, 64)
+	go func() {
+		defer close(q)
+		var last time.Time
+		for {
+			b := make([]byte, 16384)
+			n, err := src.Read(b)
+			if n > 0 {
+				now := time.Now()
+				if last.Before(now) {
+					last = now
+				}
+				last = last.Add(time.Duration(n) * time.Second / 1250000)
+				select {
+				case q <- packet{b[:n], last.Add(rtt / 2)}:
+				case <-done:
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	defer dst.Close()
+	for p := range q {
+		time.Sleep(time.Until(p.due))
+		if _, err := dst.Write(p.data); err != nil {
+			return
+		}
+	}
 }
