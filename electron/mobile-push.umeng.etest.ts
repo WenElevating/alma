@@ -6,6 +6,7 @@ import type { AddressInfo } from 'node:net';
 import express from 'express';
 import { describe, expect, it } from 'vitest';
 import { DatabaseService } from './database-sqlite';
+import { CompletionOutbox } from './completion-outbox';
 import { MobilePushService, registerMobilePushRoutes, type MobilePushFrame } from './mobile-push';
 import { signUmengRequest, UmengPushDispatcher } from './umeng-push';
 
@@ -19,7 +20,9 @@ interface Captured {
     body: string;
 }
 
-async function fakeUmeng(handler: (req: Captured) => { status?: number; body: unknown }): Promise<{ url: string; requests: Captured[]; close: () => Promise<void> }> {
+async function fakeUmeng(
+    handler: (req: Captured) => { status?: number; body: unknown }
+): Promise<{ url: string; requests: Captured[]; close: () => Promise<void> }> {
     const requests: Captured[] = [];
     const server = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -59,6 +62,15 @@ describe('Umeng push registration -> policy -> signed HTTP (integration)', () =>
                 logger: { warn: () => {}, info: () => {} },
             }
         );
+        const outbox = new CompletionOutbox({
+            db: () => db.getSqlite(),
+            devices: () => db.listMobilePushDevices(),
+            desktopId: () => DESKTOP_ID,
+            pairingKey: () => 'abcd1234abcd1234',
+            muted: () => false,
+            sender: dispatcher,
+            now: () => 1_800_000_000_000,
+        });
         const service = new MobilePushService(
             db,
             {
@@ -69,7 +81,7 @@ describe('Umeng push registration -> policy -> signed HTTP (integration)', () =>
                 pairingKey: () => 'abcd1234abcd1234',
             },
             () => new Date(1_800_000_000_000),
-            { umeng: dispatcher, desktopId: () => DESKTOP_ID }
+            { umeng: dispatcher, desktopId: () => DESKTOP_ID, enqueueCompletion: (d, thread, turn) => outbox.enqueue(d, thread, turn) }
         );
         const app = express();
         app.use(express.json());
@@ -137,6 +149,19 @@ describe('Umeng push registration -> policy -> signed HTTP (integration)', () =>
                 mac: 'abcd1234abcd1234',
             });
 
+            service.registerDevice({ token: 'a'.repeat(64), platform: 'ios', deviceId: 'other-device-0002' });
+            const done = { threadId: 't1', title: 'private', body: 'secret', kind: 'reply' } as const;
+            service.notify(done, { turnId: 'turn', relay: false });
+            service.notify(done, { turnId: 'turn', relay: false });
+            await outbox.drain();
+            expect(relayFrames).toHaveLength(0);
+            expect(umeng.requests).toHaveLength(2);
+            const completion = umeng.requests[1];
+            expect(new URL(completion.url, umeng.url).searchParams.get('sign')).toBe(signUmengRequest(umeng.url, completion.body, SECRET));
+            expect(completion.body).not.toMatch(/private|secret/);
+            expect(JSON.parse(completion.body).payload.extra).toEqual(body.payload.extra);
+            service.unregisterDevice('a'.repeat(64));
+
             // Turning notifications off on the phone (saved in its row) stops sends.
             const updated = await fetch(`${base}/api/mobile/push-devices`, {
                 method: 'POST',
@@ -150,8 +175,10 @@ describe('Umeng push registration -> policy -> signed HTTP (integration)', () =>
             });
             expect(updated.status).toBe(200);
             service.notify({ threadId: 't1', title: 'Trip plan', body: 'Second reply.', kind: 'reply' });
+            service.notify(done, { turnId: 'off', relay: false });
+            await outbox.drain();
             await dispatcher.whenIdle();
-            expect(umeng.requests).toHaveLength(1);
+            expect(umeng.requests).toHaveLength(2);
         } finally {
             await new Promise<void>(resolve => server.close(() => resolve()));
             await umeng.close();

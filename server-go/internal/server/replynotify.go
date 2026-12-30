@@ -17,7 +17,7 @@ const replyNotifyWait = 2 * time.Minute
 // step 4): what the headless server delivers of it is the phone push, so
 // with no phone paired there is nothing to send and Node stays down;
 // otherwise Go sends it while Node is idle (G37b), or Node is woken for it.
-func (s *Server) replyNotify(threadID, messageID, overview string) {
+func (s *Server) replyNotify(threadID, messageID, overview, completionID string) {
 	if s.Threads == nil {
 		return
 	}
@@ -43,7 +43,7 @@ func (s *Server) replyNotify(threadID, messageID, overview string) {
 		}
 		// G37b: built and sent here while Node is idle (push.go).
 		if s.goPushes() {
-			err := s.replyNotifyGo(ctx, db, threadID, messageID, overview)
+			err := s.notifyStoredReply(ctx, db, threadID, messageID, overview, completionID)
 			if !errors.Is(err, errReplyNotifyNode) {
 				if err != nil {
 					log.Printf("[notifications] thread %s: reply notification: %v", threadID, err)
@@ -55,7 +55,7 @@ func (s *Server) replyNotify(threadID, messageID, overview string) {
 			log.Printf("[notifications] thread %s: reply notification: Node: %v", threadID, err)
 			return
 		}
-		if err := s.Threads.PushReplyNotifyOverview(ctx, threadID, messageID, overview); err != nil {
+		if err := s.Threads.PushReplyNotifyOverview(ctx, threadID, messageID, overview, completionID); err != nil {
 			log.Printf("[notifications] thread %s: reply notification: %v", threadID, err)
 		}
 	}()

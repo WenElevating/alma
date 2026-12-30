@@ -24,6 +24,7 @@ import { createHash } from 'crypto';
 import type { Application, Express, Request } from 'express';
 import { isWholeNoOutputSentinel } from '../shared/lib/noOutputReply';
 import { DEFAULT_PUSH_PREFS, digestTitle, parsePushPrefs, type MobilePushPrefs } from './mobile-push-prefs';
+import type { CompletionRoute } from './mobile-completion';
 import type { UmengPushMessage, UmengPushSink } from './umeng-push';
 
 export type MobilePushEnvironment = 'production' | 'development';
@@ -306,6 +307,7 @@ function clamp(text: string, max: number): string {
 export interface MobilePushServiceOptions {
     /** Umeng transport (see electron/umeng-push.ts); absent: Umeng devices are skipped. */
     umeng?: UmengPushSink;
+    enqueueCompletion?: (device: MobilePushDevice, thread: string, turn: string) => void;
     /** This computer's stable id (the same one /api/health serves), for notification taps. */
     desktopId?: () => string | null;
 }
@@ -496,10 +498,10 @@ export class MobilePushService {
      * summary. Returns the frame that went out, or null when nothing was
      * sent now (no phones, none that wants it now, or no relay socket).
      */
-    notify(content: MobilePushContent): MobilePushFrame | null {
+    notify(content: MobilePushContent, completion?: CompletionRoute): MobilePushFrame | null {
         const devices = this.store.listMobilePushDevices();
         if (devices.length === 0) return null;
-        if (!clamp(content.body, BODY_MAX)) return null;
+        if (!completion && !clamp(content.body, BODY_MAX)) return null;
         // "(no output)" says nothing: the clients hide such a reply, so no
         // phone buzzes for it (a reply, a run's notice, an agent's alert).
         if (isWholeNoOutputSentinel(content.body)) return null;
@@ -512,6 +514,20 @@ export class MobilePushService {
             const prefs = d.notify ?? DEFAULT_PUSH_PREFS;
             const route = pushRoute(prefs, content);
             if (route === 'drop') continue;
+            if (completion && content.kind === 'reply') {
+                // Only Umeng changes its at-desk behavior. The outbox also owns
+                // its batch window so a held reply survives a process restart.
+                if (providerOf(d) === 'umeng') {
+                    try {
+                        this.options.enqueueCompletion?.(d, content.threadId, completion.turnId);
+                    } catch {
+                        // A database failure on this destination must not suppress relay delivery.
+                        console.warn('[CompletionPush] enqueue failed');
+                    }
+                    continue;
+                }
+                if (!completion.relay || !content.body) continue;
+            }
             if (!urgent && prefs.batch > 0 && this.hold(d.token, prefs.batch, content, now)) continue;
             if (providerOf(d) === 'umeng') {
                 const message = this.umengMessage(content, route === 'quiet');

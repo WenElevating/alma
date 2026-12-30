@@ -5,6 +5,7 @@ import { threadTurns, type ThreadTurn } from './threadTurns';
 import { dedupeDuplicateRepliesInDb, findRecentDuplicateNoticeInDb, type DedupeRepliesResult } from './dedupeReplies';
 import { normalizeEnabledModelIds } from './enabledModelIds';
 import Database from 'better-sqlite3';
+import completionQueries from '../server-go/internal/completionqueue/queries.json';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
@@ -1617,6 +1618,8 @@ export class DatabaseService {
         try {
             this.sqlite.exec('ALTER TABLE mobile_push_devices ADD COLUMN provider TEXT');
         } catch {}
+        // The lazy Go host can resume deliveries that Node queued before shutdown.
+        this.sqlite.exec(completionQueries.schema.join(' '));
         // Phones removed from Settings → Remote Access. `key` is
         // `device:<id>` (that phone is refused on every request) or
         // `token:<apns token>` (an old build: its token may not re-register).

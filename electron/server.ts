@@ -170,6 +170,8 @@ import { MobileRelayClient, generateConnectCode, importedRelay, keepLocalRelayTr
 import { LanDirectServer, manualTailnetHosts } from './lan-direct-server';
 import { MobileClientPresence, RECENT_WINDOW_MS as MOBILE_PRESENCE_RECENT_WINDOW_MS, isPhoneRequest } from './mobile-client-presence';
 import { MOBILE_DEVICE_HEADER, MobilePushService, registerMobilePushGoBridge, registerMobilePushRoutes } from './mobile-push';
+import { CompletionOutbox } from './completion-outbox';
+import { allowCompletion, interactiveCompletionId, successfulReply } from './mobile-completion';
 import { loadUmengPushConfig, UmengPushDispatcher, umengPushEndpoint } from './umeng-push';
 import {
     boardHerdrHost,
@@ -1382,10 +1384,14 @@ function userIsAtDesk(): boolean {
     }
 }
 
-function firePhoneReplyNotification(threadId: string, title: string, body: string): void {
+function firePhoneReplyNotification(threadId: string, title: string, body: string, completionId?: string): void {
     if (!mobilePush || !mobilePush.hasDevices) return;
-    if (userIsAtDesk()) return;
-    const frame = mobilePush.notify({ threadId, title, body, kind: 'reply' });
+    const atDesk = userIsAtDesk();
+    if (atDesk && (!completionId || !allowCompletion(phoneSettings()?.general?.mobileCompletionPushMode, atDesk))) {
+        if (completionId) console.info('[CompletionPush] suppressed: at desk');
+        return;
+    }
+    const frame = mobilePush.notify({ threadId, title, body, kind: 'reply' }, completionId ? { turnId: completionId, relay: !atDesk } : undefined);
     if (frame) console.info('[ReplyNotification] phone push queued', { threadId, devices: frame.notifications.length });
 }
 
@@ -1443,20 +1449,20 @@ function isLeadChildPushThread(threadId: string): boolean {
     return isLeadChildThreadId(threadId, databaseService.getThreadById(threadId));
 }
 
-/** MobilePushTransport.mute: a Lead child's push, by Settings → Notifications (notifyMute.ts). */
+function phoneSettings() {
+    try {
+        return parseStoredSettings(databaseService.getSettings());
+    } catch {
+        return null;
+    }
+}
+
 const leadChildPushMuted = leadChildPushMute({
-    settings: () => {
-        try {
-            const raw = databaseService.getSettings();
-            return raw?.settingsData ? JSON.parse(raw.settingsData) : null;
-        } catch {
-            return null;
-        }
-    },
+    settings: phoneSettings,
     isChild: isLeadChildPushThread,
 });
 
-function fireBackgroundReplyNotification(threadId: string, messageStorageId: string, overview?: string, source?: string): void {
+function fireBackgroundReplyNotification(threadId: string, messageStorageId: string, overview?: string, source?: string, completionId?: string): void {
     try {
         // A different conversation or Settings window cannot see this reply.
         const focused = BrowserWindow.getFocusedWindow();
@@ -1478,6 +1484,7 @@ function fireBackgroundReplyNotification(threadId: string, messageStorageId: str
         // A reply that says only "(no output)": every client hides it
         // (isSilentReply), so it notifies nobody either.
         const finalMessage = databaseService.getMessageById(messageStorageId);
+        if (completionId && !finalMessage) return;
         if (finalMessage && isSilentReply(finalMessage.message, finalMessage.metadata as Record<string, unknown> | null | undefined)) return;
 
         let preview = '';
@@ -1501,26 +1508,26 @@ function fireBackgroundReplyNotification(threadId: string, messageStorageId: str
                       .join('\n')
                       .trim()
                 : '';
-            if (!assistantText) return; // tool-calls-only turn; nothing meaningful to preview
+            if (!assistantText && !(completionId && parts?.some(p => 'state' in p && p.state === 'output-available'))) return;
             const firstParagraph = (assistantText.split(/\n\s*\n/, 1)[0] ?? '').replace(/\s+/g, ' ').trim();
             preview = clamp(firstParagraph);
         }
-        if (!preview || isWholeNoOutputSentinel(preview)) return;
+        if ((!completionId && !preview) || isWholeNoOutputSentinel(preview)) return;
         // Alma restating the reply she just sent (personal main chat): the
         // clients hide it, so nobody is buzzed for it either.
         if (getPersonalAgent()?.repeatOf(threadId, messageStorageId)) return;
         const thread = databaseService.getThreadById(threadId);
         const title = thread?.title?.trim() || 'Alma';
 
-        // The phone: a reply that finished while nobody was at this Mac. The
-        // same text as the desktop toast, delivered through the relay + APNs.
+        // Interactive Android completions use a private, generic notification.
+        // Relay notifications keep the original preview and activity rule.
         // Not gated on the focused window — a window left open on the thread
         // while the user walked away is the case the phone exists for.
         // A background run's result reaches the phone as its report in the
         // main conversation; a second push from the run's own thread is noise.
         // A Lead child's finished reply is muted by Settings → Notifications
         // (leadChildPushMuted, MobilePushTransport.mute).
-        if (!getPersonalAgent()?.ownsNotification(threadId)) firePhoneReplyNotification(threadId, title, preview);
+        if (!getPersonalAgent()?.ownsNotification(threadId)) firePhoneReplyNotification(threadId, title, preview, completionId);
 
         if (focusedOnThread) return;
     } catch (err) {
@@ -10346,17 +10353,32 @@ Write it in the same language as the user's message (or the agent's reply if the
         // whatever relay client is live at send time (the client is rebuilt
         // whenever the relay settings change).
         const mobileDataDir = app?.getPath ? app.getPath('userData') : process.cwd();
+        const umeng = new UmengPushDispatcher(loadUmengPushConfig(mobileDataDir), { endpoint: umengPushEndpoint() });
+        const desktopId = () => stableDeviceId(mobileDataDir);
+        const pairingKey = () => mobilePairingKey(this.readMobileRelaySettings().connectCode);
+        const outbox = new CompletionOutbox({
+            db: () => databaseService.getSqlite(),
+            devices: () => databaseService.listMobilePushDevices(),
+            desktopId: () => desktopId() ?? '',
+            pairingKey,
+            muted: threadId => leadChildPushMuted({ threadId, title: '', body: '', kind: 'reply' }),
+            sender: umeng,
+        });
+        this.completionOutbox?.stop();
+        this.completionOutbox = outbox;
+        outbox.start();
         mobilePush = new MobilePushService(
             databaseService,
             {
                 send: frame => this.mobileRelay?.push(frame) ?? false,
-                pairingKey: () => mobilePairingKey(this.readMobileRelaySettings().connectCode),
+                pairingKey,
                 mute: leadChildPushMuted,
             },
             () => new Date(),
             {
-                umeng: new UmengPushDispatcher(loadUmengPushConfig(mobileDataDir), { endpoint: umengPushEndpoint() }),
-                desktopId: () => stableDeviceId(mobileDataDir),
+                umeng,
+                desktopId,
+                enqueueCompletion: (device, thread, turn) => outbox.enqueue(device, thread, turn),
             }
         );
         subscribeUserQuestions(event => {
@@ -24925,7 +24947,8 @@ Write it in the same language as the user's message (or the agent's reply if the
                 // G7 (d) step 4: a Node-less turn's almaNotificationOverview.
                 const overview = typeof e.overview === 'string' ? e.overview : undefined;
                 if (typeof threadId === 'string' && typeof messageId === 'string') {
-                    setImmediate(() => fireBackgroundReplyNotification(threadId, messageId, overview));
+                    const completionId = typeof e.completionId === 'string' ? e.completionId : undefined;
+                    setImmediate(() => fireBackgroundReplyNotification(threadId, messageId, overview, undefined, completionId));
                 }
                 return;
             }
@@ -32179,9 +32202,10 @@ ${memoryList}`;
         setImmediate(() => {
             // Notify if the original conversation is not being viewed,
             // including when another Alma conversation is focused.
-            if (notifyMessageId && !quietCompletion) {
+            if (notifyMessageId && !quietCompletion && successfulReply(!!completedPayload, lastStep?.finishReason, turnEndReason)) {
                 try {
-                    fireBackgroundReplyNotification(threadId, notifyMessageId, notifyOverview, opts?.source);
+                    const completionId = interactiveCompletionId(opts?.source, prepared.goTurnId || notifyMessageId);
+                    fireBackgroundReplyNotification(threadId, notifyMessageId, notifyOverview, opts?.source, completionId);
                 } catch (err) {
                     console.error('[PostGen] Deferred notification failed:', err);
                 }
@@ -38247,7 +38271,10 @@ ${memoryList}`;
             new Promise(resolve => setTimeout(resolve, timeoutMs).unref?.()),
         ]);
     }
+    private completionOutbox?: CompletionOutbox;
+
     async stop(): Promise<void> {
+        this.completionOutbox?.stop();
         this.dshDefaults.close();
         this.genMirrorSampler.flush();
         // The turns this quit cuts off: their finalizers clear isGenerating as

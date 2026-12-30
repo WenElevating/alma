@@ -1368,7 +1368,7 @@ func (h *serverBotHost) ThreadMessageCount(ctx context.Context, threadID string)
 // NotifyRoomReply tells the owner's phones a bot replied in a room (its
 // lane's own turn end is kept quiet).
 func (h *serverBotHost) NotifyRoomReply(ctx context.Context, roomThreadID, messageID string) {
-	h.s.replyNotify(roomThreadID, messageID, "")
+	h.s.replyNotify(roomThreadID, messageID, "", "")
 }
 
 func (h *serverBotHost) RepeatOf(ctx context.Context, threadID, messageID string) string {

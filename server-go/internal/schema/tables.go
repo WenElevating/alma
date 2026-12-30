@@ -9,6 +9,7 @@ package schema
 import (
 	"strings"
 
+	"github.com/yetone/alma/server-go/internal/completionqueue"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 )
 
@@ -1066,6 +1067,7 @@ func (m *migrator) createTables() {
 	// Migration: how the notification travels (apns | fcm | umeng). Old
 	// rows stay NULL and infer it from platform/token on read.
 	m.try(func() { m.must(`ALTER TABLE mobile_push_devices ADD COLUMN provider TEXT`) })
+	m.must(completionqueue.SQL["schema"])
 	// Phones removed from Settings → Remote Access. `key` is
 	// `device:<id>` (that phone is refused on every request) or
 	// `token:<apns token>` (an old build: its token may not re-register).

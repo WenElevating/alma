@@ -14,8 +14,10 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -31,7 +33,7 @@ const (
 	// ConfigFile is the local credentials file inside the Alma data dir.
 	ConfigFile = "umeng-push.json"
 	// MaxTokens is the listcast limit per request.
-	MaxTokens = 500
+	MaxTokens   = 500
 	description = "Alma notification"
 )
 
@@ -51,6 +53,7 @@ type Message struct {
 	Quiet     bool
 	Mac       string
 	DesktopID string
+	ExpiresAt time.Time
 }
 
 // ExtraField is one key/value in the Umeng payload extra map, in order.
@@ -104,6 +107,11 @@ type Payload struct {
 	Extra       Extras `json:"extra"`
 }
 
+// Policy caps offline retention for completion notifications.
+type Policy struct {
+	ExpireTime string `json:"expire_time"`
+}
+
 // Request is the whole request body posted to msgapi.
 type Request struct {
 	AppKey         string  `json:"appkey"`
@@ -113,6 +121,7 @@ type Request struct {
 	Payload        Payload `json:"payload"`
 	ProductionMode string  `json:"production_mode"`
 	Description    string  `json:"description"`
+	Policy         *Policy `json:"policy,omitempty"`
 }
 
 // BuildPayload builds the payload mobile servers send; mirrors buildUmengPayload.
@@ -163,7 +172,13 @@ func BuildRequest(msg Message, tokens []string, appKey, timestamp string) Reques
 	if len(tokens) > 1 {
 		kind = "listcast"
 	}
+	var policy *Policy
+	if !msg.ExpiresAt.IsZero() {
+		// U-Push timestamps use China Standard Time, independent of host zone.
+		policy = &Policy{ExpireTime: msg.ExpiresAt.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05")}
+	}
 	return Request{
+		Policy:         policy,
 		AppKey:         appKey,
 		Timestamp:      timestamp,
 		Type:           kind,
@@ -287,7 +302,7 @@ func (s *Sender) Enqueue(tokens []string, msg Message) {
 		}
 		chunk := append([]string(nil), tokens[i:end]...)
 		s.mu.Lock()
-		s.queue = append(s.queue, func() { s.sendChunk(chunk, msg) })
+		s.queue = append(s.queue, func() { s.sendChunk(context.Background(), chunk, msg) })
 		s.mu.Unlock()
 	}
 	s.pump()
@@ -357,7 +372,19 @@ func (s *Sender) logf(format string, args ...any) {
 	fmt.Printf(format+"\n", args...)
 }
 
-func (s *Sender) sendChunk(tokens []string, msg Message) {
+// Result separates explicit rejection from timeouts whose acceptance is unknown.
+type Result struct {
+	State     string
+	ID        string
+	Retryable bool
+}
+
+func (s *Sender) SendCompletion(ctx context.Context, token string, msg Message) Result {
+	return s.sendChunk(ctx, []string{token}, msg)
+}
+
+func (s *Sender) sendChunk(parent context.Context, tokens []string, msg Message) (result Result) {
+	result.State = "unknown"
 	cfg := s.Config
 	if cfg == nil {
 		return
@@ -381,11 +408,11 @@ func (s *Sender) sendChunk(tokens []string, msg Message) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+sep+"sign="+sign, bytes.NewReader(body))
 	if err != nil {
-		s.logf("[UmengPush] send failed: %v", err)
+		s.logf("[UmengPush] send failed: %T", err)
 		return
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -395,22 +422,42 @@ func (s *Sender) sendChunk(tokens []string, msg Message) {
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		s.logf("[UmengPush] send failed: %v", err)
+		// Failure to establish a connection is safe to retry. Once the body
+		// might have been sent, a missing response leaves acceptance unknown.
+		var op *net.OpError
+		if errors.As(err, &op) && op.Op == "dial" && parent.Err() == nil {
+			result = Result{State: "rejected", Retryable: true}
+		}
+		s.logf("[UmengPush] send failed: %T", err)
 		return
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	var parsed struct {
-		Ret string `json:"ret"`
+		Ret  string          `json:"ret"`
+		Data json.RawMessage `json:"data"`
 	}
-	_ = json.Unmarshal(respBody, &parsed)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || parsed.Ret != "SUCCESS" {
-		ret := parsed.Ret
-		if ret == "" {
-			ret = fmt.Sprintf("http %d", resp.StatusCode)
-		}
-		s.logf("[UmengPush] send rejected: %s", ret)
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		s.logf("[UmengPush] send unconfirmed (HTTP %d)", resp.StatusCode)
 		return
 	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || parsed.Ret != "SUCCESS" {
+		if parsed.Ret == "FAIL" {
+			result.State = "rejected"
+			result.Retryable = resp.StatusCode == 429 || resp.StatusCode >= 500
+			s.logf("[UmengPush] send rejected: FAIL (HTTP %d)", resp.StatusCode)
+		} else {
+			s.logf("[UmengPush] send unconfirmed (HTTP %d)", resp.StatusCode)
+		}
+		return
+	}
+	var data struct {
+		ID string `json:"msg_id"`
+	}
+	if json.Unmarshal(parsed.Data, &data) == nil && len(data.ID) <= 128 {
+		result.ID = data.ID
+	}
 	s.logf("[UmengPush] notification queued (devices: %d)", len(tokens))
+	result.State = "accepted"
+	return
 }

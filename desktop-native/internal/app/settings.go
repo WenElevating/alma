@@ -491,6 +491,7 @@ var settingsDefaults = map[string]any{
 	"general.notificationsStay":   false, // d1_herdr_notify.go: cards leave after 5s
 	"general.systemNotifications": false, // hdn_notify.go: macOS shows the card
 
+	"general.mobileCompletionPushMode":  "whenAway",
 	"general.keepAwakeWhileAgentsWork":  true, // ux22_awake.go: default on
 	"general.installAgentSkills":        true, // electron/herdr/send-skill.ts: default on
 	"general.herdrRecaps":               true, // electron/herdr/send-skill.ts recapsOn: default on

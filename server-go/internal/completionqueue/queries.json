@@ -1,0 +1,59 @@
+{
+    "schema": [
+        "CREATE TABLE IF NOT EXISTS mobile_completion_outbox (",
+        "    id INTEGER PRIMARY KEY,",
+        "    desktop_id TEXT NOT NULL,",
+        "    device_key TEXT NOT NULL,",
+        "    thread_id TEXT NOT NULL,",
+        "    turn_id TEXT NOT NULL,",
+        "    created_ms INTEGER NOT NULL,",
+        "    window_ms INTEGER NOT NULL,",
+        "    due_ms INTEGER NOT NULL,",
+        "    updated_ms INTEGER NOT NULL,",
+        "    attempts INTEGER NOT NULL DEFAULT 0,",
+        "    state TEXT NOT NULL DEFAULT 'queued',",
+        "    msg_id TEXT,",
+        "    UNIQUE (desktop_id, device_key, thread_id, turn_id)",
+        ");",
+        "CREATE INDEX IF NOT EXISTS mobile_completion_due ON mobile_completion_outbox(desktop_id, state, due_ms);",
+        "CREATE INDEX IF NOT EXISTS mobile_completion_window ON mobile_completion_outbox(desktop_id, device_key, window_ms);"
+    ],
+    "enqueue": [
+        "WITH input(desktop, device, thread, turn, now, batch) AS (VALUES (?, ?, ?, ?, ?, ?)),",
+        "schedule AS (SELECT *, CASE WHEN batch = 0 THEN 0 ELSE MAX(now, COALESCE((",
+        "    SELECT MAX(window_ms) FROM mobile_completion_outbox",
+        "    WHERE desktop_id = desktop AND device_key = device AND window_ms > 0 AND window_ms <= now",
+        ") + batch, now)) END AS slot FROM input)",
+        "INSERT INTO mobile_completion_outbox (desktop_id, device_key, thread_id, turn_id, created_ms, window_ms, due_ms, updated_ms)",
+        "SELECT desktop, device, thread, turn, now, slot, MAX(now, slot), now FROM schedule WHERE true",
+        "ON CONFLICT(desktop_id, device_key, thread_id, turn_id) DO NOTHING"
+    ],
+    "next": [
+        "SELECT MIN(due_ms) FROM mobile_completion_outbox WHERE desktop_id = ? AND state = 'queued'"
+    ],
+    "claim": [
+        "UPDATE mobile_completion_outbox AS job",
+        "SET updated_ms = ?, attempts = attempts + 1,",
+        "state = CASE WHEN window_ms > 0 AND EXISTS (",
+        "    SELECT 1 FROM mobile_completion_outbox newer",
+        "    WHERE newer.desktop_id = job.desktop_id AND newer.device_key = job.device_key",
+        "      AND newer.window_ms = job.window_ms AND newer.id > job.id",
+        ") THEN 'batched' ELSE 'sending' END",
+        "WHERE id = (SELECT id FROM mobile_completion_outbox",
+        "    WHERE desktop_id = ? AND state = 'queued' AND due_ms <= ?",
+        "    ORDER BY due_ms, id LIMIT 1)",
+        "RETURNING id, device_key, thread_id, created_ms, attempts, state"
+    ],
+    "finish": [
+        "UPDATE mobile_completion_outbox SET state = ?, updated_ms = ?, due_ms = ?, msg_id = ? WHERE id = ? AND state = 'sending'"
+    ],
+    "expire": [
+        "UPDATE mobile_completion_outbox SET state = 'expired' WHERE state = 'queued' AND created_ms <= ?"
+    ],
+    "interrupted": [
+        "UPDATE mobile_completion_outbox SET state = 'unknown' WHERE state = 'sending' AND updated_ms < ?"
+    ],
+    "prune": [
+        "DELETE FROM mobile_completion_outbox WHERE created_ms < ? AND state NOT IN ('queued', 'sending')"
+    ]
+}

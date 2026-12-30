@@ -114,6 +114,8 @@ index|idx_usage_records_provider_date|usage_records|CREATE INDEX idx_usage_recor
 index|idx_usage_records_thread_id|usage_records|CREATE INDEX idx_usage_records_thread_id ON usage_records(thread_id)
 index|idx_workspaces_is_temporary|workspaces|CREATE INDEX idx_workspaces_is_temporary ON workspaces(is_temporary)
 index|idx_workspaces_show_in_list|workspaces|CREATE INDEX idx_workspaces_show_in_list ON workspaces(show_in_list)
+index|mobile_completion_due|mobile_completion_outbox|CREATE INDEX mobile_completion_due ON mobile_completion_outbox(desktop_id, state, due_ms)
+index|mobile_completion_window|mobile_completion_outbox|CREATE INDEX mobile_completion_window ON mobile_completion_outbox(desktop_id, device_key, window_ms)
 index|sqlite_autoindex_activity_events_1|activity_events|
 index|sqlite_autoindex_activity_ocr_frames_1|activity_ocr_frames|
 index|sqlite_autoindex_activity_sessions_1|activity_sessions|
@@ -164,6 +166,7 @@ index|sqlite_autoindex_memory_sleep_runs_1|memory_sleep_runs|
 index|sqlite_autoindex_message_time_clues_1|message_time_clues|
 index|sqlite_autoindex_migrations_1|migrations|
 index|sqlite_autoindex_mission_sprints_1|mission_sprints|
+index|sqlite_autoindex_mobile_completion_outbox_1|mobile_completion_outbox|
 index|sqlite_autoindex_mobile_push_devices_1|mobile_push_devices|
 index|sqlite_autoindex_mobile_revoked_devices_1|mobile_revoked_devices|
 index|sqlite_autoindex_model_capabilities_cache_1|model_capabilities_cache|
@@ -256,6 +259,7 @@ table|messages_fts_docsize|messages_fts_docsize|CREATE TABLE 'messages_fts_docsi
 table|messages_fts_idx|messages_fts_idx|CREATE TABLE 'messages_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID
 table|migrations|migrations|CREATE TABLE migrations ( name TEXT PRIMARY KEY, executed_at TEXT NOT NULL )
 table|mission_sprints|mission_sprints|CREATE TABLE mission_sprints ( id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES agent_missions(id) ON DELETE CASCADE, sprint_number INTEGER NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, agent_id TEXT, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, updated_at TEXT NOT NULL )
+table|mobile_completion_outbox|mobile_completion_outbox|CREATE TABLE mobile_completion_outbox ( id INTEGER PRIMARY KEY, desktop_id TEXT NOT NULL, device_key TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, created_ms INTEGER NOT NULL, window_ms INTEGER NOT NULL, due_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'queued', msg_id TEXT, UNIQUE (desktop_id, device_key, thread_id, turn_id) )
 table|mobile_push_devices|mobile_push_devices|CREATE TABLE mobile_push_devices ( token TEXT PRIMARY KEY, platform TEXT NOT NULL DEFAULT 'ios', provider TEXT, environment TEXT NOT NULL DEFAULT 'production', device_name TEXT, app_version TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL , device_id TEXT, notify_prefs TEXT)
 table|mobile_revoked_devices|mobile_revoked_devices|CREATE TABLE mobile_revoked_devices ( key TEXT PRIMARY KEY, device_name TEXT, revoked_at TEXT NOT NULL )
 table|model_capabilities_cache|model_capabilities_cache|CREATE TABLE model_capabilities_cache ( id TEXT PRIMARY KEY, capabilities TEXT NOT NULL, fetched_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL )
@@ -881,6 +885,19 @@ table_info mission_sprints
   6 status TEXT notnull=1 dflt='pending' pk=0
   7 created_at TEXT notnull=1 dflt=NULL pk=0
   8 updated_at TEXT notnull=1 dflt=NULL pk=0
+table_info mobile_completion_outbox
+  0 id INTEGER notnull=0 dflt=NULL pk=1
+  1 desktop_id TEXT notnull=1 dflt=NULL pk=0
+  2 device_key TEXT notnull=1 dflt=NULL pk=0
+  3 thread_id TEXT notnull=1 dflt=NULL pk=0
+  4 turn_id TEXT notnull=1 dflt=NULL pk=0
+  5 created_ms INTEGER notnull=1 dflt=NULL pk=0
+  6 window_ms INTEGER notnull=1 dflt=NULL pk=0
+  7 due_ms INTEGER notnull=1 dflt=NULL pk=0
+  8 updated_ms INTEGER notnull=1 dflt=NULL pk=0
+  9 attempts INTEGER notnull=1 dflt=0 pk=0
+  10 state TEXT notnull=1 dflt='queued' pk=0
+  11 msg_id TEXT notnull=0 dflt=NULL pk=0
 table_info mobile_push_devices
   0 token TEXT notnull=0 dflt=NULL pk=1
   1 platform TEXT notnull=1 dflt='ios' pk=0

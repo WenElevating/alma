@@ -31,6 +31,8 @@ export interface UmengPushMessage {
     quiet?: boolean;
     mac?: string | null;
     desktopId?: string | null;
+    /** Absolute deadline shared with the durable completion queue. */
+    expiresAt?: number;
 }
 
 export interface UmengPushSink {
@@ -48,10 +50,7 @@ export function umengPushEndpoint(env: Record<string, string | undefined> = proc
  * files return null: the server still accepts Umeng device registrations and
  * simply skips sending until the file is provided and the server restarts.
  */
-export function loadUmengPushConfig(
-    dataDir: string | null | undefined,
-    env: Record<string, string | undefined> = process.env
-): UmengPushConfig | null {
+export function loadUmengPushConfig(dataDir: string | null | undefined, env: Record<string, string | undefined> = process.env): UmengPushConfig | null {
     const file = env.ALMA_UMENG_PUSH_CONFIG?.trim() || (dataDir ? path.join(dataDir, UMENG_PUSH_CONFIG_FILE) : '');
     if (!file) return null;
     try {
@@ -95,11 +94,7 @@ export function buildUmengPayload(message: UmengPushMessage): Record<string, unk
 }
 
 /** The whole request body (before JSON.stringify) for one unicast/listcast send. */
-export function buildUmengRequest(
-    message: UmengPushMessage,
-    tokens: string[],
-    options: { appKey: string; timestamp: string }
-): Record<string, unknown> {
+export function buildUmengRequest(message: UmengPushMessage, tokens: string[], options: { appKey: string; timestamp: string }): Record<string, unknown> {
     return {
         appkey: options.appKey,
         timestamp: options.timestamp,
@@ -108,12 +103,20 @@ export function buildUmengRequest(
         payload: buildUmengPayload(message),
         production_mode: 'true',
         description: DESCRIPTION,
+        // U-Push expects a wall-clock timestamp in China Standard Time.
+        ...(message.expiresAt ? { policy: { expire_time: new Date(message.expiresAt + 8 * 3600000).toISOString().slice(0, 19).replace('T', ' ') } } : {}),
     };
 }
 
 /** Umeng msgapi signature: md5("POST" + url + rawBody + appMasterSecret). */
 export function signUmengRequest(endpoint: string, rawBody: string, appMasterSecret: string): string {
     return crypto.createHash('md5').update(`POST${endpoint}${rawBody}${appMasterSecret}`, 'utf8').digest('hex');
+}
+
+export interface UmengResult {
+    state: 'accepted' | 'rejected' | 'unknown';
+    id?: string;
+    retryable?: boolean;
 }
 
 export interface UmengPushDispatcherOptions {
@@ -171,7 +174,9 @@ export class UmengPushDispatcher implements UmengPushSink {
         }
         for (let i = 0; i < tokens.length; i += this.maxTokens) {
             const chunk = tokens.slice(i, i + this.maxTokens);
-            this.queue.push(() => this.sendChunk(chunk, message));
+            this.queue.push(async () => {
+                await this.sendChunk(chunk, message);
+            });
         }
         this.pump();
     }
@@ -201,9 +206,25 @@ export class UmengPushDispatcher implements UmengPushSink {
         }
     }
 
-    private async sendChunk(tokens: string[], message: UmengPushMessage): Promise<void> {
+    /** The caller owns durable retries. An ambiguous response cannot be retried safely. */
+    async sendCompletion(token: string, message: UmengPushMessage): Promise<UmengResult> {
+        try {
+            return await this.sendChunk([token], message);
+        } catch (error) {
+            // Only DNS/connect failures establish that the HTTP body was never sent.
+            // A reset or timeout may have occurred after provider acceptance.
+            const failure = error as { code?: string; cause?: { code?: string } } | null;
+            const code = failure?.cause?.code ?? failure?.code;
+            if (code && ['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EAI_AGAIN', 'ENOTFOUND'].includes(code)) {
+                return { state: 'rejected', retryable: true };
+            }
+            return { state: 'unknown' };
+        }
+    }
+
+    private async sendChunk(tokens: string[], message: UmengPushMessage): Promise<UmengResult> {
         const config = this.config;
-        if (!config) return;
+        if (!config) return { state: 'rejected' };
         const timestamp = Math.floor(this.now().getTime() / 1000).toString();
         const rawBody = JSON.stringify(buildUmengRequest(message, tokens, { appKey: config.appKey, timestamp }));
         const sign = signUmengRequest(this.endpoint, rawBody, config.appMasterSecret);
@@ -223,10 +244,13 @@ export class UmengPushDispatcher implements UmengPushSink {
             parsed = null;
         }
         if (!response.ok || parsed?.ret !== 'SUCCESS') {
-            const ret = typeof parsed?.ret === 'string' ? parsed.ret : `http ${response.status}`;
-            this.logger.warn(`[UmengPush] send rejected: ${ret}`);
-            return;
+            const failed = parsed?.ret === 'FAIL';
+            this.logger.warn(`[UmengPush] send ${failed ? 'rejected: FAIL' : 'unconfirmed'} (HTTP ${response.status})`);
+            if (!failed) return { state: 'unknown' };
+            return { state: 'rejected', retryable: response.status === 429 || response.status >= 500 };
         }
         this.logger.info('[UmengPush] notification queued', { devices: tokens.length });
+        const id = (parsed.data as { msg_id?: unknown } | undefined)?.msg_id;
+        return { state: 'accepted', id: typeof id === 'string' ? id.slice(0, 128) : undefined };
     }
 }

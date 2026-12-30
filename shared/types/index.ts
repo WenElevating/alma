@@ -54,6 +54,8 @@ export interface AppSettings {
         autoRestartUpdates?: boolean;
         // Desktop notifications when a regular Alma chat reply finishes. Default: true.
         chatNotifications?: boolean;
+        /** When this computer sends completed chat turns to paired Android phones. */
+        mobileCompletionPushMode?: 'whenAway' | 'always';
         // Desktop notifications when a herdr agent asks or finishes a turn.
         // Default: true. Read by the main process (electron/herdr/desktop-alerts.ts).
         herdrNotifications?: boolean;

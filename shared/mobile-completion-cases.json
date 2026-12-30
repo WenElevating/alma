@@ -1,0 +1,10 @@
+[
+    { "mode": "always", "atDesk": true, "send": true },
+    { "mode": "always", "atDesk": false, "send": true },
+    { "mode": "whenAway", "atDesk": false, "send": true },
+    { "mode": "whenAway", "atDesk": true, "send": false },
+    { "atDesk": true, "send": false },
+    { "mode": true, "atDesk": true, "send": false },
+    { "mode": "bad", "atDesk": false, "send": true },
+    { "mode": "bad", "atDesk": true, "send": false }
+]

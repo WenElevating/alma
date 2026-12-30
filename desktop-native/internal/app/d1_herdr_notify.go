@@ -15,6 +15,27 @@ func (s *settingsWindow) d1HerdrNotifyRows(c *ui.Context, p *theme.Palette) {
 	T := i18n.T
 	s.toggleRow(c, p, "settings-general-chat-notifications", "general.chatNotifications",
 		T("herdr.notify.chat", "Notify when a chat finishes"), "", false)
+	// The phone policy belongs to the computer running the turn. Desktop
+	// alerts and requests for approval have independent controls.
+	const key = "general.mobileCompletionPushMode"
+	a2Mark(c, p, "settings-general-mobile-completion", sRowOf(c.Key("mobile-completion"), p, sRowSpec{
+		title: T("herdr.notify.mobileCompletion", "Phone notifications for completed replies"),
+		desc:  T("herdr.notify.mobileCompletionDesc", "Choose when to notify paired Android phones."),
+		reset: s.resetFor(key),
+		control: func() {
+			value := s.str(key)
+			if value != "always" {
+				value = "whenAway"
+			}
+			opts := []selOpt{
+				{"whenAway", T("herdr.notify.mobileWhenAway", "When away from computer")},
+				{"always", T("herdr.notify.mobileAlways", "After every reply")},
+			}
+			if v, ok := s.rowSelect(c, p, "mobile-completion", value, opts); ok {
+				s.set(key, v)
+			}
+		},
+	}))
 	s.toggleRow(c, p, "settings-general-herdr-notifications", "general.herdrNotifications",
 		T("herdr.notify.setting", "Notify when an agent asks or finishes"), "", false)
 	s.toggleRow(c, p, "settings-general-notification-sound", "general.notificationSound",

@@ -67,7 +67,7 @@ func (r *recRearview) Visit(key, waypoint, mark string) {
 }
 func (r *recRearview) End(key, mark string) { r.calls = append(r.calls, "end "+key+" "+mark) }
 
-type notified struct{ thread, msg, overview string }
+type notified struct{ thread, msg, overview, completionID string }
 
 // localFinishTurn is a Node-less turn whose finish is Go's: every call Node
 // would answer fails the test (noNodeBridge).
@@ -80,8 +80,8 @@ func localFinishTurn(t *testing.T) (*turn, *recThreads, *recRearview, *[]notifie
 	var notes []notified
 	tr.r.Threads = th
 	tr.r.Rearview = rv
-	tr.r.ReplyNotify = func(threadID, messageID, overview string) {
-		notes = append(notes, notified{threadID, messageID, overview})
+	tr.r.ReplyNotify = func(threadID, messageID, overview, completionID string) {
+		notes = append(notes, notified{threadID, messageID, overview, completionID})
 	}
 	tr.r.FinishFacts = func(context.Context, *nodebridge.TurnPrepareResponse) *FinishFacts {
 		return &FinishFacts{Window: 100000}
@@ -150,7 +150,7 @@ func TestLocalFinishSuccess(t *testing.T) {
 		strings.Join(at.TimeSamples, "|") != "4:05:06 AM|3:04:05 PM" {
 		t.Fatalf("after turn %+v", at)
 	}
-	if len(*notes) != 1 || (*notes)[0] != (notified{"th", "th--a", overview}) {
+	if len(*notes) != 1 || (*notes)[0] != (notified{"th", "th--a", overview, "tu"}) {
 		t.Fatalf("notify %+v", *notes)
 	}
 	if got := strings.Join(rv.calls, ";"); !strings.HasPrefix(got, "begin turn:th turn th;") || !strings.HasSuffix(got, ";end turn:th "+rearviewOK) ||

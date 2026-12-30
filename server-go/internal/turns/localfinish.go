@@ -120,6 +120,19 @@ func (t *turn) localProviderMark(o *nodebridge.TurnOutcome) {
 	t.r.Rearview.End(t.rearviewKey(), mark)
 }
 
+// Keep in step with successfulReply in electron/mobile-completion.ts.
+// Some providers omit either the raw or the normalized finish reason.
+func finishedReply(o *nodebridge.TurnOutcome) bool {
+	incomplete := func(reason string) bool {
+		switch strings.ToLower(reason) {
+		case "error", "failed", "aborted", "cancelled", "canceled", "tool-calls", "tool_calls", "tool_use", "length", "max_tokens", "max_output_tokens", "content-filter", "content_filter", "refusal", "pause_turn":
+			return true
+		}
+		return false
+	}
+	return !incomplete(lastStepFinishReason(o.AllSteps)) && (o.TurnEndReason == nil || !incomplete(*o.TurnEndReason))
+}
+
 func lastStepFinishReason(raw []byte) string {
 	v, err := jsonx.Parse(raw)
 	if err != nil {
@@ -422,7 +435,8 @@ func (t *turn) localSuccess(ctx context.Context, o *nodebridge.TurnOutcome, capt
 			quiet = quiet || facts.CronFor
 		}
 	}
-	if o.MessageStorageID != "" && !quiet && t.r.ReplyNotify != nil {
+	// A failed attempt may already have saved partial text. Its retry owns the result.
+	if o.MessageStorageID != "" && !quiet && t.r.ReplyNotify != nil && captured == nil && !t.isAborted() && finishedReply(o) {
 		switch {
 		case facts == nil || facts.ChannelWhy != "":
 			localGap(t, "the reply notification's channel check")
@@ -433,7 +447,16 @@ func (t *turn) localSuccess(ctx context.Context, o *nodebridge.TurnOutcome, capt
 			if o.AlmaNotificationOverview != nil {
 				overview = *o.AlmaNotificationOverview
 			}
-			t.r.ReplyNotify(p.ThreadID, o.MessageStorageID, overview)
+			// Only interactive turns opt into Android completion reminders.
+			var completionID string
+			switch src {
+			case "", "app", "desktop", "mobile", "web", "user":
+				completionID = p.TurnID
+				if completionID == "" {
+					completionID = o.MessageStorageID
+				}
+			}
+			t.r.ReplyNotify(p.ThreadID, o.MessageStorageID, overview, completionID)
 		}
 	}
 

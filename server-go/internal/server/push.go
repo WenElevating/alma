@@ -187,62 +187,68 @@ func previewClamp(s string) string {
 	return strings.TrimRightFunc(string(utf16.Decode(c)), jsonx.IsJSSpace) + "…"
 }
 
-// replyText is the reply's text parts joined by '\n' and trimmed.
-func replyText(ctx context.Context, db *sql.DB, messageID string) (string, error) {
-	var msg sql.NullString
-	err := db.QueryRowContext(ctx, `SELECT message FROM chat_messages WHERE id = ?`, messageID).Scan(&msg)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && !msg.Valid {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	v, err := jsonx.Parse([]byte(msg.String))
-	if err != nil {
-		return "", errReplyNotifyNode // drizzle throws on a column that is not JSON
-	}
-	o, _ := jsonx.AsObject(v)
-	if o == nil {
-		return "", nil
-	}
-	parts, ok := o.Val("parts").([]any)
-	if !ok {
-		return "", nil
-	}
-	var texts []string
-	for _, p := range parts {
-		po, ok := jsonx.AsObject(p)
-		if !ok || po.Val("type") != "text" {
-			continue
-		}
-		if t, ok := po.Val("text").(string); ok {
-			texts = append(texts, t)
-		}
-	}
-	return jsonx.TrimJS(xmas.Strip(strings.Join(texts, "\n"))), nil
+// Read once so silent-reply detection and tool completion examine the same
+// persisted row. A missing row, reasoning alone or a pending tool is not a reply.
+type storedReply struct {
+	text                          string
+	silent, exists, completedTool bool
 }
 
-// silentReply reports whether the stored reply is nooutput.IsSilentReply.
-func silentReply(ctx context.Context, db *sql.DB, messageID string) (bool, error) {
+func readStoredReply(ctx context.Context, db *sql.DB, messageID string) (storedReply, error) {
 	var msg, meta sql.NullString
 	err := db.QueryRowContext(ctx, `SELECT message, metadata FROM chat_messages WHERE id = ?`, messageID).Scan(&msg, &meta)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && !msg.Valid {
-		return false, nil
+		return storedReply{}, nil
 	}
 	if err != nil {
-		return false, err
+		return storedReply{}, err
 	}
 	m, err := jsonx.Parse([]byte(msg.String))
 	if err != nil {
-		return false, errReplyNotifyNode // drizzle throws on a column that is not JSON
+		return storedReply{}, errReplyNotifyNode
+	}
+	o, ok := jsonx.AsObject(m)
+	if !ok {
+		return storedReply{}, nil
 	}
 	var md any
 	if meta.Valid && meta.String != "" {
-		if md, err = jsonx.Parse([]byte(meta.String)); err != nil {
-			md = nil
+		md, _ = jsonx.Parse([]byte(meta.String))
+	}
+	reply := storedReply{exists: true, silent: nooutput.IsSilentReply(m, md)}
+	parts, _ := o.Val("parts").([]any)
+	var texts []string
+	for _, p := range parts {
+		po, ok := jsonx.AsObject(p)
+		if !ok {
+			continue
+		}
+		if po.Val("state") == "output-available" {
+			reply.completedTool = true
+		}
+		if po.Val("type") == "text" {
+			if t, ok := po.Val("text").(string); ok {
+				texts = append(texts, t)
+			}
 		}
 	}
-	return nooutput.IsSilentReply(m, md), nil
+	reply.text = jsonx.TrimJS(xmas.Strip(strings.Join(texts, "\n")))
+	return reply, nil
+}
+
+func allowCompletion(mode any, atDesk bool) bool {
+	return !atDesk || mode == "always"
+}
+
+func (s *Server) completionMode(ctx context.Context) any {
+	if s.Settings != nil {
+		if st, err := s.Settings.Stored(ctx); err == nil && st != nil {
+			if general, ok := jsonx.AsObject(st.Val("general")); ok {
+				return general.Val("mobileCompletionPushMode")
+			}
+		}
+	}
+	return nil
 }
 
 // isLeadChildThread reports whether threadID is a Lead child Alma session
@@ -277,6 +283,10 @@ func (s *Server) isLeadChildThread(ctx context.Context, db *sql.DB, threadID str
 // replyNotifyGo is fireBackgroundReplyNotification's phone push, built
 // here while Node is idle. errReplyNotifyNode: Node's to send.
 func (s *Server) replyNotifyGo(ctx context.Context, db *sql.DB, threadID, messageID, overview string) error {
+	return s.notifyStoredReply(ctx, db, threadID, messageID, overview, "")
+}
+
+func (s *Server) notifyStoredReply(ctx context.Context, db *sql.DB, threadID, messageID, overview, completionID string) error {
 	// G38a: the agent Go attached answers ownsNotification here.
 	skip, personalMain, err := s.personalReplyNotify(ctx, threadID)
 	if err != nil || skip {
@@ -297,25 +307,18 @@ func (s *Server) replyNotifyGo(ctx context.Context, db *sql.DB, threadID, messag
 	// leadChildPushMuted.
 	// A reply that says only "(no output)": every client hides it
 	// (isSilentReply), so it notifies nobody either.
-	if silent, err := silentReply(ctx, db, messageID); err != nil || silent {
+	reply, err := readStoredReply(ctx, db, messageID)
+	if err != nil || reply.silent || (completionID != "" && !reply.exists) {
 		return err
 	}
 	preview := collapseJS(overview)
-	if preview != "" {
-		preview = previewClamp(preview)
-	} else {
-		text, err := replyText(ctx, db, messageID)
-		if err != nil {
-			return errReplyNotifyNode
-		}
-		if text == "" {
-			return nil // tool-calls-only turn
-		}
-		preview = previewClamp(collapseJS(firstParagraph(text)))
-	}
 	if preview == "" {
+		preview = collapseJS(firstParagraph(reply.text))
+	}
+	if preview == "" && (completionID == "" || !reply.completedTool) {
 		return nil
 	}
+	preview = previewClamp(preview)
 	// Alma restating the reply she just sent (personal main chat): the
 	// clients hide it, so nobody is buzzed for it either.
 	if personalMain {
@@ -331,10 +334,18 @@ func (s *Server) replyNotifyGo(ctx context.Context, db *sql.DB, threadID, messag
 	if has, err := mobilepush.HasDevices(ctx, db); err != nil || !has {
 		return err
 	}
-	if s.atDesk() {
+	atDesk := s.atDesk()
+	if atDesk && (completionID == "" || !allowCompletion(s.completionMode(ctx), atDesk)) {
+		if completionID != "" {
+			log.Print("[CompletionPush] suppressed: at desk")
+		}
 		return nil
 	}
-	frame, err := s.Push.Notify(ctx, mobilepush.Content{ThreadID: threadID, Title: title, Body: preview, Kind: "reply"})
+	content := mobilepush.Content{ThreadID: threadID, Title: title, Body: preview, Kind: "reply"}
+	if completionID != "" {
+		content.Completion = &mobilepush.CompletionRoute{TurnID: completionID, Relay: !atDesk}
+	}
+	frame, err := s.Push.Notify(ctx, content)
 	if frame != nil {
 		n, _ := frame.Val("notifications").([]any)
 		log.Printf("[ReplyNotification] phone push queued { threadId: %s, devices: %d }", threadID, len(n))

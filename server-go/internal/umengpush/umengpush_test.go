@@ -1,8 +1,10 @@
 package umengpush
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -167,6 +169,21 @@ func TestSenderUnconfiguredWarnsOnceAndDoesNotSend(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCompletionRetriesOnlyBeforeRequestOrOnExplicitRejection(t *testing.T) {
+	for _, op := range []string{"dial", "write", "read"} {
+		s := Sender{Config: &Config{AppKey: testAppKey, AppMasterSecret: testSecret},
+			Logf: func(string, ...any) {},
+			Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, &net.OpError{Op: op, Net: "tcp", Err: io.ErrUnexpectedEOF}
+			})},
+		}
+		r := s.SendCompletion(context.Background(), "token", testMessage)
+		if r.Retryable != (op == "dial") || (op != "dial" && r.State != "unknown") {
+			t.Fatalf("%s: %+v", op, r)
+		}
+	}
+}
 
 func TestSenderFailureDoesNotPanicAndHidesToken(t *testing.T) {
 	var logs []string

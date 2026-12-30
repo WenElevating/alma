@@ -2812,6 +2812,13 @@ func (s *Server) Run(ctx context.Context) error {
 	s.SmallWS.Run(ctx)
 	threads.Run(ctx, s.Registry, s.Threads)
 	go s.Providers.Run(ctx)
+	if s.Push != nil && s.Push.Umeng.Configured() {
+		go func() {
+			if s.goReady(ctx) == nil {
+				s.Push.RunCompletions(ctx)
+			}
+		}()
+	}
 	go s.runRelaySync(ctx) // G37
 	go s.runMacNotify(ctx) // G38b
 	go func() {            // the models.dev (and AIHubMix) catalogs, as Node's startup prewarms them

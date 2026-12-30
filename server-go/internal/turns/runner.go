@@ -304,7 +304,7 @@ type Runner struct {
 	// row Go does not broadcast), EstimateContext the turn-end estimate
 	// of the thread's context (no inputTokens).
 	Rearview     RearviewLedger
-	ReplyNotify  func(threadID, messageID, overview string)
+	ReplyNotify  func(threadID, messageID, overview, completionID string)
 	SteerDrop    func(threadID string)
 	BroadcastRow func(ctx context.Context, rowID string) *jsonx.Object
 

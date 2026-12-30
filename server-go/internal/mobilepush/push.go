@@ -44,6 +44,8 @@ type Content struct {
 	Category string
 	// Mesh is the terminal's key across an hc mesh (nil: not a core pane).
 	Mesh *Mesh
+	// Only successful interactive chat replies carry a durable delivery key.
+	Completion *CompletionRoute
 }
 
 // PairingKey is mobilePairingKey: the first 16 hex digits of the trimmed
@@ -80,6 +82,8 @@ type Sender struct {
 	counter         int
 	lastUnsupported time.Time
 	digests         map[string]*digestState
+	completionWake  chan struct{}
+	cleanAt         time.Time
 }
 
 // digestState is one phone's summary window (DigestState).
@@ -145,7 +149,7 @@ func (s *Sender) Notify(ctx context.Context, c Content) (*jsonx.Object, error) {
 	if len(devs) == 0 {
 		return nil, nil
 	}
-	if cut(c.Body, bodyMax) == "" {
+	if c.Completion == nil && cut(c.Body, bodyMax) == "" {
 		return nil, nil
 	}
 	// "(no output)" says nothing: the clients hide such a reply, so no
@@ -170,6 +174,17 @@ func (s *Sender) Notify(ctx context.Context, c Content) (*jsonx.Object, error) {
 		r := route(p, c)
 		if r == "drop" {
 			continue
+		}
+		if c.Completion != nil && c.Kind == "reply" {
+			if d.provider == "umeng" {
+				if err := s.enqueueCompletion(ctx, db, d, c); err != nil {
+					log.Printf("[CompletionPush] enqueue: %v", err)
+				}
+				continue
+			}
+			if !c.Completion.Relay || c.Body == "" {
+				continue
+			}
 		}
 		if !urgent && p.Batch > 0 && s.hold(d.token, p.Batch, c, now) {
 			continue
