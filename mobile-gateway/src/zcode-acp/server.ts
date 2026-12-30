@@ -189,6 +189,8 @@ interface PendingPrompt {
     cancelSettleTimer?: NodeJS.Timeout;
     /** 回合结束后的后台任务确认/静默宽限计时。 */
     settleTimer?: NodeJS.Timeout;
+    /** 当前有效的后台任务确认批次；重排后旧批次的结果作废。 */
+    backgroundCheckId?: number;
     /** 等待后台续轮或原生压缩期间的轻量心跳定时器。 */
     heartbeatTimer?: NodeJS.Timeout;
     /** 进入后台等待的起始时间戳。 */
@@ -694,7 +696,8 @@ export class ZcodeAcpServer {
                 // 不把正常的长后台任务当成超时。用户仍可显式取消。
                 if (pending.awaitingBackground && !pending.turnRunning) {
                     const maxWait = this.#options.backgroundWaitTimeoutMs ?? 25 * 60_000;
-                    if (pending.backgroundSince !== undefined && Date.now() - pending.backgroundSince >= maxWait) {
+                    pending.backgroundSince ??= Date.now();
+                    if (Date.now() - pending.backgroundSince >= maxWait) {
                         // 后台任务等得太久仍未触发续轮：先交付已有结果，不拖死会话。
                         this.#finishPrompt(sessionId, pending);
                         return;
@@ -1214,7 +1217,8 @@ export class ZcodeAcpServer {
             pending.streamedText = '';
             pending.turnTextStarted = false;
             pending.awaitingBackground = true;
-            this.#scheduleBackgroundCheck(sessionId, pending, found.session.zcodeId);
+            pending.backgroundSince ??= Date.now();
+            this.#scheduleBackgroundCheck(sessionId, pending);
             return;
         }
         if (event.type === 'turn.failed') {
@@ -1274,37 +1278,46 @@ export class ZcodeAcpServer {
      * `turn.completed` 之后确认是否还有后台任务在跑。
      *
      * 有后台任务（或已有续轮开始）就保持 ACP prompt 打开；没有则等一个短静默窗后
-     * 兑现 end_turn。异步查询期间若又收到事件（`activity` 变化），放弃本次判断，
-     * 由后续回合的完成事件重新走一遍。
+     * 兑现 end_turn。检查期间又收到事件（标题/状态更新、续轮等）时不能丢掉收尾
+     * 路径：按最新活动重新确认，静默窗被事件打断时也重排一次检查。
      */
-    #scheduleBackgroundCheck(sessionId: string, pending: PendingPrompt, zcodeId: string): void {
+    #scheduleBackgroundCheck(sessionId: string, pending: PendingPrompt): void {
         this.#clearSettleTimer(pending);
         const server = this.#appServer;
-        if (server === null) return;
-        const activity = pending.activity;
-        void this.#checkCompletedPrompt(sessionId, pending, server, zcodeId, activity);
+        const session = this.#sessions.get(sessionId);
+        if (server === null || session === undefined) return;
+        const checkId = (pending.backgroundCheckId ?? 0) + 1;
+        pending.backgroundCheckId = checkId;
+        void this.#checkCompletedPrompt(sessionId, pending, server, session.zcodeId, checkId);
     }
 
-    async #checkCompletedPrompt(sessionId: string, pending: PendingPrompt, server: ZcodeAppServer, zcodeId: string, activity: number): Promise<void> {
-        if (!this.#isCurrentPrompt(sessionId, pending)) return;
-        if (pending.turnRunning || pending.activity !== activity) return;
-        const busy = await this.#hasBackgroundWork(server, zcodeId);
-        if (!this.#isCurrentPrompt(sessionId, pending)) return;
-        if (pending.turnRunning || pending.activity !== activity) return;
-        if (busy) {
-            // 后台任务仍在跑：保持 prompt 打开，等它们的工具事件与续轮（心跳定时器持续保活 Alma 看门狗）。
-            pending.awaitingBackground = true;
-            pending.backgroundSince ??= Date.now();
+    async #checkCompletedPrompt(sessionId: string, pending: PendingPrompt, server: ZcodeAppServer, zcodeId: string, checkId: number): Promise<void> {
+        const current = (): boolean => this.#isCurrentPrompt(sessionId, pending) && pending.backgroundCheckId === checkId;
+        while (current() && !pending.turnRunning) {
+            const activity = pending.activity;
+            const busy = await this.#hasBackgroundWork(server, zcodeId);
+            if (!current() || pending.turnRunning) return;
+            if (pending.activity !== activity) continue;
+            if (busy) {
+                // 后台任务仍在跑：保持 prompt 打开，等它们的工具事件与续轮（心跳定时器持续保活 Alma 看门狗）。
+                pending.awaitingBackground = true;
+                pending.backgroundSince ??= Date.now();
+                return;
+            }
+            const settleActivity = pending.activity;
+            pending.settleTimer = setTimeout(() => {
+                pending.settleTimer = undefined;
+                if (!current() || pending.turnRunning) return;
+                if (pending.activity !== settleActivity) {
+                    if (pending.awaitingBackground) this.#scheduleBackgroundCheck(sessionId, pending);
+                    return;
+                }
+                pending.awaitingBackground = false;
+                this.#finishPrompt(sessionId, pending);
+            }, this.#options.backgroundSettleMs ?? 200);
+            pending.settleTimer.unref?.();
             return;
         }
-        pending.settleTimer = setTimeout(() => {
-            pending.settleTimer = undefined;
-            if (!this.#isCurrentPrompt(sessionId, pending)) return;
-            if (pending.turnRunning || pending.activity !== activity) return;
-            pending.awaitingBackground = false;
-            this.#finishPrompt(sessionId, pending);
-        }, this.#options.backgroundSettleMs ?? 200);
-        pending.settleTimer.unref?.();
     }
 
     #isCurrentPrompt(sessionId: string, pending: PendingPrompt): boolean {

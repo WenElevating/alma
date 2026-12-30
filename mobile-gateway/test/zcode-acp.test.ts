@@ -1291,3 +1291,99 @@ test('ACP keeps a long turn alive while ZCode events keep arriving (idle timeout
     host.push('session/event', { seq: ++seq, sessionId: 'new-1', turnId: 't1', type: 'turn.completed', payload: { response: 'done' } });
     assert.deepEqual(await active, { stopReason: 'end_turn' });
 });
+
+test('ACP still finishes the prompt when session.updated arrives during the completion check', async t => {
+    const { host, client } = bridge(t);
+    await client.request('session/new', {});
+    // 扣住完成检查的 session/read 应答，模拟同一时刻 ZCode 又推来标题/状态更新。
+    delete host.defaultResponses['session/read'];
+    host.responder = frame => (frame.method === 'session/read' ? undefined : undefined);
+    const read = host.waitFor(frame => frame.method === 'session/read');
+    const active = client.request('session/prompt', prompt);
+    await host.waitFor(frame => frame.method === 'session/send');
+    host.push('session/event', { seq: 1, sessionId: 'new-1', turnId: 't1', type: 'turn.started', payload: {} });
+    host.push('session/event', {
+        seq: 2,
+        sessionId: 'new-1',
+        turnId: 't1',
+        type: 'model.streaming',
+        payload: { kind: 'text_delta', delta: '完成了' },
+    });
+    host.push('session/event', {
+        seq: 3,
+        sessionId: 'new-1',
+        turnId: 't1',
+        type: 'turn.completed',
+        payload: { response: '完成了', resultType: 'success' },
+    });
+    const pendingRead = await read;
+    host.push('session/event', {
+        seq: 4,
+        sessionId: 'new-1',
+        type: 'session.updated',
+        payload: { title: '新标题' },
+    });
+    host.respond(String(pendingRead.id), { projection: { backgroundJobs: [] } });
+    const outcome = await Promise.race([active, new Promise(resolve => setTimeout(() => resolve('hung'), 600))]);
+    assert.deepEqual(outcome, { stopReason: 'end_turn' });
+});
+
+test('ACP still finishes the prompt when session.updated lands in the post-turn settle window', async t => {
+    const host = new FakeZcodeHost();
+    host.defaultResponses['session/send'] = {};
+    const client = new AcpTestClient();
+    const server = new ZcodeAcpServer({
+        zcodeEntry: 'fake.cjs',
+        cwd: '/tmp/demo',
+        input: client.input,
+        output: client.output,
+        spawnImpl: fakeSpawnFactory(host) as never,
+        log: () => {},
+        requestTimeoutMs: 80,
+        promptTimeoutMs: 300,
+        backgroundSettleMs: 120,
+        backgroundCheckTimeoutMs: 40,
+    });
+    server.start();
+    t.after(() => server.close());
+    await client.request('session/new', {});
+    const active = client.request('session/prompt', prompt);
+    await host.waitFor(frame => frame.method === 'session/send');
+    host.push('session/event', { seq: 1, sessionId: 'new-1', turnId: 't1', type: 'turn.started', payload: {} });
+    host.push('session/event', { seq: 2, sessionId: 'new-1', turnId: 't1', type: 'turn.completed', payload: { response: '完成了' } });
+    await host.waitFor(frame => frame.method === 'session/read');
+    await new Promise(resolve => setTimeout(resolve, 25));
+    host.push('session/event', { seq: 3, sessionId: 'new-1', type: 'session.updated', payload: { title: '新标题' } });
+    const outcome = await Promise.race([active, new Promise(resolve => setTimeout(() => resolve('hung'), 800))]);
+    assert.deepEqual(outcome, { stopReason: 'end_turn' });
+});
+
+test('ACP eventually delivers the finished reply even if a background job never settles', async t => {
+    const host = new FakeZcodeHost();
+    host.defaultResponses['session/send'] = {};
+    host.defaultResponses['session/read'] = { projection: { backgroundJobs: [{ taskId: 'task-1', status: 'running' }] } };
+    const client = new AcpTestClient();
+    const server = new ZcodeAcpServer({
+        zcodeEntry: 'fake.cjs',
+        cwd: '/tmp/demo',
+        input: client.input,
+        output: client.output,
+        spawnImpl: fakeSpawnFactory(host) as never,
+        log: () => {},
+        requestTimeoutMs: 80,
+        promptTimeoutMs: 40,
+        backgroundWaitTimeoutMs: 90,
+        backgroundSettleMs: 5,
+        backgroundCheckTimeoutMs: 40,
+    });
+    server.start();
+    t.after(() => server.close());
+    await client.request('session/new', {});
+    const active = client.request('session/prompt', prompt);
+    await host.waitFor(frame => frame.method === 'session/send');
+    host.push('session/event', { seq: 1, sessionId: 'new-1', turnId: 't1', type: 'turn.started', payload: {} });
+    host.push('session/event', { seq: 2, sessionId: 'new-1', turnId: 't1', type: 'model.streaming', payload: { kind: 'text_delta', delta: '已交付' } });
+    host.push('session/event', { seq: 3, sessionId: 'new-1', turnId: 't1', type: 'turn.completed', payload: { response: '已交付' } });
+    const outcome = await Promise.race([active, new Promise(resolve => setTimeout(() => resolve('hung'), 700))]);
+    assert.deepEqual(outcome, { stopReason: 'end_turn' });
+});
