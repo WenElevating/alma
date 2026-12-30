@@ -71,6 +71,60 @@ describe('runZcodeNativeCompact', () => {
         expect(out.attempted).toBe(false);
         expect(out.ok).toBe(false);
     });
+
+    it('never starts a temp bridge to steal a session already accepted by a live bridge (even on timeout/failure)', async () => {
+        let tempCalled = false;
+        const out = await runZcodeNativeCompact(
+            { threadId: 't1', zcodeSessionId: 'sess_z', cwd: '/tmp/ws' },
+            {
+                goExt: async () => {
+                    throw new Error('context deadline exceeded');
+                },
+                tempCompact: async () => {
+                    tempCalled = true;
+                    return { attempted: true, ok: true };
+                },
+            }
+        );
+        expect(out.ok).toBe(false);
+        expect(out.attempted).toBe(true);
+        expect(tempCalled).toBe(false);
+    });
+
+    it('unwraps Go ServeNode {found, result} envelope and passes sessionId when provided', async () => {
+        const seen: Record<string, unknown>[] = [];
+        const out = await runZcodeNativeCompact(
+            { threadId: 't1', zcodeSessionId: 'sess_abc' },
+            {
+                goExt: async (_tid, _m, params) => {
+                    seen.push(params);
+                    return { found: true, result: { ok: true, state: 'compacted', preTokens: 200_000, postTokens: 25_000 } };
+                },
+            }
+        );
+        expect(out.ok).toBe(true);
+        expect(out.postTokens).toBe(25_000);
+        expect(seen[0]?.sessionId).toBe('sess_abc');
+    });
+
+    it('falls back to temp bridge when live bridges report found:false (no session held)', async () => {
+        let tempEnv: Record<string, string> | undefined;
+        const out = await runZcodeNativeCompact(
+            { threadId: 't1', zcodeSessionId: 'sess_z', cwd: '/tmp/ws' },
+            {
+                goExt: async () => ({ found: false }),
+                nodeExt: async () => undefined,
+                resolveZcodeEntry: () => __filename,
+                env: { ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: '/tmp/cfg.json' },
+                tempCompact: async opts => {
+                    tempEnv = opts.env;
+                    return { attempted: true, ok: true, state: 'compacted', preTokens: 100, postTokens: 50 };
+                },
+            }
+        );
+        expect(out.ok).toBe(true);
+        expect(tempEnv?.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE).toBe('/tmp/cfg.json');
+    });
 });
 
 function assert(cond: boolean): void {

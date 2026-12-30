@@ -69,8 +69,14 @@ func (h *Host) ServeNode(w http.ResponseWriter, r *http.Request) {
 		if b, ok := rawIn["params"]; ok {
 			_ = json.Unmarshal(b, &params)
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-		res, found := h.mgr.LiveExtMethod(ctx, in.ThreadID, method, params)
+			// Native compaction runs an LLM summarization inside ZCode (often 1–3 minutes);
+			// other side-queried extensions stay on the short 15s bound.
+			timeout := 15 * time.Second
+			if method == "_alma/zcode/compact" {
+				timeout = 10 * time.Minute
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), timeout)
+			res, found := h.mgr.LiveExtMethod(ctx, in.ThreadID, method, params)
 		cancel()
 		if !found {
 			httpx.JSON(w, r, http.StatusOK, map[string]any{"found": false})

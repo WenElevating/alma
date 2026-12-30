@@ -1177,8 +1177,12 @@ class ACPSessionManager {
     /** Send an ACP extension method on a live Node-owned ACP connection; undefined when this session is not Node-owned. */
     async liveNodeExtMethod(sessionKey: string, method: string, params: Record<string, unknown>): Promise<unknown | undefined> {
         const session = this.sessions.get(sessionKey);
-        const conn = (session?.provider as { languageModel?: () => { connection?: { extMethod?: (m: string, p: Record<string, unknown>) => Promise<unknown> } } } | undefined)
-            ?.languageModel?.().connection;
+        const provider = session?.provider as
+            | { languageModel?: () => { connection?: { extMethod?: (m: string, p: Record<string, unknown>) => Promise<unknown> } } }
+            | undefined;
+        const model = provider?.languageModel?.();
+        // ACPLanguageModel keeps the ClientSideConnection on the model instance (`connection`), not on the provider.
+        const conn = model?.connection ?? (session?.provider as unknown as { connection?: typeof model.connection })?.connection;
         if (!conn || typeof conn.extMethod !== 'function') return undefined;
         return conn.extMethod(method, params);
     }

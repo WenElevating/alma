@@ -18187,39 +18187,62 @@ Write it in the same language as the user's message (or the agent's reply if the
         const workspace = thread?.workspaceId ? databaseService.getAllWorkspaces().find(w => w.id === thread.workspaceId) : undefined;
         const cwd = binding?.cwd || workspace?.path || process.cwd();
         const providerEnv = databaseService.getProviderByIdFromDatabaseOnly('zcode-acp')?.acpEnv as Record<string, string> | undefined;
+        const zcodeSessionId = binding?.sessionId || '';
 
+        this.broadcastThreadSync('context_compaction_started', { threadId, messageCount: dbMessages.length });
         const outcome = await runZcodeNativeCompact(
-            { threadId, ...(binding?.sessionId ? { zcodeSessionId: binding.sessionId } : {}), cwd },
+            { threadId, ...(zcodeSessionId ? { zcodeSessionId } : {}), cwd },
             {
                 ...(goPost
                     ? {
                           goExt: async (tid, method, params) => {
-                              const r = (await goPost({ op: 'ext', threadId: tid, method, params: { ...params, sessionId: '' } })) as
+                              // Omit sessionId when unknown so Go LiveExtMethod fills in its live ACP sessionId.
+                              const wireParams = { ...params };
+                              if (!zcodeSessionId) delete wireParams.sessionId;
+                              return (await goPost({ op: 'ext', threadId: tid, method, params: wireParams })) as
                                   | { found?: boolean; result?: Record<string, unknown> }
                                   | undefined;
-                              return r && r.found && r.result && !('error' in r.result) ? r.result : undefined;
                           },
                       }
                     : {}),
                 nodeExt: async (method, params) => {
-                    const r = (await acpSessionManager.liveNodeExtMethod(sessionKey, method, { ...params, sessionId: '' })) as
-                        | Record<string, unknown>
-                        | undefined;
+                    const wireParams = { ...params };
+                    if (zcodeSessionId) wireParams.sessionId = zcodeSessionId;
+                    else delete wireParams.sessionId;
+                    const r = (await acpSessionManager.liveNodeExtMethod(sessionKey, method, wireParams)) as Record<string, unknown> | undefined;
                     return r && typeof r === 'object' ? r : undefined;
                 },
                 resolveZcodeEntry: () => resolveZcodeCliEntry({ ...process.env, ...providerEnv }),
+                ...(providerEnv ? { env: providerEnv } : {}),
             }
         );
 
-        if (!outcome.attempted) return { handled: false, status: 200, body: {} };
+        if (!outcome.attempted) {
+            this.broadcastThreadSync('context_compacted', {
+                threadId,
+                originalTokens: 0,
+                compactedTokens: 0,
+                compactedMessageCount: 0,
+                success: false,
+            });
+            return { handled: false, status: 200, body: {} };
+        }
         if (!outcome.ok || outcome.state === 'skipped') {
+            const before = outcome.preTokens ?? 0;
+            const after = outcome.postTokens ?? before;
+            this.broadcastThreadSync('context_compacted', {
+                threadId,
+                originalTokens: before,
+                compactedTokens: after,
+                compactedMessageCount: 0,
+                success: false,
+            });
             if (outcome.state === 'skipped') {
-                this.broadcastThreadSync('context_compacted', {
+                this.broadcastThreadSync('context_usage_update', {
                     threadId,
-                    originalTokens: 0,
-                    compactedTokens: 0,
-                    compactedMessageCount: 0,
-                    success: false,
+                    usagePercent: contextWindow > 0 ? Math.round((after / contextWindow) * 1000) / 10 : 0,
+                    totalTokens: after,
+                    contextWindow,
                 });
                 return {
                     handled: true,
@@ -18234,12 +18257,22 @@ Write it in the same language as the user's message (or the agent's reply if the
                     body: { success: false, compactedCount: 0, savedTokens: 0, code: 'busy', error: 'Session is busy' },
                 };
             }
-            return { handled: false, status: 200, body: {} };
+            // ZCode 原生压缩已经开始并失败了：不静默回退到 7 分钟的 Alma LLM 摘要器（同一会话可能仍在压缩中）。
+            return {
+                handled: true,
+                status: 200,
+                body: {
+                    success: false,
+                    compactedCount: 0,
+                    savedTokens: 0,
+                    code: outcome.code || 'native_compact_failed',
+                    error: outcome.message || 'ZCode native compaction failed',
+                },
+            };
         }
 
         const beforeTokens = outcome.preTokens ?? contextWindow;
         const afterTokens = outcome.postTokens ?? beforeTokens;
-        this.broadcastThreadSync('context_compaction_started', { threadId, messageCount: dbMessages.length });
 
         // Non-LLM indicator: no compactionSummary => summaryMessageOf() returns null, never enters any prompt.
         // compactionNative:true => excluded from getLatestCompactionIndicatorId so the live ZCode session is reused.
@@ -18368,6 +18401,15 @@ Write it in the same language as the user's message (or the agent's reply if the
             const modelCapabilities = await resolveModelCapabilities(conversationParsed.providerId, conversationParsed.modelId, { forApiResponse: false, threadId: thread.id });
             const contextWindow = effectiveContextWindow(contextLimitKey(conversationParsed.providerId, conversationParsed.modelId), modelCapabilities.contextWindow);
 
+            // ZCode 会话优先走原生 `session/compact`（直接压缩底层 ZCode 会话，不换 sessionId，也不需要 Alma 摘要模型）。
+            // 必须在创建 summaryAiModel 之前尝试：acpSummaryModel 会初始化/切换 ACP 模型，白白消耗资源。
+            if (conversationParsed.providerId === 'zcode-acp' || parseModelString(thread.model || '')?.providerId === 'zcode-acp') {
+                const native = await this.tryZcodeNativeCompact(threadId, contextWindow, dbMessages);
+                if (native.handled) {
+                    return res.status(native.status).json(native.body);
+                }
+            }
+
             // Get workspace path from thread
             const workspace = thread.workspaceId ? databaseService.getAllWorkspaces().find(w => w.id === thread.workspaceId) : undefined;
             const workspacePath = workspace?.path;
@@ -18395,14 +18437,6 @@ Write it in the same language as the user's message (or the agent's reply if the
                     success: false,
                     error: 'Failed to create AI model for summarization',
                 });
-            }
-
-            // ZCode 会话优先走原生 `session/compact`（直接压缩底层 ZCode 会话，不换 sessionId）。
-            if (conversationParsed.providerId === 'zcode-acp' || parseModelString(thread.model || '')?.providerId === 'zcode-acp') {
-                const native = await this.tryZcodeNativeCompact(threadId, contextWindow, dbMessages);
-                if (native.handled) {
-                    return res.status(native.status).json(native.body);
-                }
             }
 
             // Broadcast compaction start

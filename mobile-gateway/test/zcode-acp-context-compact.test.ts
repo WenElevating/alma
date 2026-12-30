@@ -64,6 +64,7 @@ class Client {
 function setup(t: test.TestContext, extra: Record<string, unknown> = {}) {
     const host = new FakeZcodeHost();
     host.defaultResponses['session/send'] = {};
+    host.defaultResponses['session/compact'] = { compact: { state: 'accepted' }, response: '', snapshot: {} };
     const client = new Client();
     const server = new ZcodeAcpServer({
         zcodeEntry: 'fake.cjs',
@@ -256,4 +257,99 @@ test('_alma/zcode/compact extension runs native session/compact and returns summ
     assert.equal(out.preTokens, 535_000);
     assert.equal(out.postTokens, 150_000);
     assert.equal(out.summary, '压缩后的完整摘要');
+});
+
+test('_alma/zcode/compact skipped race: timeline+turn.completed arrive BEFORE session/compact RPC reply', async t => {
+    const { host, client } = setup(t, { promptTimeoutMs: 5000, heartbeatIntervalMs: 20 });
+    await client.request('session/new', {});
+    // 模拟真实 ZCode：skipped 压缩在 session/compact RPC 响应返回前就把
+    // turn.started -> session.updated(skipped) -> turn.completed 全部推完（实测 16ms）。
+    host.responder = frame => {
+        if (frame.method === 'session/compact') {
+            const frameId = frame.id!;
+            queueMicrotask(() => {
+                host.push('session/event', { seq: 10, sessionId: 'new-1', turnId: 'tc_skip', type: 'turn.started', payload: {} });
+                host.push('session/event', compactEvent(11, 'skipped', { preCompactTokenCount: 25_452 }));
+                host.push('session/event', {
+                    seq: 12,
+                    sessionId: 'new-1',
+                    turnId: 'tc_skip',
+                    type: 'turn.completed',
+                    payload: { response: 'Context is up to date; no compression needed', resultType: 'success' },
+                });
+                host.respond(frameId, { compact: { state: 'accepted' }, response: '', snapshot: {} });
+            });
+            return undefined; // 手动应答
+        }
+        if (frame.method === 'session/read') {
+            return { runtime: { contextUsage: { used: 25_452, size: 500_000 } }, projection: { backgroundJobs: [] } };
+        }
+        return undefined;
+    };
+
+    const out = (await client.request('_alma/zcode/compact', { sessionId: 'new-1' })) as Record<string, unknown>;
+    assert.equal(out.ok, true, `expected ok:true, got ${JSON.stringify(out)}`);
+    assert.equal(out.state, 'skipped');
+    assert.equal(out.postTokens, 25_452);
+    // 外部扩展压缩由 Alma HTTP 手动压缩接口统一广播，桥不向 ACP 流写 Compacting... 正文状态。
+    assert.ok(!client.texts().some(s => s.startsWith('Compacting')), `unexpected Compacting chunks: ${JSON.stringify(client.texts())}`);
+});
+
+test('_alma/zcode/compact waits for an already_running compaction instead of reading stale usage immediately', async t => {
+    const { host, client } = setup(t, { promptTimeoutMs: 5000 });
+    await client.request('session/new', {});
+    host.defaultResponses['session/compact'] = { compact: { state: 'already_running' }, response: '', snapshot: {} };
+    const p = client.request('_alma/zcode/compact', { sessionId: 'new-1' }) as Promise<Record<string, unknown>>;
+    await host.waitFor(f => f.method === 'session/compact');
+    await new Promise(resolve => setTimeout(resolve, 80));
+    host.push('session/event', compactEvent(20, 'completed', { preCompactTokenCount: 480_000, postCompactTokenCount: 120_000 }));
+
+    const out = await p;
+    assert.equal(out.ok, true);
+    assert.equal(out.state, 'compacted');
+    assert.equal(out.alreadyRunning, true);
+    assert.equal(out.postTokens, 120_000);
+});
+
+test('concurrent _alma/zcode/compact calls on the same session are deduplicated to one ZCode session/compact', async t => {
+    const { host, client } = setup(t, { promptTimeoutMs: 5000 });
+    await client.request('session/new', {});
+    host.responder = frame => {
+        if (frame.method === 'session/compact') {
+            setTimeout(() => {
+                host.push('session/event', compactEvent(30, 'completed', { preCompactTokenCount: 400_000, postCompactTokenCount: 100_000 }));
+            }, 30);
+            return { compact: { state: 'accepted' }, response: '', snapshot: {} };
+        }
+        return undefined;
+    };
+    const [a, b] = await Promise.all([
+        client.request('_alma/zcode/compact', { sessionId: 'new-1' }) as Promise<Record<string, unknown>>,
+        client.request('_alma/zcode/compact', { sessionId: 'new-1' }) as Promise<Record<string, unknown>>,
+    ]);
+    assert.equal(a.ok, true);
+    assert.equal(b.ok, true);
+    assert.equal(host.received.filter(f => f.method === 'session/compact').length, 1);
+});
+
+test('ACP /compact prompt that ZCode skips still closes Compacting... with Compacting completed. and end_turn', async t => {
+    const { host, client } = setup(t, { promptTimeoutMs: 5000 });
+    await client.request('session/new', {});
+    const p = client.request('session/prompt', { sessionId: 'new-1', prompt: [{ type: 'text', text: '/compact' }] });
+    await host.waitFor(f => f.method === 'session/compact');
+
+    host.push('session/event', { seq: 40, sessionId: 'new-1', turnId: 'tc2', type: 'turn.started', payload: {} });
+    host.push('session/event', compactEvent(41, 'skipped', { preCompactTokenCount: 25_452 }));
+    host.push('session/event', {
+        seq: 42,
+        sessionId: 'new-1',
+        turnId: 'tc2',
+        type: 'turn.completed',
+        payload: { response: 'Context is up to date; no compression needed', resultType: 'success' },
+    });
+
+    const res = (await p) as { stopReason: string };
+    assert.equal(res.stopReason, 'end_turn');
+    const lines = client.texts().filter(s => s.startsWith('Compacting'));
+    assert.deepEqual(lines, ['Compacting...', 'Compacting completed.']);
 });

@@ -196,8 +196,10 @@ interface PendingPrompt {
     lastUsage?: ZcodeContextUsage;
     /** 本轮是否为 `/compact` 原生压缩（结束不自动续接后续后台任务）。 */
     compactRun?: boolean;
-    /** 压缩期间是否已经发过 Compacting...（避免重复触发 UI 动画）。 */
-    compactStarted?: boolean;
+    /** 当前是否有一组尚未配对的 `Compacting...` UI 状态需要收尾。 */
+    compactActive?: boolean;
+    /** 本次压缩被 ZCode 判定无需压缩（skipped，如 "Context is up to date"）。 */
+    compactSkipped?: boolean;
     /** 压缩前上下文 token 数（用于计算压缩节省量）。 */
     compactPreTokens?: number;
     /** 压缩完成后的 token 数（压缩时间线给出时记录）。 */
@@ -215,11 +217,16 @@ interface PendingPrompt {
     reject: (error: Error) => void;
 }
 
+type ExternalCompactOutcome = { state: 'compacted' | 'skipped' | 'failed'; message: string; postTokens?: number };
+
 interface ExternalCompactWaiter {
     heartbeatTimer?: NodeJS.Timeout;
-    resolve(value: { state: 'compacted' | 'skipped' | 'failed'; message: string }): void;
+    /** 尚未兑现时暂存 resolve；同步完成的 skipped 压缩可能在 RPC 响应返回前就推完终态事件。 */
+    resolve?: (value: ExternalCompactOutcome) => void;
+    done?: ExternalCompactOutcome;
     timer?: NodeJS.Timeout;
     preTokens?: number;
+    postTokens?: number;
 }
 
 /** ACP PromptResponse.usage（zUsage: inputTokens/outputTokens/totalTokens/cachedReadTokens?）。 */
@@ -373,7 +380,14 @@ export class ZcodeAcpServer {
         const server = this.#appServer;
         const session = this.#sessions.get(sessionId);
         const pending = this.#pendingPrompts.get(sessionId);
-        if (!server || !session || !pending || pending.cancelling) return;
+        const external = this.#externalCompact.get(sessionId);
+        if (!pending) {
+            if (!server || !session || !external) return;
+            this.#settleExternalCompact(sessionId, external, { state: 'failed', message: 'Cancelled' });
+            await server.request('session/stop', { sessionId: session.zcodeId }).catch(() => {});
+            return;
+        }
+        if (!server || !session || pending.cancelling) return;
         pending.cancelling = true;
         this.#clearSettleTimer(pending);
         this.#armCancelSettle(sessionId, pending);
@@ -554,6 +568,8 @@ export class ZcodeAcpServer {
 
     /** 外部触发的原生压缩等待器（key 为 ACP sessionId）。 */
     readonly #externalCompact = new Map<string, ExternalCompactWaiter>();
+    /** 正在进行的 `_alma/zcode/compact` 请求去重（key 为 ACP sessionId）。 */
+    readonly #compactSessionInflight = new Map<string, Promise<Record<string, unknown>>>();
     /** 每个 ACP 会话当前是否处于 ZCode 自身的压缩过程中。 */
     readonly #autoCompacting = new Set<string>();
 
@@ -715,23 +731,40 @@ export class ZcodeAcpServer {
                 awaitingBackground: false,
                 activity: 0,
                 compactRun: true,
-                compactStarted: true,
+                compactActive: true,
                 stop: () => void this.#appServer?.request('session/stop', { sessionId: session.zcodeId }).catch(() => {}),
             };
             this.#pendingPrompts.set(sessionId, pending);
             this.#notifyUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Compacting...' } });
             this.#armPromptTimeout(sessionId, pending);
             this.#armHeartbeat(sessionId, pending);
-            void this.#callSessionCompact(session.zcodeId, instructions).catch(error => {
+            void this.#callSessionCompact(sessionId, instructions).catch(error => {
                 if (this.#pendingPrompts.get(sessionId) !== pending) return;
+                if (pending.compactSkipped) {
+                    if (pending.compactActive) {
+                        pending.compactActive = false;
+                        this.#notifyUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Compacting completed.' } });
+                    }
+                    this.#resolvePrompt(sessionId, { stopReason: 'end_turn' });
+                    return;
+                }
+                if (pending.compactActive) {
+                    pending.compactActive = false;
+                    this.#notifyUpdate(sessionId, {
+                        sessionUpdate: 'agent_message_chunk',
+                        content: { type: 'text', text: 'Compacting failed: compact request rejected' },
+                    });
+                }
                 this.#rejectPrompt(sessionId, error instanceof Error ? error : new Error('session/compact failed'), false);
             });
         });
     }
 
-    async #callSessionCompact(zcodeId: string, instructions?: string): Promise<unknown> {
+    /** 发起 ZCode `session/compact`；若会话已删除（如超时拒绝）则按 zcodeId 直接调用。 */
+    async #callSessionCompact(zcodeId: string, instructions?: string): Promise<Record<string, unknown>> {
         const server = this.#appServer ?? (await this.#ensureAppServer(this.#options.cwd));
-        return server.request('session/compact', { sessionId: zcodeId, ...(instructions ? { instructions } : {}) });
+        const id = this.#sessions.get(zcodeId)?.zcodeId ?? zcodeId;
+        return obj(await server.request('session/compact', { sessionId: id, ...(instructions ? { instructions } : {}) }));
     }
 
     /**
@@ -740,7 +773,20 @@ export class ZcodeAcpServer {
      */
     async #compactSession(params: Record<string, unknown>): Promise<Record<string, unknown>> {
         const sessionId = str(params.sessionId);
+        const existingRun = this.#compactSessionInflight.get(sessionId);
+        if (existingRun) return existingRun;
+        const run = this.#runCompactSession(params).finally(() => {
+            if (this.#compactSessionInflight.get(sessionId) === run) this.#compactSessionInflight.delete(sessionId);
+        });
+        this.#compactSessionInflight.set(sessionId, run);
+        return run;
+    }
+
+    async #runCompactSession(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+        const requestedId = str(params.sessionId);
         const instructions = str(params.instructions);
+        const sessionId = requestedId || (this.#sessions.size === 1 ? [...this.#sessions.keys()][0] : '');
+        if (!sessionId) return { ok: false, code: 'session_not_found' };
         let session = this.#sessions.get(sessionId);
         if (!session) {
             await this.#loadSession({ sessionId, cwd: this.#options.cwd });
@@ -748,11 +794,17 @@ export class ZcodeAcpServer {
         }
         if (!session) return { ok: false, code: 'session_not_found' };
         const active = this.#pendingPrompts.get(sessionId);
-        if (active && (active.turnRunning || active.compactRun)) return { ok: false, code: 'busy' };
+        if (active) {
+            if (active.turnRunning || active.compactRun) return { ok: false, code: 'busy' };
+            this.#finishPrompt(sessionId, active);
+        }
+        // 先注册等待器再发 RPC：skipped（如 "Context is up to date"）可在 20ms 内推完 skipped 与 turn.completed，
+        // 都早于 session/compact 响应返回。事件若在注册前已到达会暂存在 token.done，await 时立刻兑现。
+        const waiter = this.#registerExternalCompactWaiter(sessionId);
         const before = await this.#readContextUsage(session);
-        const existing = this.#pendingPrompts.get(sessionId);
-        if (existing) this.#finishPrompt(sessionId, existing);
+        if (before && waiter.preTokens === undefined) waiter.preTokens = before.used;
         const server = this.#appServer ?? (await this.#ensureAppServer(session.cwd));
+        let alreadyRunning = false;
         try {
             const accepted = obj(
                 await server.request('session/compact', {
@@ -760,54 +812,73 @@ export class ZcodeAcpServer {
                     ...(instructions ? { instructions } : {}),
                 })
             );
-            const state = str(obj(accepted.compact).state);
-            if (state !== 'already_running') {
-                const outcome = await this.#waitExternalCompact(sessionId, before);
-                if (outcome.state === 'failed') return outcome;
-                if (outcome.state === 'skipped') return { ok: true, state: 'skipped', message: outcome.message };
-            }
-            const after = await this.#readContextUsage(session);
-            const extracted = await this.#readLatestCompactSummary(session);
-            return {
-                ok: true,
-                state: 'compacted',
-                ...(before ? { preTokens: before.used } : {}),
-                ...(after ? { postTokens: after.used } : extracted?.postTokens !== undefined ? { postTokens: extracted.postTokens } : {}),
-                ...(extracted ? { summary: extracted.summary } : {}),
-            };
+            alreadyRunning = str(obj(accepted.compact).state) === 'already_running';
         } catch (error) {
+            this.#settleExternalCompact(sessionId, waiter, undefined);
             const message = error instanceof Error ? error.message : String(error);
             if (/method not found|-32601/iu.test(message)) return { ok: false, code: 'unsupported', error: message };
+            if (/already running|while a prompt is running|session busy/iu.test(message)) return { ok: false, code: 'busy', message };
             return { ok: false, code: 'failed', error: message };
         }
+        const outcome = await this.#awaitExternalCompact(sessionId, waiter);
+        if (outcome.state === 'failed') return { ok: false, code: 'failed', error: outcome.message };
+        if (outcome.state === 'skipped') {
+            const current = await this.#readContextUsage(session);
+            return { ok: true, state: 'skipped', message: outcome.message, ...(current ? { postTokens: current.used } : {}) };
+        }
+        const after = await this.#readContextUsage(session);
+        const extracted = await this.#readLatestCompactSummary(session);
+        // 本次压缩已推进压缩边界后，session/messages 里的摘要就是本次结果；若用户在等 already_running 时
+        // 桥刚挂上（边界晚于 before），token 优先取 session/read 的实时占用，再用时间线值兜底。
+        const postTokens = after?.used ?? outcome.postTokens ?? extracted?.postTokens ?? waiter.postTokens;
+        this.#notifyUpdate(sessionId, toUsageUpdate(after ?? { used: postTokens ?? 0 }, contextWindowOfSettings(session.settings)));
+        return {
+            ok: true,
+            state: 'compacted',
+            alreadyRunning,
+            ...(before ? { preTokens: before.used } : {}),
+            ...(postTokens !== undefined ? { postTokens } : {}),
+            ...(extracted ? { summary: extracted.summary } : {}),
+        };
     }
 
-    /** 外部触发的 `session/compact`：等对应压缩回合结束。 */
-    async #waitExternalCompact(
-        sessionId: string,
-        before: ZcodeContextUsage | undefined
-    ): Promise<{ state: 'compacted' | 'skipped' | 'failed'; message: string }> {
+    /** 注册外部压缩等待器并启动心跳与超时计时；终态事件通过 #settleExternalCompact 兑现。 */
+    #registerExternalCompactWaiter(sessionId: string): ExternalCompactWaiter {
+        const token: ExternalCompactWaiter = {};
+        this.#externalCompact.set(sessionId, token);
         const timeoutMs = this.#options.promptTimeoutMs ?? 15 * 60_000;
-        return new Promise(resolve => {
-            const token: ExternalCompactWaiter = { resolve };
-            if (before) token.preTokens = before.used;
-            this.#externalCompact.set(sessionId, token);
-            const beatMs = Math.max(50, this.#options.heartbeatIntervalMs ?? 30_000);
-            const beat = () => {
-                if (this.#externalCompact.get(sessionId) !== token) return;
-                this.#notifyUpdate(sessionId, toHeartbeatUpdate());
-                token.heartbeatTimer = setTimeout(beat, beatMs);
-                token.heartbeatTimer.unref?.();
-            };
+        const beatMs = Math.max(50, this.#options.heartbeatIntervalMs ?? 30_000);
+        const beat = () => {
+            if (this.#externalCompact.get(sessionId) !== token) return;
+            this.#notifyUpdate(sessionId, toHeartbeatUpdate());
             token.heartbeatTimer = setTimeout(beat, beatMs);
             token.heartbeatTimer.unref?.();
-            token.timer = setTimeout(() => {
-                if (this.#externalCompact.get(sessionId) !== token) return;
-                this.#externalCompact.delete(sessionId);
-                if (token.heartbeatTimer) clearTimeout(token.heartbeatTimer);
-                resolve({ state: 'failed', message: 'session/compact timed out' });
-            }, timeoutMs);
-            token.timer.unref?.();
+        };
+        token.heartbeatTimer = setTimeout(beat, beatMs);
+        token.heartbeatTimer.unref?.();
+        token.timer = setTimeout(() => {
+            this.#settleExternalCompact(sessionId, token, { state: 'failed', message: 'session/compact timed out' });
+        }, timeoutMs);
+        token.timer.unref?.();
+        return token;
+    }
+
+    #settleExternalCompact(sessionId: string, token: ExternalCompactWaiter, outcome: ExternalCompactOutcome | undefined): void {
+        if (token.done && outcome !== undefined) return;
+        if (this.#externalCompact.get(sessionId) === token) this.#externalCompact.delete(sessionId);
+        if (token.timer) clearTimeout(token.timer);
+        if (token.heartbeatTimer) clearTimeout(token.heartbeatTimer);
+        if (outcome === undefined) return;
+        token.done = outcome;
+        const resolve = token.resolve;
+        token.resolve = undefined;
+        resolve?.(outcome);
+    }
+
+    async #awaitExternalCompact(sessionId: string, token: ExternalCompactWaiter): Promise<ExternalCompactOutcome> {
+        if (token.done) return token.done;
+        return new Promise(resolve => {
+            token.resolve = value => resolve(value);
         });
     }
 
@@ -1001,11 +1072,15 @@ export class ZcodeAcpServer {
             if (event.type === 'turn.failed' || event.type === 'turn.completed') {
                 const external = this.#externalCompact.get(sessionId);
                 if (external) {
-                    this.#externalCompact.delete(sessionId);
-                    if (external.timer) clearTimeout(external.timer);
-                    if (external.heartbeatTimer) clearTimeout(external.heartbeatTimer);
                     const message = assistantTextFromCompleted(event) || 'Compact ended';
-                    external.resolve(event.type === 'turn.failed' ? { state: 'failed', message } : { state: 'compacted', message });
+                    const failed =
+                        event.type === 'turn.failed' || str(obj(event.payload).resultType) === 'failed' || str(obj(event.payload).resultType) === 'error';
+                    const skipped = /no compression needed|up to date/iu.test(message);
+                    this.#settleExternalCompact(
+                        sessionId,
+                        external,
+                        failed ? { state: 'failed', message } : skipped ? { state: 'skipped', message } : { state: 'compacted', message }
+                    );
                 }
             }
             return;
@@ -1064,13 +1139,12 @@ export class ZcodeAcpServer {
         if (event.type === 'turn.completed') {
             const external = this.#externalCompact.get(sessionId);
             if (external) {
-                this.#externalCompact.delete(sessionId);
-                if (external.timer) clearTimeout(external.timer);
-                if (external.heartbeatTimer) clearTimeout(external.heartbeatTimer);
                 const text = assistantTextFromCompleted(event);
                 const failed = str(obj(event.payload).resultType) === 'failed' || str(obj(event.payload).resultType) === 'error';
                 const skipped = /no compression needed|up to date/iu.test(text);
-                external.resolve(
+                this.#settleExternalCompact(
+                    sessionId,
+                    external,
                     failed
                         ? { state: 'failed', message: text || 'Compact failed' }
                         : skipped
@@ -1079,10 +1153,23 @@ export class ZcodeAcpServer {
                 );
             }
             if (pending.compactRun) {
-                if (obj(event.payload).resultType !== 'cancelled') {
-                    this.#notifyUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Compacting completed.' } });
+                const resultType = str(obj(event.payload).resultType);
+                const text = assistantTextFromCompleted(event);
+                const skipped = pending.compactSkipped || /no compression needed|up to date/iu.test(text);
+                if (pending.compactActive) {
+                    pending.compactActive = false;
+                    // "Compacting completed." 会被 Alma 的 acpCompactionStatus 拦截用于关闭 byAgent 压缩动画，
+                    // 不会进入助手正文。skipped 也必须发它配对开头的 Compacting...，否则会话会一直停在压缩中。
+                    if (resultType !== 'cancelled') {
+                        this.#notifyUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Compacting completed.' } });
+                    }
                 }
-                this.#resolvePrompt(sessionId, { stopReason: obj(event.payload).resultType === 'cancelled' ? 'cancelled' : 'end_turn' });
+                if (skipped && resultType !== 'cancelled') {
+                    void this.#readContextUsage(found.session).then(u => {
+                        if (u) this.#notifyUpdate(sessionId, toUsageUpdate(u, contextWindowOfSettings(found.session.settings)));
+                    });
+                }
+                this.#resolvePrompt(sessionId, { stopReason: resultType === 'cancelled' ? 'cancelled' : 'end_turn' });
                 return;
             }
             if (obj(event.payload).resultType === 'failed') {
@@ -1114,8 +1201,10 @@ export class ZcodeAcpServer {
             return;
         }
         if (event.type === 'turn.failed') {
+            const external = this.#externalCompact.get(sessionId);
             const error = obj(obj(event.payload).error);
-            const reason = str(error.message) || 'ZCode turn failed';
+            const reason = str(error.message) || assistantTextFromCompleted(event) || 'ZCode turn failed';
+            if (external) this.#settleExternalCompact(sessionId, external, { state: 'failed', message: reason });
             this.#rejectPrompt(sessionId, new JsonRpcError(-32603, reason));
         }
     }
@@ -1214,7 +1303,12 @@ export class ZcodeAcpServer {
         this.#resolvePrompt(sessionId, { stopReason: 'end_turn', ...(pending.lastUsage ? { usage: toAcpUsage(pending.lastUsage) } : {}) });
     }
 
-    /** 处理 `session.updated`：压缩时间线转标准 Compacting 状态，普通模型状态发心跳保活。 */
+    /**
+     * 处理 `session.updated`：
+     * - ACP prompt（`/compact` 或普通回合内自动压缩）：发配对的 Compacting.../Compacting completed.，Alma 拦截并驱动 byAgent 动画，不进正文。
+     * - 外部扩展压缩 `_alma/zcode/compact`（无 pending prompt）：由 Node 的 HTTP 手动压缩接口统一发广播，这里只发无正文心跳保活看门狗，
+     *   避免压缩尚未真正完成时就用一条过早的 `Compacting completed.` 关掉动画或失败原因丢失。
+     */
     #onSessionUpdated(sessionId: string, _session: AcpSession, payload: Record<string, unknown>, pending: PendingPrompt | undefined): void {
         const signal = compactTimelineSignal(payload);
         if (signal) {
@@ -1225,8 +1319,8 @@ export class ZcodeAcpServer {
                 const preTokens = typeof payload.preCompactTokenCount === 'number' ? payload.preCompactTokenCount : undefined;
                 if (active) {
                     if (preTokens !== undefined && active.compactPreTokens === undefined) active.compactPreTokens = preTokens;
-                    if (!active.compactStarted) {
-                        active.compactStarted = true;
+                    if (!active.compactActive) {
+                        active.compactActive = true;
                         this.#notifyUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Compacting...' } });
                     }
                 }
@@ -1234,22 +1328,33 @@ export class ZcodeAcpServer {
             } else {
                 // 压缩过程中的重试/进度信号也发一次无正文心跳，保证 Alma 的空闲看门狗持续续期。
                 if (signal.kind === 'progress') this.#notifyUpdate(sessionId, toHeartbeatUpdate());
-                const wasAuto = this.#autoCompacting.has(sessionId);
-                if (signal.kind === 'completed' || signal.kind === 'skipped' || signal.kind === 'failed') this.#autoCompacting.delete(sessionId);
-                if (signal.kind === 'completed' && signal.postTokens !== undefined && active) {
-                    active.compactPostTokens = signal.postTokens;
+                const isTerminal = signal.kind === 'completed' || signal.kind === 'skipped' || signal.kind === 'failed';
+                if (isTerminal) this.#autoCompacting.delete(sessionId);
+                if (signal.kind === 'completed' && signal.postTokens !== undefined) {
+                    if (active) active.compactPostTokens = signal.postTokens;
+                    if (external) external.postTokens = signal.postTokens;
                 }
-                const text = compactSignalToStatusText(signal);
-                if (text !== null && (active || wasAuto || external)) {
-                    this.#notifyUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+                if (signal.kind === 'skipped' && active) active.compactSkipped = true;
+                if (active?.compactRun && (signal.kind === 'completed' || signal.kind === 'skipped')) {
+                    // `/compact` 的 turn.completed 还会带同一条 status，统一在 turn.completed 里收尾并补 usage。
+                } else if (active?.compactActive) {
+                    // skipped 也必须关闭配对过的 Compacting...（Alma 的 byAgent 动画），否则压缩图标一直转。
+                    const text = signal.kind === 'skipped' ? 'Compacting completed.' : compactSignalToStatusText(signal);
+                    if (text !== null) {
+                        active.compactActive = false;
+                        this.#notifyUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+                    }
                 }
-                if (external && (signal.kind === 'completed' || signal.kind === 'skipped' || signal.kind === 'failed')) {
-                    this.#externalCompact.delete(sessionId);
-                    if (external.timer) clearTimeout(external.timer);
-                    if (external.heartbeatTimer) clearTimeout(external.heartbeatTimer);
-                    external.resolve(
+                if (external && isTerminal) {
+                    this.#settleExternalCompact(
+                        sessionId,
+                        external,
                         signal.kind === 'completed'
-                            ? { state: 'compacted', message: 'Compacted' }
+                            ? {
+                                  state: 'compacted',
+                                  message: 'Compacted',
+                                  ...(signal.postTokens !== undefined ? { postTokens: signal.postTokens } : {}),
+                              }
                             : signal.kind === 'skipped'
                               ? { state: 'skipped', message: signal.reason ?? 'skipped' }
                               : { state: 'failed', message: signal.reason }
@@ -1258,7 +1363,7 @@ export class ZcodeAcpServer {
             }
             return;
         }
-        if (pending || this.#autoCompacting.has(sessionId)) {
+        if (pending || this.#autoCompacting.has(sessionId) || this.#externalCompact.has(sessionId)) {
             this.#notifyUpdate(sessionId, toHeartbeatUpdate());
         }
     }
@@ -1409,6 +1514,10 @@ export class ZcodeAcpServer {
             this.#sessions.delete(sessionId);
         }
         const pending = this.#pendingPrompts.get(sessionId);
+        const external = this.#externalCompact.get(sessionId);
+        if (external) {
+            this.#settleExternalCompact(sessionId, external, { state: 'failed', message: error.message });
+        }
         if (pending === undefined) return;
         clearTimeout(pending.timer);
         clearTimeout(pending.cancelSettleTimer);
@@ -1417,12 +1526,12 @@ export class ZcodeAcpServer {
         pending.cancelSettleTimer = undefined;
         this.#clearSettleTimer(pending);
         this.#pendingPrompts.delete(sessionId);
-        const external = this.#externalCompact.get(sessionId);
-        if (external) {
-            this.#externalCompact.delete(sessionId);
-            if (external.timer) clearTimeout(external.timer);
-            if (external.heartbeatTimer) clearTimeout(external.heartbeatTimer);
-            external.resolve({ state: 'failed', message: error.message });
+        if (pending.compactActive) {
+            pending.compactActive = false;
+            this.#notifyUpdate(sessionId, {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: `Compacting failed: ${error.message}` },
+            });
         }
         pending.reject(error);
     }

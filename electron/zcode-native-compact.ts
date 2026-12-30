@@ -62,15 +62,49 @@ export async function runZcodeCompactViaTempBridge(options: BridgeHostOptions): 
             resolve({ attempted: false, ok: false, code: 'spawn_failed', message: error instanceof Error ? error.message : String(error) });
             return;
         }
-        const finish = (outcome: ZcodeNativeCompactOutcome) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
+        let killedTree = false;
+        const killChildTree = () => {
+            if (killedTree || child.exitCode !== null) return;
+            killedTree = true;
+            // child.kill() 只杀桥进程，桥拉起的 ZCode app-server 会变成孤儿进程；Windows 上用 taskkill /T 清理整棵临时进程树。
+            if (process.platform === 'win32' && child.pid) {
+                try {
+                    const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+                    killer.on('error', () => {
+                        try {
+                            child.kill('SIGKILL');
+                        } catch {
+                            /* ignore */
+                        }
+                    });
+                    return;
+                } catch {
+                    /* fall through */
+                }
+            }
             try {
                 child.kill();
             } catch {
                 /* ignore */
             }
+        };
+        const closeGracefully = () => {
+            // 先关闭桥 stdin 触发桥自身 shutdown → server.close()（会主动杀掉它的 app-server 子进程），
+            // 再给 3s 兜底强杀进程树，确保临时 app-server 绝不残留。
+            try {
+                child.stdin?.end();
+            } catch {
+                /* ignore */
+            }
+            const grace = setTimeout(killChildTree, 3000);
+            grace.unref?.();
+            child.once('exit', () => clearTimeout(grace));
+        };
+        const finish = (outcome: ZcodeNativeCompactOutcome) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            closeGracefully();
             resolve(outcome);
         };
         const timer = setTimeout(() => {
@@ -143,9 +177,22 @@ export interface LiveExtCallers {
     nodeExt?: (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>;
     tempCompact?: (opts: BridgeHostOptions) => Promise<ZcodeNativeCompactOutcome>;
     resolveZcodeEntry?: () => string | undefined;
+    env?: Record<string, string>;
 }
 
-/** 依次尝试 Go 活跃桥、Node 活跃桥、临时只挂载桥，执行 ZCode 原生压缩。 */
+/** 桥不支持扩展方法（旧桥抛 -32601 / method not found）时返回 true；这类失败说明压缩根本没开始，可安全回退。 */
+function isMethodUnsupported(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return /method not found|-32601|unsupported/iu.test(msg);
+}
+
+/**
+ * 依次尝试 Node 常驻桥、Go 常驻桥、临时只挂载桥，执行 ZCode 原生压缩。
+ *
+ * 并发安全约束：一旦常驻桥已经受理了这次 RPC（不是「找不到会话/不支持该方法」），
+ * 即使它返回业务失败或超时，也绝不能退回去另起一个临时桥去 `session/load` 压同一个 ZCode session——
+ * 两个 app-server 进程并发写同一个 session 会造成 DB/rollout 损坏。
+ */
 export async function runZcodeNativeCompact(
     input: { threadId: string; zcodeSessionId?: string; cwd?: string; instructions?: string },
     callers: LiveExtCallers
@@ -176,39 +223,77 @@ export async function runZcodeNativeCompact(
                 message: typeof v.message === 'string' ? v.message : (code ?? 'busy'),
             };
         }
-        if (code === 'unsupported') {
-            return { attempted: true, ok: false, state: 'unsupported', code, message: String(v.error ?? 'unsupported') };
+        if (code === 'unsupported' || code === 'session_not_found') {
+            return { attempted: false, ok: false, code: code ?? 'session_not_found' };
         }
-        if (typeof v.error === 'string' && v.error !== '' && v.attempted === undefined) {
-            // LiveExtMethod returns {error: msg} when the ACP call threw (not a structured unsupported reply).
-            return undefined;
+        if (code === 'failed' || typeof v.error === 'string' || typeof v.message === 'string') {
+            return {
+                attempted: true,
+                ok: false,
+                state: 'failed',
+                ...(code ? { code } : {}),
+                message: String(v.error ?? v.message),
+            };
         }
         return undefined;
     };
 
-    if (callers.goExt) {
+    const tryLive = async (
+        label: 'node' | 'go',
+        fn: () => Promise<Record<string, unknown> | undefined>
+    ): Promise<{ outcome?: ZcodeNativeCompactOutcome; fallThrough: boolean }> => {
         try {
-            const res = await callers.goExt(input.threadId, '_alma/zcode/compact', params);
-            const mapped = unwrap(res);
-            if (mapped) return mapped;
-        } catch {
-            /* try next */
+            const raw = await fn();
+            // Go ServeNode 返回 {found: false} 表示 Go 侧没有持有该会话：可以安全尝试下一级。
+            if (raw && raw.found === false) return { fallThrough: true };
+            // Go ServeNode 返回 {found: true, result: ...}：拆出内部 result。
+            const payload = raw && raw.found === true && raw.result !== undefined ? raw.result : raw;
+            // 结构化 ok/failed 字段直接识别；Go LiveExtMethod 把 ACP RPC 异常包装成 {error: "..."}。
+            if (
+                payload &&
+                typeof payload === 'object' &&
+                'error' in payload &&
+                typeof (payload as Record<string, unknown>).error === 'string' &&
+                !('code' in payload) &&
+                !('ok' in payload)
+            ) {
+                throw new Error(String((payload as Record<string, unknown>).error));
+            }
+            const mapped = unwrap(payload);
+            if (mapped && mapped.attempted) return { outcome: mapped, fallThrough: false };
+            if (mapped) {
+                // 常驻桥已受理但执行失败：不另起临时桥抢同一 ZCode 会话。
+                return { outcome: { ...mapped, code: mapped.code ?? `${label}_failed` }, fallThrough: false };
+            }
+            return { fallThrough: true };
+        } catch (error) {
+            if (isMethodUnsupported(error)) return { fallThrough: true };
+            return {
+                outcome: {
+                    attempted: true,
+                    ok: false,
+                    state: 'failed',
+                    code: `${label}_error`,
+                    message: error instanceof Error ? error.message : String(error),
+                },
+                fallThrough: false,
+            };
         }
-    }
+    };
+
     if (callers.nodeExt) {
-        try {
-            const res = await callers.nodeExt('_alma/zcode/compact', params);
-            const mapped = unwrap(res);
-            if (mapped) return mapped;
-        } catch {
-            /* fall back */
-        }
+        const r = await tryLive('node', () => callers.nodeExt!('_alma/zcode/compact', params));
+        if (r.outcome) return r.outcome;
+    }
+    if (callers.goExt) {
+        const r = await tryLive('go', () => callers.goExt!(input.threadId, '_alma/zcode/compact', params));
+        if (r.outcome) return r.outcome;
     }
     if (input.zcodeSessionId && input.cwd && callers.resolveZcodeEntry) {
         const entry = callers.resolveZcodeEntry();
         if (entry && fs.existsSync(entry)) {
             const fn = callers.tempCompact ?? runZcodeCompactViaTempBridge;
-            return fn({ zcodeEntry: entry, cwd: input.cwd, sessionId: input.zcodeSessionId });
+            return fn({ zcodeEntry: entry, cwd: input.cwd, sessionId: input.zcodeSessionId, ...(callers.env ? { env: callers.env } : {}) });
         }
     }
     return { attempted: false, ok: false, code: 'unavailable', message: 'No live ZCode bridge for this session' };
