@@ -130,6 +130,19 @@ afterEach(async () => {
 });
 
 describe('idle reaping', () => {
+    it('updates the compaction window on a reused ZCode turn and clears an obsolete limit', async () => {
+        const initial = { ...config(), command: 'zcode-acp', compactWindow: 500_000 };
+        const provider = await acpSessionManager.getOrCreateSession('switch', 'z', initial);
+        const next = { ...initial, compactWindow: 1_000_000 };
+        expect(await acpSessionManager.getOrCreateSession('switch', 'z', next)).toBe(provider);
+        acpSessionManager.setSessionModel('switch', 'z', 'second', next.compactWindow);
+        const session = acpSessionManager.getSession('switch', 'z');
+        expect(session?.currentModelId).toBe('second');
+        expect(session?.config.compactWindow).toBe(1_000_000);
+        acpSessionManager.setSessionModel('switch', 'z', 'no-limit', undefined);
+        expect(session?.config.compactWindow).toBeUndefined();
+    });
+
     it('accepts current-mode changes only from the live managed session, even if its replacement reuses the id', async () => {
         const create = async () => {
             const provider = await acpSessionManager.getOrCreateSession('mode', 'z', {

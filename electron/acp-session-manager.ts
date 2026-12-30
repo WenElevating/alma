@@ -1764,13 +1764,13 @@ class ACPSessionManager {
         };
     }
 
-    /**
-     * Get session for accessing provider instance
-     */
-    /** Remember which Alma model id a session is running (see ACPSession.currentModelId). */
-    setSessionModel(threadId: string, providerId: string, modelId: string): void {
+    /** The turn owns the model and its compaction threshold. Read-only settings checks
+     * must not change either, even when they reuse the same process. */
+    setSessionModel(threadId: string, providerId: string, modelId: string, compactWindow: number | undefined): void {
         const session = this.sessions.get(this.getSessionKey(threadId, providerId));
-        if (session) session.currentModelId = modelId;
+        if (!session) return;
+        session.currentModelId = modelId;
+        if (session.config.compactWindow !== compactWindow) session.config = { ...session.config, compactWindow };
     }
 
     /**

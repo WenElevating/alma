@@ -46,6 +46,43 @@ describe('Agent preparation', () => {
         expect(raw.connection.setSessionMode).not.toHaveBeenCalled();
     });
 
+    it('confirms the first send after switching ZCode models with different context windows', async () => {
+        const { input, raw, start } = fixture();
+        const model = 'opencode-go-chat:deepseek-v4.1-flash';
+        const options = (currentValue: string) => [
+            { id: 'model', currentValue },
+            { id: 'reasoning_effort', currentValue: 'max', options: [{ value: 'high' }, { value: 'max' }] },
+        ];
+        const setSessionConfigOption = vi.fn(async ({ value }: { value: string }) => ({ configOptions: options(value) }));
+        Object.assign(raw.sessionResponse, { configOptions: options('official-bigmodel-coding-plan:GLM-5.4') });
+        raw.sessionResponse.modes.availableModes.push({ id: 'guarded' });
+        Object.assign(raw.connection, { setSessionConfigOption });
+        const current = { ...input.current, config: { ...input.current.config, compactWindow: 500_000 } };
+        const config = { ...input.config, compactWindow: 1_000_000 };
+        const selection = { ...input, model, effort: 'max', permission: 'guarded', current, config };
+        const written = await prepareAgent({ ...selection, confirm: false });
+        if (written.reused) throw new Error('Expected settings write');
+        const meta = { ...written.permissions, agentEfforts: written.efforts, agentEffort: written.confirmed };
+        expect(await prepareAgent({ ...selection, meta })).toEqual({ reused: true });
+        expect(start).toHaveBeenCalledTimes(1);
+        expect(setSessionConfigOption).toHaveBeenCalledTimes(1);
+        expect(raw.connection.setSessionMode).toHaveBeenCalledTimes(1);
+        expect(raw.connection.setSessionMode).toHaveBeenCalledWith({ sessionId: 's', modeId: 'guarded' });
+        expect(current.config.compactWindow).toBe(500_000);
+        expect(config.compactWindow).toBe(1_000_000);
+    });
+
+    it('still rejects a stale model or a changed launch environment when the window changes', async () => {
+        const { input, raw, start } = fixture();
+        const config = { ...input.config, compactWindow: 500_000 };
+        await expect(prepareAgent({ ...input, config, model: 'different' })).rejects.toThrow('Live Agent settings changed');
+        const apiProviderEnv = { OPENAI_BASE_URL: 'http://localhost:1234' };
+        await expect(prepareAgent({ ...input, config: { ...config, apiProviderEnv } })).rejects.toThrow('Agent binding changed');
+        expect(start).not.toHaveBeenCalled();
+        expect(raw.setModel).not.toHaveBeenCalled();
+        expect(raw.connection.setSessionMode).not.toHaveBeenCalled();
+    });
+
     it('never applies stale permissions during first-send validation', async () => {
         const { input, raw } = fixture();
         raw.sessionResponse.modes.currentModeId = 'plan';

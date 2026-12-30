@@ -45,8 +45,10 @@ interface Preparation {
  * savedAgentSession is populated after the initial write, so compare it to the live ID separately. */
 function canConfirm(p: Preparation) {
     const child = p.raw.agentProcess;
-    const { savedAgentSession, ...requested } = p.config;
-    const { savedAgentSession: original, ...running } = p.current.config;
+    // Switching models can change Alma's compaction threshold without restarting ACP.
+    // Keep launch-time overrides in apiProviderEnv and verify the live model separately.
+    const { savedAgentSession, compactWindow: _requestedWindow, ...requested } = p.config;
+    const { savedAgentSession: original, compactWindow: _runningWindow, ...running } = p.current.config;
     return (
         p.confirm &&
         !p.resetting &&
