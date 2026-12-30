@@ -1453,7 +1453,7 @@ func (c *Client) openHTTPRequestLocked(req *jsonx.Object) func() {
 			return
 		}
 		hreq.Header = headers
-		markPhone(hreq.Header, c.cfg.Phone)
+		markTunnel(hreq.Header, c.cfg.Phone, c.cfg.ConnectCode)
 		resp, err := localHTTP.Do(hreq)
 		if err != nil {
 			herr(failure(fetchFailed, err))

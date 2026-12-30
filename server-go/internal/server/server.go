@@ -14,6 +14,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/compaction"
 	"github.com/yetone/alma/server-go/internal/computeruse"
 	"github.com/yetone/alma/server-go/internal/debugsrv"
+	"github.com/yetone/alma/server-go/internal/diagreport"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/originguard"
 	"github.com/yetone/alma/server-go/internal/speechtext"
@@ -650,6 +651,15 @@ func New(cfg Config) *Server {
 	r := s.Registry
 	r.Handle(http.MethodGet, "/api/health", health.Group, false, s.Health.Get)
 	debugsrv.Register(r, func(r *http.Request) bool { return mobilerelay.FromPhone(r, s.Secret) }) // PM-510
+	// A paired phone's diagnostic reports (begin/chunk/commit/abort), stored under the data dir.
+	diagReports := diagreport.Register(r, diagreport.Config{
+		DataDir:   s.cfg.DataDir,
+		RelayLog:  filepath.Join(s.cfg.DataDir, "logs", "mobile-relay.log"),
+		FromPhone: func(r *http.Request) bool { return mobilerelay.FromPhone(r, s.Secret) },
+		Owner:     mobilerelay.PairingOf,
+		Log:       func(line string) { log.Print(line) },
+	})
+	go diagReports.Prune() // retention once at start; a failure only logs
 	r.Handle(http.MethodGet, "/api/settings", settings.Group, false, s.Settings.Get)
 	r.Handle(http.MethodPut, "/api/settings", settings.Group, true, s.Settings.Put)
 	r.Handle(http.MethodPost, "/api/settings/reset", settings.Group, false, s.Settings.Reset)
