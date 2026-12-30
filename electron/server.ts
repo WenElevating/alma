@@ -16971,6 +16971,7 @@ Write it in the same language as the user's message (or the agent's reply if the
         const conflict = new Error('Stale configuration');
         let owned: ReturnType<typeof acpSessionManager.getSession>;
         let initializing = false;
+        let restoringDraft = false;
         this.configuringAgents.add(id);
         const started = Date.now();
         const trace = req.get('x-alma-trace-id');
@@ -17013,6 +17014,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                     databaseService.getWorkspaceById(workspace.id)?.path !== config.cwd ||
                     row.isGenerating ||
                     this.agentSessionBusy(id) ||
+                    (restoringDraft && !databaseService.isBlankThread(id)) ||
                     acpSessionManager.getSession(id, provider.id) !== owned ||
                     (config.savedAgentSession && config.savedAgentSession !== raw.sessionId) ||
                     agentSettingsVersion(row, latest) !== version
@@ -17033,6 +17035,10 @@ Write it in the same language as the user's message (or the agent's reply if the
                 meta,
                 stages,
                 verify: assertCurrent,
+                requireBlank: () => {
+                    restoringDraft = true;
+                    assertCurrent();
+                },
                 start: async () => {
                     initializing = true;
                     await acpSessionManager.startSession(id, provider.id);

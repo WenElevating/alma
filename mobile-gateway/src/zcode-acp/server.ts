@@ -18,6 +18,7 @@ import {
     encodeModelId,
     extractPromptAttachments,
     extractPromptText,
+    isZcodeMode,
     parseModelId,
     permissionOutcomeToZcode,
     questionOutcomeToZcode,
@@ -469,13 +470,11 @@ export class ZcodeAcpServer {
         this.#sessions.get(sessionId)?.interactions.abort();
         this.#sessions.delete(sessionId);
         let resumed: Record<string, unknown> = {};
-        let zcodeId = sessionId;
         let recreated = false;
         try {
             resumed = obj(await server.request('session/resume', { sessionId }));
             const owner = str(obj(resumed.session).sessionId);
             if (owner && owner !== sessionId) throw new JsonRpcError(-32603, 'Wrong session resumed');
-            await server.request('session/subscribe', { sessionId, deliveryKind: 'web-remote-replayable' });
         } catch (error) {
             const message = error instanceof Error ? error.message : '';
             if (!/session not found/iu.test(message)) throw new JsonRpcError(-32603, message || 'session/load failed');
@@ -489,16 +488,27 @@ export class ZcodeAcpServer {
                         workspace: { workspaceKey: cwd, workspacePath: cwd },
                     })
                 );
-                const fresh = parseSessionInfo(obj(created).session) ?? parseSessionInfo(created);
-                if (fresh === null) throw new Error('ZCode did not return a session id');
-                zcodeId = fresh.sessionId;
+                const owner = obj(created.session);
+                const fresh = parseSessionInfo(owner);
+                const path = fresh?.workspace?.workspacePath;
+                if (
+                    fresh?.sessionId !== sessionId ||
+                    (path != null && path !== cwd) ||
+                    owner.parentSessionId != null ||
+                    fresh.sessionKind === 'subagent' ||
+                    !isZcodeMode(fresh.mode) ||
+                    fresh.mode === 'plan' ||
+                    (owner.planEnabled !== undefined && owner.planEnabled !== false)
+                )
+                    throw new Error('Unverified ZCode draft');
                 recreated = true;
-                await server.request('session/subscribe', { sessionId: zcodeId, deliveryKind: 'web-remote-replayable' });
                 resumed = created;
             } catch (fallback) {
                 throw new JsonRpcError(-32603, fallback instanceof Error ? fallback.message : 'session/load failed');
             }
         }
+        // A failed subscription is not a missing session. Only a failed resume may create one.
+        await server.request('session/subscribe', { sessionId, deliveryKind: 'web-remote-replayable' });
         const settings = parseModelSettings(resumed);
         const info = parseSessionInfo(resumed.session);
         const last = obj(resumed.runtime).eventSeq;
@@ -510,7 +520,7 @@ export class ZcodeAcpServer {
             modeRevision: 0,
             currentMode: info?.mode,
             interactions: new AbortController(),
-            zcodeId,
+            zcodeId: sessionId,
             recreated,
             cwd,
         };
@@ -522,7 +532,14 @@ export class ZcodeAcpServer {
                 : undefined;
         if (this.#sessions.get(sessionId) !== session || session.modeRevision !== 0) throw new JsonRpcError(-32603, 'Session changed while loading');
         session.currentMode = proof?.currentModeId ?? info?.mode;
-        return { modes: { ...toAcpModes(info?.mode), ...proof }, models: toAcpModels(settings), configOptions: configOptions(settings) };
+        // An unpersisted draft starts at ZCode defaults. Never use recreation as proof
+        // that a plan ended. The host must independently verify its thread is empty.
+        return {
+            ...(recreated ? { _meta: { almaRecreatedSessionId: sessionId } } : {}),
+            modes: { ...toAcpModes(info?.mode), ...proof },
+            models: toAcpModels(settings),
+            configOptions: configOptions(settings),
+        };
     }
 
     /** Inspect the exact live owner only. Loading a missing session here can create a blank one. */

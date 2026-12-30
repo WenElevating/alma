@@ -38,6 +38,7 @@ export interface AcpConfigOption {
 }
 
 export interface AcpSessionResponseLike {
+    _meta?: Record<string, unknown> | null;
     sessionId?: string;
     models?: { currentModelId?: string; availableModels?: Array<{ modelId?: string }> } | null;
     configOptions?: AcpConfigOption[] | null;

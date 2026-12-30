@@ -4257,6 +4257,16 @@ export class DatabaseService {
         return new Set(rows.map(r => r.id));
     }
 
+    /** Same blank predicate as the directory, scoped to one draft. Check every
+     * branch without loading message content or repairing the active path. */
+    isBlankThread(id: string): boolean {
+        return !!this.getSqlite()
+            ?.prepare(
+                'SELECT 1 FROM chat_threads WHERE id = ? AND COALESCE(is_generating, 0) = 0 AND NOT EXISTS (SELECT 1 FROM chat_messages WHERE thread_id = ?)'
+            )
+            .get(id, id);
+    }
+
     getMessageById(id: string): ChatMessage | undefined {
         if (!this.db) {
             throw new Error('Database not initialized');

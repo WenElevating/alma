@@ -29,6 +29,7 @@ function fixture() {
         confirm: true,
         start,
         verify,
+        requireBlank: vi.fn(),
         stages: new AgentStages(),
         meta: { agentPermission: 'build', agentOptions: options, agentEfforts: [] },
         changingAgent: false,
@@ -115,6 +116,72 @@ describe('Agent preparation', () => {
         await expect(prepareAgent(input)).rejects.toThrow();
         expect(raw.connection.setSessionMode).not.toHaveBeenCalled();
         expect(raw.setModel).not.toHaveBeenCalled();
+    });
+
+    function coldDraft() {
+        const { input, raw, start, verify } = fixture();
+        const options = ['build', 'guarded', 'plan', 'yolo'];
+        raw.sessionResponse.modes.availableModes = options.map(id => ({ id }));
+        Object.assign(raw.sessionResponse, { _meta: { almaRecreatedSessionId: 's' } });
+        raw.currentModelId = 'default-model';
+        raw.setModel.mockImplementation(async () => {
+            raw.currentModelId = input.model;
+        });
+        input.current.handlerSetUp = false;
+        start.mockImplementation(async () => {
+            input.current.handlerSetUp = true;
+        });
+        input.permission = 'guarded';
+        Object.assign(input.meta, { agentPermission: 'guarded', agentPermissionRevision: 6, agentOptions: options });
+        return { input, raw, start, verify };
+    }
+
+    it('restores a recreated empty ZCode draft when the Agent picker supplies only the model', async () => {
+        const { input, raw } = coldDraft();
+        const result = await prepareAgent({ ...input, confirm: false, permission: undefined });
+        expect(result).toMatchObject({ reused: false, sessionId: 's', permissions: { agentPermission: 'guarded', agentPermissionRevision: 6 } });
+        expect(raw.connection.setSessionMode).toHaveBeenCalledExactlyOnceWith({ sessionId: 's', modeId: 'guarded' });
+        expect(await prepareAgent(input)).toEqual({ reused: true });
+        expect(raw.connection.setSessionMode).toHaveBeenCalledTimes(1);
+    });
+
+    it('initializes only the new process on a first send after restart, then confirms without more setters', async () => {
+        const { input, raw, start } = coldDraft();
+        expect(await prepareAgent(input)).toEqual({ reused: true });
+        expect(await prepareAgent(input)).toEqual({ reused: true });
+        expect(start).toHaveBeenCalledTimes(1);
+        expect(raw.setModel).toHaveBeenCalledTimes(1);
+        expect(raw.connection.setSessionMode).toHaveBeenCalledExactlyOnceWith({ sessionId: 's', modeId: 'guarded' });
+    });
+
+    it('never restores over history, another session, an active plan, a resumed process or a stale permission', async () => {
+        for (const change of ['history', 'other', 'plan', 'resumed', 'warm', 'stale', 'other-agent', 'catalog']) {
+            const { input, raw } = coldDraft();
+            if (change === 'history')
+                input.requireBlank.mockImplementation(() => {
+                    throw new Error('not blank');
+                });
+            if (change === 'other') Object.assign(raw.sessionResponse, { _meta: { almaRecreatedSessionId: 'other' } });
+            if (change === 'plan') raw.sessionResponse.modes.currentModeId = 'plan';
+            if (change === 'resumed') Object.assign(raw.sessionResponse, { _meta: {} });
+            if (change === 'warm') input.current.handlerSetUp = true;
+            if (change === 'stale') input.permission = 'yolo';
+            if (change === 'other-agent') input.command = 'dsh';
+            if (change === 'catalog') raw.sessionResponse.modes.availableModes.pop();
+            await expect(prepareAgent(input)).rejects.toThrow();
+            expect(raw.setModel).not.toHaveBeenCalled();
+            expect(raw.connection.setSessionMode).not.toHaveBeenCalled();
+        }
+    });
+
+    it.each(['plan', 'yolo'])('stops recovery if the live mode changes to %s during model selection', async mode => {
+        const { input, raw } = coldDraft();
+        raw.setModel.mockImplementation(async () => {
+            raw.currentModelId = input.model;
+            raw.sessionResponse.modes.currentModeId = mode;
+        });
+        await expect(prepareAgent(input)).rejects.toThrow();
+        expect(raw.connection.setSessionMode).not.toHaveBeenCalled();
     });
 
     it('verifies first send through the real SDK with no second session or setting RPC', async () => {

@@ -12,6 +12,17 @@ beforeEach(async () => {
 });
 afterEach(() => db.close());
 describe('bounded original message pages in real SQLite', () => {
+    it('allows draft recovery only for an idle thread with no messages on any branch', () => {
+        const thread = db.createThread('Blank draft');
+        expect(db.isBlankThread('missing')).toBe(false);
+        expect(db.isBlankThread(thread.id)).toBe(true);
+        db.updateThread(thread.id, { isGenerating: true });
+        expect(db.isBlankThread(thread.id)).toBe(false);
+        db.updateThread(thread.id, { isGenerating: false });
+        db.addMessage(thread.id, { id: 'hidden', role: 'user', parts: [{ type: 'text', text: 'hidden' }] }, { appendToActivePath: false });
+        expect(db.isBlankThread(thread.id)).toBe(false);
+    });
+
     it('allows detail reads only for an active row in this thread and leaves the original payload intact', () => {
         const thread = db.createThread('Mobile detail');
         const other = db.createThread('Different conversation');

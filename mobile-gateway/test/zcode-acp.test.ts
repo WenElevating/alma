@@ -950,6 +950,36 @@ test('ACP carries streamed tool input and readable results for real ZCode tool e
     );
 });
 
+test('only a matching recreation after a missing resume can authorize draft initialization', async t => {
+    const { host, client } = bridge(t);
+    const load = () => client.request('session/load', { sessionId: 'old-id', cwd: '/tmp/demo' });
+    host.defaultResponses['session/resume'] = { session: { sessionId: 'old-id', mode: 'build' } };
+    assert.equal(((await load()) as { _meta?: unknown })._meta, undefined);
+    host.received.length = 0;
+    delete host.defaultResponses['session/subscribe'];
+    const failed = load();
+    const subscribe = await host.waitFor(frame => frame.method === 'session/subscribe');
+    host.respondError(subscribe.id!, 'ZCODE_SESSION_NOT_FOUND', 'Session not found: old-id');
+    await assert.rejects(failed);
+    assert.ok(!host.received.some(frame => frame.method === 'session/create'));
+    host.defaultResponses['session/subscribe'] = {};
+    delete host.defaultResponses['session/resume'];
+    for (const session of [
+        { sessionId: 'other', mode: 'build' },
+        { sessionId: 'old-id', mode: 'build', workspace: { workspacePath: '/other' } },
+        { sessionId: 'old-id', mode: 'build', parentSessionId: 'parent' },
+        { sessionId: 'old-id', mode: 'build', planEnabled: true },
+        { sessionId: 'old-id', mode: 'unknown' },
+    ]) {
+        host.received.length = 0;
+        host.defaultResponses['session/create'] = { session };
+        const request = load();
+        const resume = await host.waitFor(frame => frame.method === 'session/resume');
+        host.respondError(resume.id!, 'ZCODE_SESSION_NOT_FOUND', 'Session not found: old-id');
+        await assert.rejects(request);
+    }
+});
+
 test('ACP load recreates an unpersisted ZCode session under the same ACP id', async t => {
     const { host, client } = bridge(t);
     delete host.defaultResponses['session/resume'];
@@ -965,7 +995,8 @@ test('ACP load recreates an unpersisted ZCode session under the same ACP id', as
     const loading = client.request('session/load', { sessionId: 'old-id', cwd: '/tmp/demo' });
     const resume = await host.waitFor(frame => frame.method === 'session/resume');
     host.respondError(resume.id!, 'ZCODE_SESSION_NOT_FOUND', 'Session not found: old-id');
-    const loaded = (await loading) as { models: { currentModelId: string } };
+    const loaded = (await loading) as { models: { currentModelId: string }; _meta?: { almaRecreatedSessionId?: string } };
+    assert.equal(loaded._meta?.almaRecreatedSessionId, 'old-id');
     assert.equal(loaded.models.currentModelId, 'official:GLM-5.4');
     const created = host.received.find(frame => frame.method === 'session/create');
     assert.equal(created?.params?.sessionId, 'old-id');

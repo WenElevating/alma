@@ -35,6 +35,8 @@ interface Preparation {
     confirm: boolean;
     start(): Promise<void>;
     verify(): void;
+    /** Require zero message rows now and on every subsequent ownership check. */
+    requireBlank(): void;
     stages: AgentStages;
     meta: Record<string, unknown>;
     changingAgent: boolean;
@@ -50,7 +52,6 @@ function canConfirm(p: Preparation) {
     const { savedAgentSession, compactWindow: _requestedWindow, ...requested } = p.config;
     const { savedAgentSession: original, compactWindow: _runningWindow, ...running } = p.current.config;
     return (
-        p.confirm &&
         !p.resetting &&
         savedAgentSession &&
         (!original || original === savedAgentSession) &&
@@ -65,8 +66,25 @@ function canConfirm(p: Preparation) {
     );
 }
 
-/** Separate read-only confirmation from the explicit settings write. Revalidate ownership
- * after async calls, and let the caller fence the final SQLite transaction. */
+/** Check the live state after initialization. No setter may repair a resumed session. */
+function confirmAgent(p: Preparation) {
+    const { raw, meta, stages, model, effort, permission } = p;
+    if (!canConfirm(p)) throw new Error('Agent binding changed');
+    const state = permissionState(raw);
+    const currentEffort = findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue ?? null;
+    if (
+        (model !== 'default' && getAcpCurrentModel(raw) !== model) ||
+        (effort ?? null) !== currentEffort ||
+        (permission ?? null) !== state.current ||
+        !isDeepStrictEqual(meta.agentOptions, state.options) ||
+        !isDeepStrictEqual(meta.agentEfforts, getAcpEffortValues(raw.sessionResponse).filter(Boolean))
+    )
+        throw new Error('Live Agent settings changed');
+    stages.mark('verify');
+    return { reused: true } as const;
+}
+
+/** Revalidate ownership after async calls and fence the final SQLite transaction. */
 export async function prepareAgent(p: Preparation) {
     const { raw, meta, stages, model, effort, permission } = p;
     if (p.current.activePrompts !== 0) throw new Error('Agent busy');
@@ -78,21 +96,27 @@ export async function prepareAgent(p: Preparation) {
         stages.mark('initialize');
     }
     p.verify();
-    if (p.confirm) {
-        if (!canConfirm(p)) throw new Error('Agent binding changed');
+    // ZCode stores a session only after its first turn. On restart, session/load
+    // may have created a new blank under the same ID. Never infer this from a
+    // permission mismatch, a missing DB row or a cold process alone.
+    const recreatedId = fresh && p.command === 'zcode-acp' ? raw.sessionResponse?._meta?.almaRecreatedSessionId : undefined;
+    const recreated = recreatedId != null;
+    let initialMode: string | null = null;
+    if (recreated) {
+        p.requireBlank();
         const state = permissionState(raw);
-        const currentEffort = findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue ?? null;
+        initialMode = state.current;
         if (
-            (model !== 'default' && getAcpCurrentModel(raw) !== model) ||
-            (effort ?? null) !== currentEffort ||
-            (permission ?? null) !== state.current ||
+            !canConfirm(p) ||
+            recreatedId !== raw.sessionId ||
+            !initialMode ||
+            initialMode === 'plan' ||
+            !state.options.includes(initialMode) ||
             !isDeepStrictEqual(meta.agentOptions, state.options) ||
-            !isDeepStrictEqual(meta.agentEfforts, getAcpEffortValues(raw.sessionResponse).filter(Boolean))
+            (p.confirm && permission !== meta.agentPermission)
         )
-            throw new Error('Live Agent settings changed');
-        stages.mark('verify');
-        return { reused: true } as const;
-    }
+            throw new Error('Unverified ZCode draft');
+    } else if (p.confirm) return confirmAgent(p);
 
     await syncAcpSessionModel(raw, model, { acceptSessionReadback: fresh && process.env.ALMA_DISABLE_AGENT_CONFIRM !== '1' });
     stages.mark('model');
@@ -107,12 +131,18 @@ export async function prepareAgent(p: Preparation) {
             throw new Error('Effort mismatch');
     }
     stages.mark('effort');
-    const target = permission ?? (p.resetting && !p.changingAgent ? meta.agentPermission : undefined);
-    const previous = permissionState(raw).current;
+    const target = permission ?? ((p.resetting || recreated) && !p.changingAgent ? meta.agentPermission : undefined);
     p.verify();
-    const state = typeof target === 'string' ? await setPermission(raw, target, p.command) : permissionState(raw);
+    const before = permissionState(raw);
+    const previous = before.current;
+    if (recreated && (previous !== initialMode || !isDeepStrictEqual(meta.agentOptions, before.options))) throw new Error('ZCode draft changed');
+    const state = typeof target === 'string' && (!recreated || target !== previous) ? await setPermission(raw, target, p.command) : before;
     if (permission === undefined && !p.changingAgent && meta.agentPermission && meta.agentPermission !== state.current) throw new Error('Permission changed');
     stages.mark('permission');
+    if (p.confirm) {
+        p.verify();
+        return confirmAgent(p);
+    }
     const value = findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue;
     return {
         reused: false,
