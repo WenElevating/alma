@@ -973,6 +973,7 @@ import * as conflictResolver from './conflictResolver';
 import { AGY_SUBAGENT_TASK_PREFIX } from './acp-agy-subagents';
 import { AcpAgentStartError, acpSessionManager, agentLaunch, convertMcpServersToACPFormat, type ACPSessionConfig, type ACPToolExecutionResult } from './acp-session-manager';
 import { runZcodeNativeCompact, resolveZcodeCliEntry } from './zcode-native-compact';
+import { currentNativeTokens, nativeZcodeUsage, transcriptCompactSettings } from './zcode-context-usage';
 import { SubagentTranscriptReader, readSubagentRun } from './acp-subagent-transcript';
 import { createDefaultSubagentService } from './subagents';
 import { subagentRunHandlers } from './subagents/httpHandlers';
@@ -19534,13 +19535,6 @@ Write it in the same language as the user's message (or the agent's reply if the
             const capabilities = await resolveModelCapabilities(parsed.providerId, parsed.modelId, { forApiResponse: false, threadId });
             const contextWindow = effectiveContextWindow(contextLimitKey(parsed.providerId, parsed.modelId), capabilities.contextWindow);
 
-            // Filter messages to match what will actually be sent to the LLM
-            // (ONE shared rulebook: compaction-view.ts), excluding any images
-            // the user removed via "Images in context".
-            const excludedImages = contextImageExclusions(thread.metadata);
-            const rawEffectiveMessages: UIMessage[] = buildEffectiveMessages(messages);
-            const effectiveMessages: UIMessage[] = withoutExcludedContextImages(rawEffectiveMessages, excludedImages);
-
             // Try to get actual token usage from the last assistant message's usage metadata
             // Only use stored usage if the message was generated AFTER the latest compaction
             // (pre-compaction usage is stale and reflects the old, larger context)
@@ -19594,10 +19588,14 @@ Write it in the same language as the user's message (or the agent's reply if the
                 }
             }
 
-            if (totalTokens !== undefined && usageMessageId) {
+            const native = nativeZcodeUsage(thread, parsed.providerId, parsed.modelId, databaseService, acpSessionManager);
+            const measured = currentNativeTokens(native, messages[lastCompactionIndex]?.createdAt);
+            if (measured !== undefined) {
+                totalTokens = measured;
+            } else if (totalTokens !== undefined && usageMessageId) {
                 const baseline = contextImageUsageBaseline(thread.metadata);
                 if (baseline && baseline.messageId === usageMessageId) {
-                    const delta = contextImageDelta(rawEffectiveMessages, new Set(baseline.excluded), excludedImages);
+                    const delta = contextImageDelta(buildEffectiveMessages(messages), new Set(baseline.excluded), contextImageExclusions(thread.metadata));
                     if (delta !== 0) {
                         totalTokens = Math.max(0, totalTokens + delta * NATIVE_IMAGE_TOKEN_ESTIMATE);
                     }
@@ -19610,6 +19608,7 @@ Write it in the same language as the user's message (or the agent's reply if the
             if (totalTokens === undefined) {
                 // Scaled by this thread's measured wire/estimate ratio, or a fresh
                 // summary reads 45% and the next real request lands at 90%.
+                const effectiveMessages = withoutExcludedContextImages(buildEffectiveMessages(messages), contextImageExclusions(thread.metadata));
                 totalTokens = Math.round((estimateTotalContextTokens('', effectiveMessages) + this.fixedOverheadFor(threadId)) * this.wireRatioFor(threadId));
             }
 
@@ -22292,10 +22291,14 @@ Write it in the same language as the user's message (or the agent's reply if the
                         const modelId = typeof b.modelId === 'string' ? b.modelId : '';
                         const capabilities = await resolveModelCapabilities(providerId, modelId, { forApiResponse: false, threadId });
                         const contextWindow = effectiveContextWindow(contextLimitKey(providerId, modelId), capabilities.contextWindow);
+                        const thread = databaseService.getThreadById(threadId);
+                        const native = nativeZcodeUsage(thread, providerId, modelId, databaseService, acpSessionManager);
                         return res.json({
                             contextWindow,
+                            nativeContextTokens: native?.tokens,
+                            nativeContextAt: native?.at,
                             compactWindow: this.acpCompactWindowFor(providerId, modelId, contextWindow, threadId),
-                            chatContextWindow: chatContextWindow(databaseService.getThreadById(threadId)?.metadata, providerId, modelId),
+                            chatContextWindow: chatContextWindow(thread?.metadata, providerId, modelId),
                             fixedOverhead: this.fixedOverheadFor(threadId),
                             wireRatio: this.wireRatioFor(threadId),
                             hostZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -30453,7 +30456,7 @@ ${memoryList}`;
         // === AUTO COMPACT: Setup (hoist variables for prepareStep access) ===
         const settingsResult = databaseService.getSettings();
         const parsedSettings = settingsResult ? JSON.parse(settingsResult.settingsData) : null;
-        const autoCompactSettings = resolveAutoCompactSettings(parsedSettings);
+        const autoCompactSettings = transcriptCompactSettings(parsedSettings, providerId, nativeInput);
         // request build R7a: the pre-send compaction (set below when it can run).
         let presendCompaction: (() => Promise<void>) | undefined;
         let presendDecideInput: (() => Omit<TurnCompactDecideInput, 'messages'>) | undefined;
@@ -32338,19 +32341,16 @@ ${memoryList}`;
                 // measure against the window the provider actually accepts.
                 const contextWindow = effectiveContextWindow(contextLimitKey(providerId, modelId), caps.contextWindow);
 
-                // Filter out compacted messages and user-excluded images for accurate estimation
-                // (ONE shared rulebook: compaction-view.ts + contextImages.ts).
-                const threadExcluded = contextImageExclusions(databaseService.getThreadById(threadId)?.metadata);
-                const effectiveMessages: UIMessage[] = withoutExcludedContextImages(buildEffectiveMessages(dbMessages), threadExcluded);
+                // Keep the live update consistent with the HTTP gauge, even when ACP reports an aggregate for the turn.
+                const thread = databaseService.getThreadById(threadId);
+                const native = nativeZcodeUsage(thread, providerId, modelId, databaseService, acpSessionManager);
+                const measured = native && currentNativeTokens(native, dbMessages.findLast(m => m.metadata?.isCompactionIndicator)?.createdAt);
 
-                // Prefer actual token usage from API response (input + output), fall back to estimation
-                // totalUsage is from the CURRENT generation response, so it already reflects
-                // the post-compaction message set (compacted messages were filtered before sending to LLM).
-                // It's always accurate regardless of whether compaction has happened.
                 let contextTokens: number;
 
-                if (totalUsage?.inputTokens != null) {
-                    // Use API value - always accurate for the current generation response
+                if (measured !== undefined) {
+                    contextTokens = measured;
+                } else if (totalUsage?.inputTokens != null) {
                     contextTokens = computeTotalContextTokens(
                         totalUsage.inputTokens,
                         totalUsage.outputTokens ?? 0,
@@ -32358,6 +32358,7 @@ ${memoryList}`;
                     );
                 } else {
                     // Fall back to estimation when no API usage data available
+                    const effectiveMessages = withoutExcludedContextImages(buildEffectiveMessages(dbMessages), contextImageExclusions(thread?.metadata));
                     contextTokens = estimateTotalContextTokens(systemPrompt, effectiveMessages);
                 }
 
@@ -32468,8 +32469,10 @@ ${memoryList}`;
             }
 
             const errorText = this.formatGenerationError(turn.capturedStreamError);
+            const details = toPublicGenerationError(turn.capturedStreamError);
             this.broadcastThreadSync('generation_error', {
                 threadId,
+                ...(details.type === 'usage_limit' ? { details } : {}),
                 source: opts?.source,
                 cronRunId: opts?.userMessageMetadata?.cronRunId,
                 cronAttemptId: opts?.userMessageMetadata?.cronAttemptId,
@@ -35558,7 +35561,8 @@ ${memoryList}`;
                             // Get settings for compaction
                             const settingsResult = databaseService.getSettings();
                             const parsedSettings = settingsResult ? JSON.parse(settingsResult.settingsData) : null;
-                            const autoCompactSettings = resolveAutoCompactSettings(parsedSettings);
+                            const parsedModel = parseModelString(model);
+                            const autoCompactSettings = transcriptCompactSettings(parsedSettings, parsedModel?.providerId, nativeAcpTurn);
                             autoCompactEnabledForRecovery = !!autoCompactSettings?.enabled;
 
                             if (!autoCompactSettings?.enabled) {
@@ -35567,7 +35571,6 @@ ${memoryList}`;
                             }
 
                             // Get model capabilities for context window
-                            const parsedModel = parseModelString(model);
                             if (!parsedModel) {
                                 throw (error as any).originalError || error;
                             }

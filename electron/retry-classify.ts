@@ -36,6 +36,9 @@ function chain(error: unknown): Rec[] {
 }
 
 const UNREACHABLE = new Set(['ECONNREFUSED', 'ENOTFOUND']);
+// ZCode wraps BigModel's subscription error in a JSON-RPC -32603.
+// Match the provider marker and quota wording, never the number alone.
+export const bigModelUsageLimit = /\[1308\]\s*\[已达到\s*\d+\s*小时的使用上限/;
 const USAGE_LIMIT =
     /usage limit|usage_limit|hit your (?:(?:weekly|daily|\d+-hour|session)\s+)?(?:usage\s+)?limit|\d+-hour limit\b|weekly limit\b|insufficient_quota|exceeded your current quota|quota (?:has been )?exceeded|out of credits|credit balance is too low|insufficient (?:balance|credits?)|billing hard limit|余额不足|额度已用完|用量已达上限/i;
 
@@ -54,7 +57,7 @@ export function fatalProviderError(error: unknown): FatalReason | null {
     }
     // Go's wording too (Go-run turns): "dial tcp 127.0.0.1:7777: connect: connection refused".
     if (/\bECONNREFUSED\b|\bENOTFOUND\b|connect: connection refused|: no such host\b/i.test(text)) return 'unreachable';
-    if (USAGE_LIMIT.test(text)) return 'usage-limit';
+    if (USAGE_LIMIT.test(text) || bigModelUsageLimit.test(text)) return 'usage-limit';
     // A provider fault mislabelled as a 400 (Fireworks' NaN): isRetryableError retries it.
     if (/floating point nan|not-a-number/i.test(text)) return null;
     for (const r of links) {
@@ -171,6 +174,16 @@ function zonedClockToMs(year: number, month: number, day: number, hour: number, 
  * such time after `now`. Undefined when none is written.
  */
 export function usageLimitResetFromText(text: string, now = Date.now()): string | undefined {
+    if (bigModelUsageLimit.test(text)) {
+        // The Chinese Coding Plan notice uses Beijing time, regardless of the host zone.
+        const clock = /限额将在\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s*重置/.exec(text)?.[1];
+        if (!clock) return;
+        const iso = clock.replace(' ', 'T');
+        const at = Date.parse(iso + '+08:00');
+        // Reject impossible dates normalized by Date.parse, and old reset times.
+        if (at > now && new Date(at + 8 * 3600000).toISOString().slice(0, 19) === iso) return new Date(at).toISOString();
+        return;
+    }
     const ra = /\bretry[-_\s]?after\s*[:=]\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)?\b/i.exec(text);
     if (ra) {
         const n = Number(ra[1]);

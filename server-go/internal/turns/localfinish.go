@@ -521,10 +521,13 @@ func (t *turn) localSuccess(ctx context.Context, o *nodebridge.TurnOutcome, capt
 			localGap(t, "the captured error ends the turn without the retry shell")
 		}
 		// finalizeTurn's captured branch, before its takeover check: the
-		// formatted error (no providerId, no details), then the notice.
+		// formatted error, with reset details only for a recognized timed quota.
 		text := formatCapturedError(captured)
 		g := t.localErrorHead()
 		g.Set("error", text.Value())
+		if details := publicGenerationError(captured, time.Now()); details.Val("type") == "usage_limit" {
+			g.Set("details", details)
+		}
 		if err := t.r.Threads.Broadcast(ctx, "generation_error", jsonx.Marshal(g), nil); err != nil {
 			log.Printf("[local-finish] turn %s: generation_error: %v", p.TurnID, err)
 		}

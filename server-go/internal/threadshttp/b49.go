@@ -936,6 +936,23 @@ func (s *Service) activePathThread(r *http.Request, db *sql.DB, id string) (*jso
 	return t, err
 }
 
+// A native request is authoritative only until the next compaction. Match
+// currentNativeTokens in Node, including the case of a malformed marker.
+func nativeGaugeTokens(rows []effRow, gauge *jsonx.Object) (float64, bool) {
+	total, _ := gauge.Val("nativeContextTokens").(float64)
+	at, _ := gauge.Val("nativeContextAt").(float64)
+	if total <= 0 || at <= 0 || !safeInt(total) || !safeInt(at) {
+		return 0, false
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		if jsonx.Truthy(rows[i].meta.Val("isCompactionIndicator")) {
+			marker, err := time.Parse(time.RFC3339Nano, rows[i].createdAt)
+			return total, err == nil && int64(at) > marker.UnixMilli()
+		}
+	}
+	return total, true
+}
+
 func (s *Service) contextUsage(w http.ResponseWriter, r *http.Request, _ []byte, _ bool) error {
 	db, err := s.db()
 	if err != nil {
@@ -1001,7 +1018,10 @@ func (s *Service) contextUsage(w http.ResponseWriter, r *http.Request, _ []byte,
 	var gauge *jsonx.Object
 	ctx := r.Context()
 	gaugeWhy := ""
-	if s.IdleGauge != nil {
+	// Only Node can resolve the managed CLI's storage environment and validate its binding.
+	meta, _ := jsonx.AsObject(t.Val("metadata"))
+	nativeZcode := providerID == "zcode-acp" && t.Val("model") == model && meta != nil && meta.Val("agentContextMode") == "native" && meta.Val("agentBinding") != nil
+	if s.IdleGauge != nil && !nativeZcode {
 		gauge, gaugeWhy = s.IdleGauge(ctx, id, providerID, modelID) // G23: Node idle
 		ctx = httpx.WithDeferWhy(ctx, gaugeWhy)                     // G358: the wake says why
 	}
@@ -1023,6 +1043,12 @@ func (s *Service) contextUsage(w http.ResponseWriter, r *http.Request, _ []byte,
 	reserve, hasReserve = gauge.Val("outputReserve").(float64)
 	compact, hasCompact = gauge.Val("compactWindow").(float64)
 	own, hasOwn = gauge.Val("chatContextWindow").(float64)
+	if nativeZcode {
+		if total, ok := nativeGaugeTokens(rows, gauge); ok && window > 0 {
+			reply(jsRound(total/window*100*10)/10, total, window)
+			return nil
+		}
+	}
 	rawEffective, err := buildEffective(rows, hostZone)
 	if err != nil {
 		return err

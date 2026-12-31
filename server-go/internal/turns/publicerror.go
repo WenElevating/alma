@@ -234,6 +234,7 @@ func limitResetAt(headers map[string]string, body string, hasBody bool, now floa
 }
 
 var (
+	bigModelResetRE   = lazyre.New(`限额将在\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s*重置`)
 	retryDelayRE      = lazyre.New(`"retryDelay"\s*:\s*"([^"]+)"`)
 	usageRetryAfterRE = lazyre.New(`(?i)\bretry[-_\s]?after\s*[:=]\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)?\b`)
 	usageResetInRE    = lazyre.New(`(?i)\b(?:try again|resets?)\s+in\s+(?:(\d+)\s*(?:days?|d)\b(?:\s*(?:,\s*and\b|,|\band\b)\s*|\s+)?)?(?:(\d+)\s*(?:hours?|hrs?|h)\b(?:\s*(?:,\s*and\b|,|\band\b)\s*|\s+)?)?(?:(\d+)\s*(?:minutes?|mins?|m)\b(?:\s*(?:,\s*and\b|,|\band\b)\s*|\s+)?)?(?:(\d+)\s*(?:seconds?|secs?|s)\b)?`)
@@ -278,6 +279,16 @@ func numOr0(s string) float64 {
 // usageLimitResetFromText is retry-classify.ts's, extended with multi-day
 // durations, month-day + time formats, and latest-timestamp selection.
 func usageLimitResetFromText(text string, now float64) (string, bool) {
+	// BigModel's local wall clock is in Beijing time, even on a UTC host.
+	if bigModelUsageLimitRE.MatchString(text) {
+		if match := bigModelResetRE.FindStringSubmatch(text); len(match) == 2 {
+			at, err := time.ParseInLocation("2006-01-02 15:04:05", match[1], time.FixedZone("CST", 8*3600))
+			if err == nil && float64(at.UnixMilli()) > now {
+				return at.UTC().Format("2006-01-02T15:04:05.000Z"), true
+			}
+		}
+		return "", false
+	}
 	best := 0.0
 	hasBest := false
 	consider := func(at float64) {
@@ -513,6 +524,12 @@ func publicGenerationError(e *nodebridge.TurnError, nowT time.Time) *jsonx.Objec
 			take(&code, &hasCode, c, cok)
 		}
 		queue = append(queue, r.LastError, r.OriginalError, r.Cause)
+	}
+	if bigModelUsageLimitRE.MatchString(providerMessage + "\n" + message) {
+		// A hard quota without a valid reset is not eligible for backoff.
+		typ, hasType = "usage_limit", true
+		code, hasCode = "quota_exceeded", true
+		retryable = new(bool)
 	}
 	isRateLimit := (statusCode != nil && *statusCode == 429) || fatalProviderError(e) == "usage-limit"
 	if !isRateLimit {
