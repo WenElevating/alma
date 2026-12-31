@@ -2,7 +2,7 @@ import { once } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { describe, expect, it, vi } from 'vitest';
 import { loadAcpSdk } from './acp-sdk';
-import { AgentStages, prepareAgent } from './agent-preparation';
+import { AgentStages, prepareAgent, validAgentEffort } from './agent-preparation';
 
 /** A local, idle ACP provider with a confirmed permission and a live child. */
 function fixture() {
@@ -184,7 +184,56 @@ describe('Agent preparation', () => {
         expect(raw.connection.setSessionMode).not.toHaveBeenCalled();
     });
 
-    it('verifies first send through the real SDK with no second session or setting RPC', async () => {
+    it.each([
+        ['effort', 'default'],
+        ['reasoning_effort', 'none'],
+        ['reasoning_effort', 'ultra'],
+        ['reasoning_effort', 'persistent'],
+        ['thought_level', 'high'],
+    ])('round trips the advertised %s choice %s without treating it as unset', async (id, currentValue) => {
+        const { input, raw } = fixture();
+        const option = { id, currentValue, options: [{ value: currentValue }, { value: 'low' }] };
+        Object.assign(raw.sessionResponse, { configOptions: [option] });
+        const saved = await prepareAgent({ ...input, confirm: false });
+        if (saved.reused) throw new Error('Expected settings write');
+        expect(saved.confirmed).toBe(currentValue);
+        expect(validAgentEffort(saved.confirmed, saved.efforts)).toBe(true);
+        const confirmation = { ...input, effort: saved.confirmed, meta: { ...input.meta, agentEfforts: saved.efforts } };
+        await expect(prepareAgent(confirmation)).resolves.toEqual({ reused: true });
+        option.currentValue = '';
+        await expect(prepareAgent(confirmation)).rejects.toThrow('Live Agent settings changed');
+    });
+
+    it.each(['none', 'default'])('recognizes the ACP default %s even when omitted from the selectable levels', async currentValue => {
+        const { input, raw } = fixture();
+        Object.assign(raw.sessionResponse, { configOptions: [{ id: 'effort', currentValue, options: [{ value: 'low' }] }] });
+        const saved = await prepareAgent({ ...input, confirm: false });
+        if (saved.reused) throw new Error('Expected settings write');
+        expect(validAgentEffort(saved.confirmed, saved.efforts)).toBe(true);
+        await expect(prepareAgent({ ...input, effort: saved.confirmed, meta: { ...input.meta, agentEfforts: saved.efforts } })).resolves.toEqual({
+            reused: true,
+        });
+        await expect(prepareAgent({ ...input, confirm: false, effort: currentValue })).rejects.toThrow('Effort mismatch');
+    });
+
+    it('only accepts provider-specific choices from the same model and never accepts malformed requests', () => {
+        expect(validAgentEffort('custom', ['custom'])).toBe(true);
+        expect(validAgentEffort('custom', undefined)).toBe(false);
+        for (const value of ['', false, 0, {}, ['high']]) expect(validAgentEffort(value, [value])).toBe(false);
+    });
+
+    it('does not collapse malformed live effort or changed options into an unset selection', async () => {
+        const { input, raw } = fixture();
+        const option = { id: 'thought_level', currentValue: false as unknown, options: [{ value: '' }] };
+        Object.assign(raw.sessionResponse, { configOptions: [option] });
+        await expect(prepareAgent({ ...input, confirm: false })).rejects.toThrow();
+        await expect(prepareAgent(input)).rejects.toThrow();
+        option.currentValue = '';
+        option.options.push({ value: 'new' });
+        await expect(prepareAgent(input)).rejects.toThrow('Live Agent settings changed');
+    });
+
+    it('verifies unset DSH effort through the real SDK with no second session or setting RPC', async () => {
         // The fixture accepts only initialize and session/new. No real profile, credentials or prompt.
         const script = `require('node:readline').createInterface({input: process.stdin}).on('line', line => {
             const {method, id} = JSON.parse(line);
@@ -193,6 +242,8 @@ describe('Agent preparation', () => {
                 ? {protocolVersion: 1, agentCapabilities: {}, authMethods: []}
                 : method === 'session/new' ? {
                     sessionId: 's', models: {currentModelId: 'model', availableModels: [{modelId: 'model', name: 'Model'}]},
+                    configOptions: [{id:'reasoning_effort', name:'Effort', type:'select', currentValue:'',
+                        options:['','low','high','max'].map(value => ({value, name:value || 'Default'}))}],
                     modes: {currentModeId: 'build', availableModes: [{id: 'build', name: 'Build'}, {id: 'plan', name: 'Plan'}]}
                 } : null;
             const reply = result ? {result} : {error:{code:-32601, message:'Unexpected setting RPC'}};
@@ -213,10 +264,15 @@ describe('Agent preparation', () => {
         const { input } = fixture();
         try {
             const initial = await prepareAgent({ ...input, raw, start, current, config, confirm: false, permission: undefined });
-            expect(initial).toMatchObject({ reused: false, sessionId: 's' });
+            expect(initial).toMatchObject({ reused: false, sessionId: 's', confirmed: null, efforts: ['low', 'high', 'max'] });
+            if (initial.reused) throw new Error('Expected settings write');
             current.handlerSetUp = true;
-            const request = { ...input, raw, start, current, config: { ...config, savedAgentSession: 's' } };
+            const meta = { ...initial.permissions, agentEfforts: initial.efforts, agentEffort: initial.confirmed };
+            const request = { ...input, raw, start, current, config: { ...config, savedAgentSession: 's' }, meta, effort: initial.confirmed };
             expect(await prepareAgent(request)).toEqual({ reused: true });
+            const option = raw.sessionResponse!.configOptions![0];
+            option.currentValue = 'high';
+            await expect(prepareAgent(request)).rejects.toThrow('Live Agent settings changed');
             expect(start).toHaveBeenCalledTimes(1);
         } finally {
             const child = raw.agentProcess;

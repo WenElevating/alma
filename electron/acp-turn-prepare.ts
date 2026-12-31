@@ -203,13 +203,14 @@ export async function prepareAcpAgentForTurn(input: AcpTurnPrepareInput, deps: A
         // to any session the provider opens later; a reused session already on that value
         // is left alone.
         {
+            // A confirmed null leaves the Agent at its own default. Only legacy threads lack the field entirely.
+            const confirmed = acpConfig.agentContextMode ? agentMeta?.agentEffort : undefined;
+            const requestedEffort = confirmed === null ? undefined : typeof confirmed === 'string' ? confirmed : reasoningEffort;
             try {
-                // DSH rebuilds the effort selector after model changes. Prefer the live session's confirmed level over a stale provider catalog.
-                const requestedEffort = acpConfig.agentContextMode && typeof agentMeta?.agentEffort === 'string' ? agentMeta.agentEffort : reasoningEffort;
                 const applied = await syncAcpSessionEffort(rawModel, requestedEffort);
-                if (applied === 'config_option') console.log(`[ACP] Session effort: applied "${reasoningEffort}"`);
+                if (applied === 'config_option') console.log(`[ACP] Session effort: applied "${requestedEffort}"`);
             } catch (effortError) {
-                console.warn(`[ACP] Could not set session effort "${reasoningEffort}":`, effortError);
+                console.warn(`[ACP] Could not set session effort "${requestedEffort}":`, effortError);
             }
             try {
                 const applied = await syncAcpSessionFast(rawModel, fastMode);

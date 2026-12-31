@@ -68,7 +68,7 @@ function rig(opts: { meta?: Record<string, unknown>; saved?: string; assistantRo
     };
     const provider = { id: 'zcode-acp', type: 'acp', acpCommand: 'zcode-acp', acpArgs: [] } as never;
     const input = { provider, modelId: 'official-bigmodel-coding-plan:GLM-5.4', threadId: 't' };
-    const stages = () => deps.onProgress.mock.calls.map(call => (call[0] as { stage: string }).stage);
+    const stages = () => vi.mocked(deps.onProgress).mock.calls.map(([progress]) => progress.stage);
     return { raw, deps, input, config, stages };
 }
 
@@ -89,6 +89,20 @@ describe('an ACP turn preparation', () => {
         expect(deps.recordAcpEffortLevels).toHaveBeenCalledWith('zcode-acp', 'official-bigmodel-coding-plan:GLM-5.4', [], false);
         // A resumed, unchanged session writes nothing.
         expect(db.updateThread).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        { metadata: { agentEffort: null }, writes: 0 },
+        { metadata: { agentEffort: 'high' }, writes: 1 },
+        { metadata: {}, writes: 1 },
+    ])('keeps an explicitly unset Agent level distinct from a legacy fallback: $metadata', async ({ metadata, writes }) => {
+        const { raw, deps, input } = rig({ saved: 's', meta: { agentPermission: 'build', agentOptions: MODES, ...metadata } });
+        Object.assign(raw.sessionResponse, {
+            configOptions: [{ id: 'reasoning_effort', currentValue: '', options: ['', 'low', 'high'].map(value => ({ value })) }],
+        });
+        await prepareAcpAgentForTurn({ ...input, reasoningEffort: 'medium' }, deps);
+        expect(raw.connection.setSessionConfigOption).toHaveBeenCalledTimes(writes);
+        if (writes) expect(raw.connection.setSessionConfigOption).toHaveBeenCalledWith({ sessionId: 's', configId: 'reasoning_effort', value: 'high' });
     });
 
     it('writes the binding, with the permission it confirmed, on a first send', async () => {

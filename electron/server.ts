@@ -394,7 +394,7 @@ import {
 } from './agent-context';
 import { AgentPermissionReconciler, agentSettingsVersion, agentSettingsView, matchesAgentSettings } from './agent-plan-reconcile';
 import { DshDefaults, selectDshDefault } from './dsh-defaults';
-import { AgentStages, prepareAgent } from './agent-preparation';
+import { AgentStages, prepareAgent, validAgentEffort } from './agent-preparation';
 import { askGoalJudge, resolveGoalEvaluator, type GoalEvaluator } from './goal-evaluator';
 import { extractTrailingAcpNotices, setAcpPendingNotices } from './acp-system-prompt';
 import type { LanguageModelV3 } from '@ai-sdk/provider';
@@ -16796,8 +16796,7 @@ Write it in the same language as the user's message (or the agent's reply if the
         const requestedMode = selection?.agentContextMode ?? mode;
         if (requestedMode !== 'native' && requestedMode !== 'alma') return res.status(400).json({ error: 'INVALID_MODE' });
         const effort = Object.hasOwn(selection, 'reasoningEffort') ? selection.reasoningEffort : model === thread.model ? meta.agentEffort : null;
-        if (effort != null && !['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort as string))
-            return res.status(400).json({ error: 'INVALID_EFFORT' });
+        if (!validAgentEffort(effort, model === thread.model ? meta.agentEfforts : undefined)) return res.status(400).json({ error: 'INVALID_EFFORT' });
         const permission = selection?.permissionPreset;
         if (permission !== undefined && typeof permission !== 'string') return res.status(400).json({ error: 'INVALID_PERMISSION' });
         const changingAgent = !!saved && candidate.providerId !== saved.providerId;

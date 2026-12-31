@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { assertRecreatedDraft, permissionMetadata, permissionState, recreatedDraftId, setPermission } from './agent-context';
 import type { ACPSessionConfig } from './acp-session-manager';
 import {
+    ACP_ALMA_EFFORT_ORDER,
     findThoughtLevelConfigOption,
     getAcpCurrentModel,
     getAcpEffortValues,
@@ -66,12 +67,30 @@ function canConfirm(p: Preparation) {
     );
 }
 
+// Claude Code and Codex can report their default even when it isn't a selectable level.
+const knownEfforts = new Set<string>(['off', 'minimal', 'default', 'none', ...ACP_ALMA_EFFORT_ORDER]);
+
+/** Other provider-specific choices must come from the current model. Writes still check the live option. */
+export function validAgentEffort(value: unknown, advertised: unknown) {
+    if (value == null) return true;
+    if (typeof value !== 'string' || !value) return false;
+    return knownEfforts.has(value) || (Array.isArray(advertised) && advertised.includes(value));
+}
+
+/** DSH reports the unselected level as an empty string. Keep named levels such as "none" and "default" distinct. */
+function readAgentEffort(raw: AcpLanguageModelLike): string | null {
+    const value = findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue;
+    if (value == null || value === '') return null;
+    if (typeof value !== 'string') throw new Error('Invalid Agent effort');
+    return value;
+}
+
 /** Check the live state after initialization. No setter may repair a resumed session. */
 function confirmAgent(p: Preparation) {
     const { raw, meta, stages, model, effort, permission } = p;
     if (!canConfirm(p)) throw new Error('Agent binding changed');
     const state = permissionState(raw);
-    const currentEffort = findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue ?? null;
+    const currentEffort = readAgentEffort(raw);
     if (
         (model !== 'default' && getAcpCurrentModel(raw) !== model) ||
         (effort ?? null) !== currentEffort ||
@@ -133,11 +152,10 @@ export async function prepareAgent(p: Preparation) {
         p.verify();
         return confirmAgent(p);
     }
-    const value = findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue;
     return {
         reused: false,
         sessionId: raw.sessionId,
-        confirmed: typeof value === 'string' && value ? value : null,
+        confirmed: readAgentEffort(raw),
         efforts: getAcpEffortValues(raw.sessionResponse).filter(Boolean),
         permissions: permissionMetadata(meta, state, previous === 'plan' && !p.changingAgent ? undefined : previous),
     } as const;
