@@ -305,6 +305,12 @@ func (a *App) cvCompactNow() {
 	if cl == nil || id == "" {
 		return
 	}
+	// An agent working a turn would only answer "busy": a calm notice now,
+	// and no request (compact_notice.go).
+	if a.cmpCompactBusy(id) {
+		a.cv.gaugeErr, a.cv.gaugeNotice = cmpCompactBusyNotice(), true
+		return
+	}
 	model := a.pickModel()
 	if a.cmp.compacting == nil {
 		a.cmp.compacting = map[string]bool{}
@@ -319,6 +325,8 @@ func (a *App) cvCompactNow() {
 			switch {
 			case err != nil:
 				a.cv.gaugeErr, a.cv.gaugeNotice = err.Error(), false
+			case !res.Success && cmpCompactRefusal(res.Code) != "":
+				a.cv.gaugeErr, a.cv.gaugeNotice = cmpCompactRefusal(res.Code), true
 			case !res.Success && res.Code == "nothing_to_compact":
 				a.cv.gaugeErr, a.cv.gaugeNotice = i18n.T("chat.contextUsage.nothingToCompact", "Nothing left to compact"), true
 			case !res.Success:

@@ -3,6 +3,7 @@ import {
     RECOVERY_MAX_ATTEMPTS,
     countRecentRecoveryAttempts,
     keepGeneratingAcrossShutdown,
+    recoveryAnswersAgain,
     resumeSubagentsVisibly,
     shouldResumeAfterRestart,
     startRecoveryTurn,
@@ -248,5 +249,20 @@ describe('countRecentRecoveryAttempts (Discord: radishzz, zvc — crash-loop cir
             { message: recovMsg, metadata: recovMeta, timestamp: iso(15) },
         ];
         expect(countRecentRecoveryAttempts(rows, now)).toBe(0);
+    });
+});
+
+describe('recoveryAnswersAgain (a native agent cut off before its turn began)', () => {
+    it("answers the user's message again instead of noting the restart", () => {
+        expect(recoveryAnswersAgain({ native: true, newestRole: 'user' })).toBe(true);
+    });
+
+    it('keeps the restart note when the agent was mid-answer: its session holds the history', () => {
+        expect(recoveryAnswersAgain({ native: true, newestRole: 'assistant' })).toBe(false);
+    });
+
+    it("does not apply on Alma's own pipeline, which replays the thread", () => {
+        expect(recoveryAnswersAgain({ native: false, newestRole: 'user' })).toBe(false);
+        expect(recoveryAnswersAgain({ native: true })).toBe(false);
     });
 });

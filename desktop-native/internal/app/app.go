@@ -66,6 +66,8 @@ type threadState struct {
 	err               string
 	lastError         string
 	lastErrKey        string // the provider whose key the last error refused (a1_main.go)
+	lastErrCode       string // the agent lifecycle contract's code for lastError, when it had one (agent_error_codes.go)
+	lastErrAttempts   int    // how many agent preparations that failure followed
 	errDetailOpen     bool   // progressive disclosure for raw error payloads (a1_main.go)
 	unseenBelow       int    // information scent: new messages arrived while scrolled away from bottom
 	lastStreamAt      time.Time

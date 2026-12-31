@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import type { AcpLanguageModelLike, AcpSessionResponseLike } from './acp-session-model';
 import type { DatabaseService } from './database-sqlite';
 
@@ -292,4 +293,52 @@ export function protectNativeInput(raw: unknown, thread: string) {
     model.doGenerate = async () => {
         throw new Error('Native agent requires an explicit chat turn');
     };
+}
+
+/**
+ * Whether this turn's native input has left. A preparation that failed before
+ * it did never reached the agent, so the turn may start over; one that failed
+ * after it may not (the input goes out once).
+ */
+export function nativeInputDispatched(thread: string): boolean {
+    const input = currentInput.getStore();
+    return !!input && input.thread === thread && input.sent;
+}
+
+/**
+ * The user message a native retry answers, read from the thread's rows: a
+ * regenerate from the end answers the last one; a retry of an assistant row,
+ * the user message before it (that row itself when it names a user's). None
+ * when the thread has nothing to answer.
+ */
+export function nativeRetryTarget<T extends { id?: unknown; message?: unknown }>(rows: readonly T[], retryOfMessageId?: string | null): T | null {
+    const isUser = (row: T) => (row.message as { role?: unknown } | undefined)?.role === 'user';
+    const end = retryOfMessageId ? rows.findIndex(row => row.id === retryOfMessageId) : rows.length - 1;
+    for (let i = end; i >= 0; i--) if (isUser(rows[i])) return rows[i];
+    return null;
+}
+
+/** The id a bridge reports when it recreated a missing session blank under the same id (ZCode keeps a session only once its first turn ran). */
+export function recreatedDraftId(sessionResponse: unknown): string | undefined {
+    const id = (sessionResponse as { _meta?: { almaRecreatedSessionId?: unknown } } | undefined)?._meta?.almaRecreatedSessionId;
+    return typeof id === 'string' && id ? id : undefined;
+}
+
+/**
+ * A recreated session may stand in for the saved one only as a provable draft:
+ * the same id as the live session, a real mode that is not plan, and the
+ * mode list the thread already knew. Anything else is a session Alma cannot
+ * vouch for; the caller separately proves the thread holds no agent history.
+ */
+export function assertRecreatedDraft(raw: AcpLanguageModelLike, meta: Record<string, unknown> | undefined): { initialMode: string; options: string[] } {
+    const state = permissionState(raw);
+    if (
+        recreatedDraftId(raw.sessionResponse) !== raw.sessionId ||
+        !state.current ||
+        state.current === 'plan' ||
+        !state.options.includes(state.current) ||
+        !isDeepStrictEqual(meta?.agentOptions, state.options)
+    )
+        throw new Error('Unverified ZCode draft');
+    return { initialMode: state.current, options: state.options };
 }

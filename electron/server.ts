@@ -372,12 +372,7 @@ import { getRemoteDaemon, disposeRemoteDaemon } from './remote/daemonManager';
 import { getSnapshotService, setSnapshotIgnoreModeReader, snapshotIgnoreModeFromSettingsJson } from './snapshotService';
 import { resolveAcpSpawn } from './acp-utils';
 import {
-    syncAcpSessionModel,
-    syncAcpSessionEffort,
-    syncAcpSessionFast,
-    usesModelConfigOption,
     acpSupportsFast,
-    getAcpCurrentModel,
     getAcpEffortValues,
     acpEffortCapabilities,
     sameAcpEffortLevels,
@@ -390,17 +385,17 @@ import { acpMappedModelIds, resolveAcpProxyModel } from './acp-proxy-model';
 import { acpReplayBudgetBytes, acpReplayBudgetTokens, boundAcpReplayMessages } from './acp-replay-budget';
 import {
     agentMode,
+    nativeInputDispatched,
+    nativeRetryTarget,
     runNativeTurn,
     steerNativeTurn,
-    permissionMetadata,
     persistAgentPermission,
-    restoreAgentPermission,
     type AgentBinding,
 } from './agent-context';
 import { AgentPermissionReconciler, agentSettingsVersion, agentSettingsView, matchesAgentSettings } from './agent-plan-reconcile';
 import { DshDefaults, selectDshDefault } from './dsh-defaults';
-import { findThoughtLevelConfigOption } from './acp-session-model';
 import { AgentStages, prepareAgent } from './agent-preparation';
+import { askGoalJudge, resolveGoalEvaluator, type GoalEvaluator } from './goal-evaluator';
 import { extractTrailingAcpNotices, setAcpPendingNotices } from './acp-system-prompt';
 import type { LanguageModelV3 } from '@ai-sdk/provider';
 import { acpSummaryLanguageModelV3 } from './acp-summary-model';
@@ -411,32 +406,10 @@ import { disposeAcpProvider } from './acp-dispose';
 import { resolvePresentationRenderer } from './presentations/rendererInstall';
 import { autoStreamIdleTimeoutMs } from './stream-idle-timeout';
 import { renderPresentationPreview } from './presentations/preview';
+import { prepareAcpAgentForTurn, type AcpTurnPrepareDeps } from './acp-turn-prepare';
+import { AGENT_START_MAX_ATTEMPTS } from '../shared/lib/agentLifecycle';
+import { AgentLifecycleError, describeAgentAttempts, nextAgentAttemptDelayMs, runWithAgentAttempt } from './agent-lifecycle';
 
-/**
- * Apply an ACP `session/set_config_option` (configId/value) on a live provider session.
- * `@mcpc-tech/acp-ai-provider` only wraps `session/set_model`; agents like agy-acp expose
- * the model purely as a config option, so we reach the underlying SDK connection.
- */
-async function setAcpSessionConfigOption(acpProvider: unknown, configId: string, value: string): Promise<void> {
-    const model = (
-        acpProvider as {
-            model?: {
-                connection?: { setSessionConfigOption?: (params: { sessionId: string; configId: string; value: string }) => Promise<unknown> } | null;
-                sessionId?: string | null;
-                sessionResponse?: { configOptions?: unknown[] } | null;
-            } | null;
-        }
-    ).model;
-    const connection = model?.connection;
-    const sessionId = model?.sessionId;
-    if (!connection || typeof connection.setSessionConfigOption !== 'function' || !sessionId) {
-        throw new Error('ACP session/set_config_option unavailable: no live session connection');
-    }
-    const result = (await connection.setSessionConfigOption({ sessionId, configId, value })) as { configOptions?: unknown[] } | null | undefined;
-    if (model?.sessionResponse && Array.isArray(result?.configOptions)) {
-        model.sessionResponse.configOptions = result.configOptions;
-    }
-}
 import { performance } from 'node:perf_hooks';
 import fontList from 'font-list';
 import { parse as bestEffortJsonParse } from 'best-effort-json-parser';
@@ -903,7 +876,9 @@ import {
     keepGeneratingAcrossShutdown,
     shouldResumeAfterRestart,
     resumeSubagentsVisibly,
+    recoveryAnswersAgain,
     startRecoveryTurn,
+    type RecoveryTurnDeps,
 } from './startupRecovery';
 import { captureInteractiveTurnSettings, inheritTurnSettings, type InheritableTurnSettings } from './turnSettingsInheritance';
 import { isPickerlessSend, resolveClientToolSelection } from './clientToolSelection';
@@ -971,8 +946,8 @@ import * as worktrunkService from './worktrunkService';
 import * as githubService from './githubService';
 import * as conflictResolver from './conflictResolver';
 import { AGY_SUBAGENT_TASK_PREFIX } from './acp-agy-subagents';
-import { AcpAgentStartError, acpSessionManager, agentLaunch, convertMcpServersToACPFormat, type ACPSessionConfig, type ACPToolExecutionResult } from './acp-session-manager';
-import { runZcodeNativeCompact, resolveZcodeCliEntry } from './zcode-native-compact';
+import { acpSessionManager, agentLaunch, convertMcpServersToACPFormat, type ACPSessionConfig, type ACPToolExecutionResult } from './acp-session-manager';
+import { isZcodeAcpThread, runZcodeNativeCompact, resolveZcodeCliEntry } from './zcode-native-compact';
 import { currentNativeTokens, nativeZcodeUsage, transcriptCompactSettings } from './zcode-context-usage';
 import { SubagentTranscriptReader, readSubagentRun } from './acp-subagent-transcript';
 import { createDefaultSubagentService } from './subagents';
@@ -1570,11 +1545,22 @@ function providerStatusCode(error: unknown): number | undefined {
 }
 
 
+/** AGENT_NOT_CONFIGURED by its cause: an agent thread's turn that cannot start. */
+const AGENT_NOT_CONFIGURED_TEXT = {
+    configuring: 'The agent is being configured. Try again in a moment.',
+    'model-mismatch': 'This conversation runs on its own agent; the selected model cannot stand in for it.',
+    'not-in-catalog': 'The agent this conversation is bound to is not available. Reconnect it in Settings.',
+} as const;
+
 /**
  * Check if an error is retryable (network errors, rate limits, server errors).
  */
 function isRetryableError(error: unknown): boolean {
     if (!(error instanceof Error)) return false;
+    // An agent that failed while being prepared: retryable by its contract code.
+    // The turn's input has not left, so the loop may start over (a native agent
+    // included); the loop asks nativeInputDispatched before it does.
+    if (error instanceof AgentLifecycleError) return error.retryable;
     const msg = error.message || '';
     // An endpoint refused the turn's images; the retry withholds them.
     if (msg === IMAGE_INPUT_REJECTED) return true;
@@ -14638,176 +14624,13 @@ Write it in the same language as the user's message (or the agent's reply if the
                 if (!options?.threadId) {
                     throw new Error('Thread ID is required for ACP provider');
                 }
-                const acpConfig = await this.buildAcpSessionConfig(provider, modelId, options.workspacePath, options.threadId);
-                const agentMeta = databaseService.getThreadById(options.threadId)?.metadata as Record<string, unknown> | undefined;
-                if (acpConfig.agentContextMode && agentMeta?.agentBinding && !acpConfig.savedAgentSession)
-                    throw new Error('Agent binding changed, create a new conversation');
-
-                const acpProvider = await acpSessionManager.getOrCreateSession(options.threadId, provider.id, acpConfig);
-                // Key the agent's reported context window (usage_update.size) to the model the
-                // gauge and compactor look up — Alma's id, before display-name normalization.
-                acpSessionManager.setSessionModel(options.threadId, provider.id, modelId, acpConfig.compactWindow);
-
-                // Clean up other ACP sessions for this thread to free resources
-                await acpSessionManager.cleanupOtherProvidersForThread(options.threadId, provider.id);
-                // go-bridge(turns) B102: Node runs this one (a retry of a Go turn), so the
-                // Go server's agent for the thread gives way.
-                await acpSessionManager.cleanupGoSessions(options.threadId);
-
-                // Initialize the session explicitly to ensure the connection is established
-                // This also allows us to set up the command handler after the client is ready
-                try {
-                    await acpSessionManager.startSession(options.threadId, provider.id);
-                } catch (initError) {
-                    // An agent that could not start: the turn says so (Discord: tovelo).
-                    if (acpConfig.agentContextMode || initError instanceof AcpAgentStartError) throw initError;
-                    console.error('[ACP] Error initializing session:', initError);
-                    // Continue anyway - the session might still work
-                }
-                // Set up the session update handler OUTSIDE the try above: an initSession
-                // failure must not silently skip it (chat still works via the provider's lazy
-                // reconnect in doStream, but the notification capture — slash commands, tool
-                // results, subagent parentage — would be dead for the whole session).
-                // If the client isn't ready yet (init failed / lazy connect), retry shortly.
-                {
-                    const threadIdForSetup = options.threadId;
-                    const providerIdForSetup = provider.id;
-                    const setupOk = acpSessionManager.setupSessionUpdateHandler(threadIdForSetup, providerIdForSetup);
-                    if (!setupOk) {
-                        let attempts = 0;
-                        const retrySetup = () => {
-                            attempts++;
-                            const ok = acpSessionManager.setupSessionUpdateHandler(threadIdForSetup, providerIdForSetup);
-                            if (!ok && attempts < 5) {
-                                setTimeout(retrySetup, 2000);
-                            }
-                        };
-                        setTimeout(retrySetup, 2000);
-                    }
-                }
-
-                // Normalize model ID - handle cases where display name was used instead of actual ID
-                // e.g., "Default (recommended)" -> "default", "Opus" -> "opus"
-                // agy-acp is exempt: its model option *values* are display names ("Gemini 3 Pro"),
-                // and that exact string is what session/set_config_option expects back.
-                const isAgyAcp = provider.acpCommand === 'agy-acp';
-                // The CLI's own `agy acp` too: its ids are what it listed, and the first word
-                // of one is another model or none (Discord: 思维怪怪). Same for `dsh` whose
-                // option values are opaque JSON tuples `["provider","model"]` (X: @CNSA0422).
-                const keepsModelId = isAgyCommand(provider.acpCommand) || isDshCommand(provider.acpCommand) || modelId.startsWith('[');
-                let normalizedModelId = modelId;
-                if (!keepsModelId && (modelId.includes('(') || /^[A-Z]/.test(modelId))) {
-                    // Extract the first word and lowercase it
-                    normalizedModelId = modelId.split(/[\s(]/)[0].toLowerCase();
-                    console.log(`[ACP] Normalized model ID: "${modelId}" -> "${normalizedModelId}"`);
-                }
-
-                const acpModel = acpProvider.languageModel();
-                const rawModel = acpModel as unknown as AcpLanguageModelLike;
-                if (isAgyAcp && !usesModelConfigOption(rawModel)) {
-                    // Older agy-acp builds have no session/set_model and omit configOptions from
-                    // session/new; apply the model via session/set_config_option directly. Don't
-                    // hand the id to languageModel(): the provider would replay it through
-                    // unstable_setSessionModel on the next (re)connect and fail the whole session start.
-                    if (normalizedModelId !== 'default') {
-                        try {
-                            await setAcpSessionConfigOption(acpProvider, 'model', normalizedModelId);
-                            console.log(`[ACP] Applied agy-acp model config option: ${normalizedModelId}`);
-                        } catch (setOptionError) {
-                            console.warn(`[ACP] Could not set agy-acp model "${normalizedModelId}":`, setOptionError);
-                        }
-                    }
-                } else {
-                    // Push the selected model to the agent on every turn (a reused, persisted session
-                    // never re-runs the provider's own session setup, so a mid-thread switch would
-                    // otherwise never reach the agent). Current Claude Code adapters only accept a
-                    // model through the "model" config option (session/set_config_option) — they no
-                    // longer implement session/set_model, which is all acp-ai-provider's setModel()
-                    // speaks — so syncAcpSessionModel picks the method the agent advertised and
-                    // re-applies it to any session the provider opens later. The id is deliberately NOT
-                    // handed to languageModel(id): the provider would replay it via session/set_model
-                    // when it opens a new session, which config-option agents reject (failing the turn).
-                    try {
-                        const method = await syncAcpSessionModel(rawModel, normalizedModelId);
-                        console.log(
-                            `[ACP] Session model: requested "${normalizedModelId}" via ${method}; agent reports "${getAcpCurrentModel(rawModel) ?? 'unknown'}"`
-                        );
-                    } catch (setModelError) {
-                        if (acpConfig.agentContextMode) throw setModelError;
-                        console.warn(`[ACP] Could not set session model "${normalizedModelId}":`, setModelError);
-                    }
-                }
-
-                // Thinking depth: after the model, whose own effort option the agent advertises
-                // (Claude Code "effort", codex-acp "reasoning_effort"). Re-applied, like the model,
-                // to any session the provider opens later; a reused session already on that value
-                // is left alone.
-                {
-                    const rawModel = acpModel as unknown as AcpLanguageModelLike;
-                    try {
-                        // DSH rebuilds the effort selector after model changes. Prefer the live session's confirmed level over a stale provider catalog.
-                        const requestedEffort =
-                            acpConfig.agentContextMode && typeof agentMeta?.agentEffort === 'string' ? agentMeta.agentEffort : options.reasoningEffort;
-                        const applied = await syncAcpSessionEffort(rawModel, requestedEffort);
-                        if (applied === 'config_option') console.log(`[ACP] Session effort: applied "${options.reasoningEffort}"`);
-                    } catch (effortError) {
-                        console.warn(`[ACP] Could not set session effort "${options.reasoningEffort}":`, effortError);
-                    }
-                    try {
-                        const applied = await syncAcpSessionFast(rawModel, options?.fastMode);
-                        if (applied === 'config_option') console.log(`[ACP] Session Fast: applied ${options?.fastMode}`);
-                    } catch (fastError) {
-                        console.warn(`[ACP] Could not set session Fast ${options?.fastMode}:`, fastError);
-                    }
-                    if (rawModel.sessionResponse) {
-                        this.recordAcpEffortLevels(
-                            provider.id,
-                            modelId,
-                            getAcpEffortValues(rawModel.sessionResponse),
-                            acpSupportsFast(rawModel.sessionResponse)
-                        );
-                    }
-                }
-
-                if (acpConfig.agentContextMode) {
-                    if (!rawModel.sessionId || (modelId !== 'default' && getAcpCurrentModel(rawModel) !== normalizedModelId))
-                        throw new Error('Agent model not confirmed');
-                    if (acpConfig.savedAgentSession && acpConfig.savedAgentSession !== rawModel.sessionId) throw new Error('Agent could not resume');
-                    const state = await restoreAgentPermission(rawModel, agentMeta?.agentPermission, provider.acpCommand, agentMeta?.agentPermissionBeforePlan);
-                    // A verified overlay transition can happen while Alma was offline. Other
-                    // mismatches (including an unsupported or removed preset) still block the turn.
-                    const planTransition = provider.acpCommand === 'zcode-acp' && (agentMeta?.agentPermission === 'plan' || state.current === 'plan');
-                    if (
-                        agentMeta?.agentPermission &&
-                        ((!planTransition && state.current !== agentMeta.agentPermission) || !state.current || !state.options.includes(state.current))
-                    )
-                        throw new Error('Agent permissions changed');
-                    if (agentMeta?.agentEffort && findThoughtLevelConfigOption(rawModel.sessionResponse)?.currentValue !== agentMeta.agentEffort)
-                        throw new Error('Agent effort changed');
-                    const storedOptions = Array.isArray(agentMeta?.agentOptions) ? agentMeta.agentOptions : [];
-                    const permissionsChanged =
-                        state.options.length > 0 &&
-                        (agentMeta?.agentPermission !== state.current || JSON.stringify(storedOptions) !== JSON.stringify(state.options));
-                    if (!acpConfig.savedAgentSession || permissionsChanged) {
-                        const updated = databaseService.updateThread(options.threadId, {
-                            metadata: {
-                                ...(!acpConfig.savedAgentSession
-                                    ? {
-                                          agentBinding: {
-                                              providerId: provider.id,
-                                              sessionId: rawModel.sessionId,
-                                              cwd: acpConfig.cwd,
-                                              command: provider.acpCommand,
-                                          },
-                                      }
-                                    : {}),
-                                ...(permissionsChanged ? permissionMetadata(agentMeta, state) : {}),
-                            } as never,
-                        });
-                        if (updated && permissionsChanged) this.broadcastThreadSync('thread_updated', updated);
-                    }
-                }
-                model = acpModel;
+                // Spawn, initialize, load or create the session and confirm its settings
+                // against the thread's binding: one lifecycle, reported stage by stage
+                // (acp-turn-prepare.ts).
+                model = await prepareAcpAgentForTurn(
+                    { provider, modelId, threadId: options.threadId, workspacePath: options.workspacePath, reasoningEffort: options.reasoningEffort, fastMode: options.fastMode },
+                    this.acpTurnPrepareDeps()
+                );
                 break;
             }
             default:
@@ -14870,6 +14693,19 @@ Write it in the same language as the user's message (or the agent's reply if the
         }
 
         return model;
+    }
+
+    /** What an ACP turn's preparation needs from this server (acp-turn-prepare.ts). */
+    private acpTurnPrepareDeps(): AcpTurnPrepareDeps {
+        return {
+            buildAcpSessionConfig: (provider, modelId, workspacePath, id) => this.buildAcpSessionConfig(provider, modelId, workspacePath, id),
+            recordAcpEffortLevels: (providerId, modelId, values, fast) => this.recordAcpEffortLevels(providerId, modelId, values, fast),
+            onProgress: progress => {
+                // A side session (the summariser's, the goal judge's) is no thread a client shows.
+                if (!progress.threadId.includes('#')) this.broadcastThreadSync('agent_prepare_progress', progress);
+            },
+            onThreadUpdated: row => this.broadcastThreadSync('thread_updated', row),
+        };
     }
 
     private hostedProviderToolMiddleware?: ReturnType<typeof createHostedProviderToolMiddleware>;
@@ -18215,12 +18051,14 @@ Write it in the same language as the user's message (or the agent's reply if the
      */
     /**
      * ZCode 手动压缩优先调用 ZCode 原生 `session/compact`（直接作用于底层 ZCode 会话，不更换 sessionId）。
-     * 原生压缩不可用时返回 { handled: false }，由调用方回退到 Alma 的摘要压缩器。
+     * 原生压缩不可用时返回 { handled: false }，由调用方回退到 Alma 的摘要压缩器；
+     * nativeOnly（agent 自己保存历史的 native 线程）时不回退：busy、没有会话、桥不可用都直接给出结构化结果。
      */
     private async tryZcodeNativeCompact(
         threadId: string,
         contextWindow: number,
-        dbMessages: { id: string; message: UIMessage; metadata?: Record<string, unknown> }[]
+        dbMessages: { id: string; message: UIMessage; metadata?: Record<string, unknown> }[],
+        nativeOnly = false
     ): Promise<{ handled: boolean; status: number; body: Record<string, unknown> }> {
         const thread = databaseService.getThreadById(threadId);
         const modelParsed = parseModelString(thread?.model || '');
@@ -18230,7 +18068,12 @@ Write it in the same language as the user's message (or the agent's reply if the
         if (modelParsed?.providerId !== 'zcode-acp' && binding?.providerId !== 'zcode-acp') {
             return { handled: false, status: 200, body: {} };
         }
-        if (this.activeGenerations.has(threadId)) return { handled: false, status: 200, body: {} };
+        if (this.activeGenerations.has(threadId)) {
+            // A turn is running in the agent: its session is busy, and nothing is gained by waiting on a summariser.
+            return nativeOnly
+                ? { handled: true, status: 200, body: { success: false, compactedCount: 0, savedTokens: 0, code: 'busy', error: 'Session is busy' } }
+                : { handled: false, status: 200, body: {} };
+        }
 
         const sessionKey = acpSessionManager.sessionKeyOf(threadId, 'zcode-acp');
         const goPost = acpSessionManager.goSessions();
@@ -18275,6 +18118,14 @@ Write it in the same language as the user's message (or the agent's reply if the
                 compactedMessageCount: 0,
                 success: false,
             });
+            if (nativeOnly) {
+                // No bridge held the session. Without a saved session id there is nothing of the agent's to compact;
+                // with one, the agent could not be started to load it. Neither is a job for the summariser.
+                const body = !zcodeSessionId
+                    ? { success: false, compactedCount: 0, savedTokens: 0, code: 'nothing_to_compact', error: 'Nothing to compact' }
+                    : { success: false, compactedCount: 0, savedTokens: 0, code: 'native_unavailable', error: outcome.message || 'The agent is not running' };
+                return { handled: true, status: 200, body };
+            }
             return { handled: false, status: 200, body: {} };
         }
         if (!outcome.ok || outcome.state === 'skipped') {
@@ -18393,6 +18244,24 @@ Write it in the same language as the user's message (or the agent's reply if the
 
             const dbMessages = databaseService.getActivePathMessages(threadId);
 
+            // A ZCode thread whose agent keeps its own history (native mode) compacts
+            // in ZCode or not at all: a summary Alma writes never reaches that agent,
+            // and its indicator would have the live session replaced at the next turn.
+            // Decided first, so a busy agent or a short thread answers at once rather
+            // than after a summariser was built (zcode-native-compact.ts).
+            if (isZcodeAcpThread(thread) && agentMode(thread.metadata) === 'native') {
+                const requested = typeof req.body?.model === 'string' ? parseModelString(req.body.model) : null;
+                const conversation = requested ?? parseModelString(thread.model || '');
+                const contextWindow = conversation
+                    ? effectiveContextWindow(
+                          contextLimitKey(conversation.providerId, conversation.modelId),
+                          (await resolveModelCapabilities(conversation.providerId, conversation.modelId, { forApiResponse: false, threadId: thread.id })).contextWindow
+                      )
+                    : 0;
+                const native = await this.tryZcodeNativeCompact(threadId, contextWindow, dbMessages, true);
+                return res.status(native.status).json(native.body);
+            }
+
             // Build the effective message list — the same view the LLM sees in
             // generateChatResponse (ONE shared rulebook: compaction-view.ts).
             // Feeding raw db messages here would re-summarize dead compacted
@@ -18451,10 +18320,12 @@ Write it in the same language as the user's message (or the agent's reply if the
             const modelCapabilities = await resolveModelCapabilities(conversationParsed.providerId, conversationParsed.modelId, { forApiResponse: false, threadId: thread.id });
             const contextWindow = effectiveContextWindow(contextLimitKey(conversationParsed.providerId, conversationParsed.modelId), modelCapabilities.contextWindow);
 
-            // ZCode 会话优先走原生 `session/compact`（直接压缩底层 ZCode 会话，不换 sessionId，也不需要 Alma 摘要模型）。
-            // 必须在创建 summaryAiModel 之前尝试：acpSummaryModel 会初始化/切换 ACP 模型，白白消耗资源。
-            if (conversationParsed.providerId === 'zcode-acp' || parseModelString(thread.model || '')?.providerId === 'zcode-acp') {
-                const native = await this.tryZcodeNativeCompact(threadId, contextWindow, dbMessages);
+            // A ZCode thread on Alma's pipeline (alma mode, or one from before modes)
+            // prefers its native `session/compact` — the live session, not a summary —
+            // and falls back to the summariser when no bridge holds it. Before the
+            // summary model is built: acpSummaryModel would start an agent for nothing.
+            if (isZcodeAcpThread(thread)) {
+                const native = await this.tryZcodeNativeCompact(threadId, contextWindow, dbMessages, false);
                 if (native.handled) {
                     return res.status(native.status).json(native.body);
                 }
@@ -26385,6 +26256,11 @@ Write it in the same language as the user's message (or the agent's reply if the
      * by threads-rt `goal-written` after Go wrote the goal.
      */
     private startGoalTurn(threadId: string, model: unknown, goal: GoalState, goBusy?: boolean): boolean {
+        // An agent thread's opening turn runs on the agent it is bound to: the
+        // composer's pick at the time may not stand in for it (generateChatResponse
+        // would refuse it).
+        const thread = databaseService.getThreadById(threadId);
+        if (agentMode(thread?.metadata)) model = thread?.model;
         if (!model || (goBusy === undefined ? this.threadBusy(threadId, 'goal start') : this.goDecidedBusy('goal start', threadId, goBusy))) {
             return false;
         }
@@ -26479,13 +26355,12 @@ Write it in the same language as the user's message (or the agent's reply if the
         let verdict: EvaluatorVerdict = UNAVAILABLE_VERDICT;
         try {
             const toolModel = await getEffectiveToolModel();
-            const parsed = toolModel.model ? parseModelString(toolModel.model) : null;
-            if (parsed) {
-                const aiModel = await getAIModelByProviderId(parsed.providerId, parsed.modelId);
-                if (aiModel) {
-                    const result = await generateText({ model: aiModel, prompt: buildEvaluatorPrompt(goal.condition, transcript) });
-                    verdict = parseVerdict(result.text);
-                }
+            // Judged by the thread's own agent's model when it runs on one, else
+            // the tool model (goal-evaluator.ts).
+            const evaluator = resolveGoalEvaluator(thread, toolModel.model);
+            if (evaluator) {
+                const text = await askGoalJudge(() => this.goalJudgeAnswer(evaluator, thread, buildEvaluatorPrompt(goal.condition, transcript)));
+                verdict = parseVerdict(text);
             }
         } catch (err) {
             console.warn('[Goal] evaluator call failed, no verdict:', err);
@@ -26493,6 +26368,26 @@ Write it in the same language as the user's message (or the agent's reply if the
         }
 
         this.finishGoalEvaluation(threadId, goal, verdict, thread.model);
+    }
+
+    /**
+     * The goal judge's answer. An agent's model is asked in a session of its
+     * own (acpSummaryModel: started for the call, stopped after it, holding
+     * nothing of the conversation it judges); any other model, directly.
+     */
+    private async goalJudgeAnswer(evaluator: GoalEvaluator, thread: { id: string; workspaceId?: string | null }, prompt: string): Promise<string> {
+        let aiModel: LanguageModel | null | undefined;
+        if (evaluator.source === 'agent') {
+            const provider = databaseService.getProviderByIdFromDatabaseOnly(evaluator.providerId);
+            if (!provider) throw new Error(`No provider ${evaluator.providerId} for the goal judge`);
+            const workspacePath = thread.workspaceId ? databaseService.getWorkspaceById(thread.workspaceId)?.path : undefined;
+            aiModel = this.acpSummaryModel(provider, evaluator.modelId, thread.id, workspacePath);
+        } else {
+            aiModel = await getAIModelByProviderId(evaluator.providerId, evaluator.modelId);
+        }
+        if (!aiModel) throw new Error(`No judge model for ${evaluator.model}`);
+        const result = await generateText({ model: aiModel, prompt });
+        return result.text;
     }
 
     /**
@@ -32684,6 +32579,9 @@ ${memoryList}`;
             providerId: attempt.activeProviderId,
             error: publicError.message,
             details: publicError,
+            // An agent's failure names its contract code under `agent` (never
+            // `code`, which is a provider's own error code), so a client can word it.
+            ...(error instanceof AgentLifecycleError ? { agent: error.detail() } : {}),
         };
         if (errorEndByGo?.deferred) {
             // Lifecycle slice D4: Go broadcasts it after its end state.
@@ -35148,21 +35046,105 @@ ${memoryList}`;
         const thread = databaseService.getThreadById(threadId);
         const mode = agentMode(thread?.metadata);
         if (mode) {
-            if (
-                this.configuringAgents.has(threadId) ||
-                !model ||
-                model !== thread?.model ||
-                !this.agentCatalog().some(a => a.providerId + ':' + a.model === model)
-            ) {
-                this.broadcastThreadSync('generation_error', { threadId, error: '请确认当前会话的 Agent 设置' });
+            // An agent thread runs on the agent it is bound to, never on a stand-in a
+            // recovery or a goal picked: refused by code, and the thread settles.
+            const refusal = this.agentTurnRefusal(threadId, thread, model);
+            if (refusal) {
+                this.refuseAgentTurn(threadId, new AgentLifecycleError('AGENT_NOT_CONFIGURED', AGENT_NOT_CONFIGURED_TEXT[refusal]));
                 return;
             }
             if (mode === 'native') {
-                const nativeInput = await this.resolveNativeTurnInput(userMessage);
+                // A send brings its input; a retry (regenerate, retry of a row) brings
+                // none, and answers the thread's own user message again.
+                const nativeInput = userMessage ? await this.resolveNativeTurnInput(userMessage) : await this.resolveNativeRetryInput(threadId, opts);
+                if (!nativeInput) throw new Error('Original user input required');
                 return runNativeTurn(threadId, nativeInput, execute);
             }
         }
         return execute();
+    }
+
+    /** Why an agent thread's turn cannot start on `model`; undefined when it can. */
+    private agentTurnRefusal(
+        threadId: string,
+        thread: { model?: string | null } | undefined,
+        model: string
+    ): keyof typeof AGENT_NOT_CONFIGURED_TEXT | undefined {
+        if (this.configuringAgents.has(threadId)) return 'configuring';
+        if (!model || model !== thread?.model) return 'model-mismatch';
+        if (!this.agentCatalog().some(a => a.providerId + ':' + a.model === model)) return 'not-in-catalog';
+        return undefined;
+    }
+
+    /**
+     * A turn refused before it began. Nothing live holds the thread, so it
+     * settles as a reset (never a "turn finished", postmortem 012) — a client
+     * that had marked it generating must not stay there — and the refusal goes
+     * out with its contract code.
+     */
+    private refuseAgentTurn(threadId: string, refusal: AgentLifecycleError): void {
+        if (!this.genHas('agent refusal', threadId)) {
+            databaseService.updateThread(threadId, { isGenerating: false });
+            this.broadcastThreadSync('thread_generating', { id: threadId, isGenerating: false, reason: 'reset' });
+        }
+        console.warn(`[Agent] turn on ${threadId} refused: ${refusal.code} (${refusal.message})`);
+        this.broadcastThreadSync('generation_error', { threadId, error: refusal.message, agent: refusal.detail() });
+    }
+
+    /**
+     * The wait before an agent's preparation is tried again. The notice counts
+     * down on every client (layer 'agent'); the turn's controller is a new one,
+     * as after any retry. Returns with the thread either still held by this
+     * turn or given up (stopped, superseded): the caller asks genHolds.
+     */
+    private async retryAgentPreparation(
+        threadId: string,
+        turn: TurnContext,
+        opts: GenerateChatResponseOptions | undefined,
+        failure: AgentLifecycleError,
+        failedAttempt: number
+    ): Promise<void> {
+        const delay = nextAgentAttemptDelayMs(failedAttempt);
+        console.log(`[Agent] ${threadId}: ${failure.code} on preparation ${failedAttempt}/${AGENT_START_MAX_ATTEMPTS}; trying again in ${delay}ms`);
+        turn.retryStatusShown = true;
+        this.broadcastThreadSync(
+            'generation_retry',
+            buildRetryStatusPayload({
+                threadId,
+                attempt: failedAttempt + 1,
+                maxAttempts: AGENT_START_MAX_ATTEMPTS,
+                message: failure.message,
+                retryInMs: delay,
+                layer: 'agent',
+            })
+        );
+        this.activeGenerations.delete(threadId);
+        this.generationTimerResetRefs.delete(threadId);
+        this.acpPermissionDeniedThreads.delete(threadId);
+        this.deniedAcpToolCallIds.delete(threadId);
+        turn.abortController = new AbortController();
+        this.activeGenerations.set(threadId, turn.abortController);
+        if (opts?.source === 'cron') {
+            this.cronGenerationOwners.set(turn.abortController, {
+                cronRunId: opts.userMessageMetadata?.cronRunId,
+                cronAttemptId: opts.userMessageMetadata?.cronAttemptId,
+            });
+        }
+        if (opts?.source === 'background-resume') this.bgResumeControllers.add(turn.abortController);
+        await Promise.all([new Promise(resolve => setTimeout(resolve, delay)), this.genSetAcked('retry', threadId, turn.abortController)]);
+    }
+
+    /**
+     * The input a native retry sends. The agent keeps its own history, so the
+     * turn answers the thread's user message again (nativeRetryTarget), with
+     * its images resolved as a send's are. Nothing new is stored: the row is
+     * already there.
+     */
+    private async resolveNativeRetryInput(threadId: string, opts?: GenerateChatResponseOptions) {
+        if (!opts?.regenerate && !opts?.retryOfMessageId) return null;
+        const target = nativeRetryTarget(databaseService.getActivePathMessages(threadId), opts?.retryOfMessageId);
+        if (!target) return null;
+        return this.resolveNativeTurnInput(target.message as { role: UIMessage['role']; parts: UIMessage['parts'] });
     }
 
     /**
@@ -35222,6 +35204,9 @@ ${memoryList}`;
         const nativeAcpTurn = agentMode(databaseService.getThreadById(threadId)?.metadata) === 'native';
         const { perf: turnPerf, perfPhase: _perfPhase, refreshMessagesForRetry } = turn;
         let pendingAdopted = adopted;
+        // Which preparation of the agent this attempt runs (counted from 1): the
+        // stages and the retry notice name it.
+        let agentAttempt = 1;
         let lastAttempt: TurnAttempt | undefined;
 
         // Execute the generation within the workspace context
@@ -35279,10 +35264,10 @@ ${memoryList}`;
                         console.log(
                             `[Workspace] Executing generation with workspace: ${turn.workspacePath}${turn.workspaceHostId ? ` (remote host ${turn.workspaceHostId})` : ''}`
                         );
-                        await runWithWorkspaceAsync(turn.workspacePath, executeGeneration, turn.workspaceHostId);
+                        await runWithWorkspaceAsync(turn.workspacePath, () => runWithAgentAttempt(agentAttempt, executeGeneration), turn.workspaceHostId);
                     } else {
                         console.log('[Workspace] No workspace set, executing with default workspace');
-                        await executeGeneration();
+                        await runWithAgentAttempt(agentAttempt, executeGeneration);
                     }
                     // Success - exit the retry loop
                     return;
@@ -35387,17 +35372,27 @@ ${memoryList}`;
 
                     // Handle stream inactivity timeout and other retryable API errors with exponential backoff
                     if (error instanceof Error && isRetryableError(error)) {
-                        const canRetry = retryBudget.fail();
+                        // An agent that failed while being prepared (agent-lifecycle.ts): its
+                        // input never left, so the turn starts over on the agent's own count —
+                        // a native agent included, whose input goes out once it is sent at all.
+                        const agentFailure = error instanceof AgentLifecycleError ? error : undefined;
+                        const agentRetry = !!agentFailure && !(nativeAcpTurn && nativeInputDispatched(threadId));
+                        const nativeNotRetried = nativeAcpTurn && !agentRetry;
+                        const canRetry = agentRetry ? agentAttempt < AGENT_START_MAX_ATTEMPTS : retryBudget.fail();
                         const isTimeout = error.message === 'STREAM_INACTIVITY_TIMEOUT';
-                        const errorType = isTimeout ? 'stream inactivity timeout' : `retryable error (${error.message.slice(0, 80)})`;
+                        const errorType = isTimeout
+                            ? 'stream inactivity timeout'
+                            : agentRetry
+                              ? `agent preparation (${error.message.slice(0, 80)})`
+                              : `retryable error (${error.message.slice(0, 80)})`;
                         const attemptProgressed = lastAttempt?.hadFinishedToolStep === true;
-                        if (!canRetry || nativeAcpTurn) {
+                        if (!canRetry || nativeNotRetried) {
                             console.log(
-                                `[RETRY] ${errorType}, retry attempt ${retryBudget.attempt}/${GENERATION_RETRY_MAX} (${retryBudget.failures} failure(s) this turn)${this.formatRetryDiag(error, attemptProgressed, false)}`
+                                `[RETRY] ${errorType}, retry attempt ${agentRetry ? `${agentAttempt}/${AGENT_START_MAX_ATTEMPTS}` : `${retryBudget.attempt}/${GENERATION_RETRY_MAX}`} (${retryBudget.failures} failure(s) this turn)${this.formatRetryDiag(error, attemptProgressed, false)}`
                             );
-                            if (nativeAcpTurn) {
+                            if (nativeNotRetried) {
                                 console.log(`[RETRY] Native ACP turn is not retried (its input is sent once); reporting the original error`);
-                            } else {
+                            } else if (!agentRetry) {
                                 console.error(
                                     `[RETRY] Retries exhausted (${retryBudget.attempt} in a row, ${retryBudget.failures} this turn) for ${errorType}`
                                 );
@@ -35412,23 +35407,37 @@ ${memoryList}`;
                             clearBashStreamingContextForThread(threadId);
                             databaseService.updateThread(threadId, { isGenerating: false });
                             this.broadcastThreadSync('thread_generating', { id: threadId, isGenerating: false });
+                            // The agent's own failure, with how many preparations were tried.
+                            const agentFinal = agentFailure && agentRetry ? agentFailure.withAttempts(agentAttempt) : undefined;
                             this.broadcastThreadSync('generation_error', {
                                 threadId,
                                 model,
-                                error: isTimeout
-                                    ? nativeAcpTurn
-                                        ? `Stream timed out: ${describeStreamTimeout(error)}. ${streamTimeoutAdvice(error)}`
-                                        : `Stream timed out after ${retryBudget.attempt} attempts: ${describeStreamTimeout(error)}. ${streamTimeoutAdvice(error)}`
-                                    : `Generation failed after ${retryBudget.attempt} retries: ${error.message}`,
+                                error: agentFinal
+                                    ? `${agentFinal.message}${describeAgentAttempts(agentFinal.attempts)}`
+                                    : isTimeout
+                                      ? nativeAcpTurn
+                                          ? `Stream timed out: ${describeStreamTimeout(error)}. ${streamTimeoutAdvice(error)}`
+                                          : `Stream timed out after ${retryBudget.attempt} attempts: ${describeStreamTimeout(error)}. ${streamTimeoutAdvice(error)}`
+                                      : `Generation failed after ${retryBudget.attempt} retries: ${error.message}`,
                                 // The status and, for a rate/usage limit, when it lifts; a
                                 // timeout keeps its own advice instead.
-                                ...(isTimeout ? {} : { details: toPublicGenerationError((error as any).originalError ?? error) }),
+                                ...(agentFinal ? { agent: agentFinal.detail() } : isTimeout ? {} : { details: toPublicGenerationError((error as any).originalError ?? error) }),
                                 source: opts?.source,
                                 cronRunId: opts?.userMessageMetadata?.cronRunId,
                                 cronAttemptId: opts?.userMessageMetadata?.cronAttemptId,
                             });
                             this.persistGenerationFailureNoticeForAutomatedTurn(threadId, opts?.source, error.message);
                             return;
+                        }
+                        if (agentRetry) {
+                            await this.retryAgentPreparation(threadId, turn, opts, agentFailure!, agentAttempt);
+                            // Stopped or superseded while waiting out the backoff.
+                            if (!this.genHolds('agent retry', threadId, turn.abortController)) {
+                                console.log(`[Agent] ${threadId}: preparation retry ${agentAttempt + 1} not run — the turn was stopped or superseded`);
+                                return;
+                            }
+                            agentAttempt++;
+                            continue;
                         }
                         const discardedPartial = this.discardPartialAttemptOnRetry(threadId, opts, lastAttempt, error);
                         console.log(
@@ -38181,6 +38190,9 @@ ${memoryList}`;
         // Set while the subagent phase shows the thread as working and no turn has taken it over.
         const state = { working: false };
         try {
+            // Each agent thread starts its own process: one quit cuts off many, and
+            // their agents would all come up at once. A short stagger spreads them.
+            if (agentMode(databaseService.getThreadById(thread.id)?.metadata)) await new Promise(resolve => setTimeout(resolve, Math.floor(Math.random() * 2000)));
             // First, transparently resume any subagents that were mid-run when the
             // app died: replay their saved transcript and write the real result back
             // into the parent Task tool-call slot, so the continuation below sees
@@ -38209,6 +38221,29 @@ ${memoryList}`;
             const newestRole = newest ? (typeof newest.message === 'string' ? JSON.parse(newest.message) : newest.message).role : undefined;
             const lastAssistant = newestRole === 'assistant' ? newest : undefined;
 
+            // An agent that keeps its own history and a turn cut off before it began has
+            // nothing to "continue" (recoveryAnswersAgain): the recovery answers the
+            // user's message again, as a retry does, on a session the turn's own
+            // preparation verifies (acp-turn-prepare.ts).
+            const nativeAgain = recoveryAnswersAgain({ native: agentMode(databaseService.getThreadById(thread.id)?.metadata) === 'native', newestRole });
+            const recoveryDeps: RecoveryTurnDeps = {
+                isBusy: id => this.threadBusy(id, 'recovery'),
+                // An agent thread resumes on its own agent or not at all: a stand-in
+                // model would be refused by generateChatResponse anyway.
+                resolveModel: (id, preferred) =>
+                    agentMode(databaseService.getThreadById(id)?.metadata)
+                        ? Promise.resolve(preferred && this.agentCatalog().some(a => a.providerId + ':' + a.model === preferred) ? preferred : undefined)
+                        : this.resolveAutomatedTurnModel(id, 'StartupRecovery', preferred),
+                startTurn: nativeAgain
+                    ? (id, model) => this.generateChatResponse(id, model, null, { source: 'recovery', regenerate: true })
+                    : (id, model, message) =>
+                          this.generateChatResponse(id, model, message, {
+                              source: 'recovery',
+                              // isRecoveryInjected: clients draw a chip, never this text (shared/lib/recoveryMessage.ts).
+                              userMessageMetadata: { source: 'recovery', automated: true, isRecoveryInjected: true },
+                          }),
+            };
+
             // Extract what the AI was doing
             let taskContext = '';
             if (lastAssistant) {
@@ -38233,19 +38268,16 @@ ${memoryList}`;
                     ? `[System: The app was restarted mid-task. ${resumedSubagents.length} interrupted subagent(s) were automatically resumed from their saved transcripts and have finished — their results are now filled into the corresponding Task tool call(s) above. Continue the overall task using those results, and only redo the minimum still required.]`
                     : `[System: The app was restarted while you were in the middle of a task. Your previous generation was interrupted.\n${taskContext}\nPlease review what you were doing and continue where you left off. Check the results of any interrupted tool calls — they may have partially completed. If the task is no longer relevant, just acknowledge the interruption.]`;
 
-            const outcome = await startRecoveryTurn(thread, recoveryMessage, {
-                isBusy: id => this.threadBusy(id, 'recovery'),
-                resolveModel: (id, preferred) => this.resolveAutomatedTurnModel(id, 'StartupRecovery', preferred),
-                startTurn: (id, model, message) =>
-                    this.generateChatResponse(id, model, message, {
-                        source: 'recovery',
-                        // isRecoveryInjected: clients draw a chip, never this text (shared/lib/recoveryMessage.ts).
-                        userMessageMetadata: { source: 'recovery', automated: true, isRecoveryInjected: true },
-                    }),
-            });
+            const outcome = nativeAgain
+                ? await startRecoveryTurn(thread, '', recoveryDeps)
+                : await startRecoveryTurn(thread, recoveryMessage, recoveryDeps);
             if (outcome === 'started') {
                 state.working = false; // the turn holds the thread now
                 console.log(`[StartupRecovery] Resuming interrupted task in thread: ${thread.id} ("${thread.title}")`);
+            } else if (outcome === 'no-model' && agentMode(databaseService.getThreadById(thread.id)?.metadata)) {
+                // The bound agent is gone: said plainly, with its code, instead of a
+                // message that silently never gets its answer.
+                this.refuseAgentTurn(thread.id, new AgentLifecycleError('AGENT_NOT_CONFIGURED', AGENT_NOT_CONFIGURED_TEXT['not-in-catalog']));
             } else console.warn(`[StartupRecovery] Not resuming thread ${thread.id} ("${thread.title}"): ${outcome}`);
         } catch (err) {
             console.error(`[StartupRecovery] Failed to resume thread ${thread.id}:`, err);

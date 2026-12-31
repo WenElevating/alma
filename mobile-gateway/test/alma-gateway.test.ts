@@ -414,6 +414,9 @@ test('压缩与上下文读数', async () => {
         assert.deepEqual(await gateways.compaction.compact('t-1', new AbortController().signal), { kind: 'nothing' });
         fake.state.compact = { success: false, compactedCount: 0, savedTokens: 0, code: 'already_compacting' };
         assert.deepEqual(await gateways.compaction.compact('t-1', new AbortController().signal), { kind: 'busy' });
+        // An agent still working its turn answers busy too, not a failure.
+        fake.state.compact = { success: false, compactedCount: 0, savedTokens: 0, code: 'busy', error: 'Session is busy' };
+        assert.deepEqual(await gateways.compaction.compact('t-1', new AbortController().signal), { kind: 'busy' });
         assert.deepEqual(await gateways.compaction.context('t-1'), { used: 16000, window: 128000, percent: 12.5 });
     } finally {
         await gateways.close();

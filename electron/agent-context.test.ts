@@ -12,6 +12,10 @@ import {
     permissionMetadata,
     confirmedModeUpdate,
     agentPreview,
+    assertRecreatedDraft,
+    nativeInputDispatched,
+    nativeRetryTarget,
+    recreatedDraftId,
 } from './agent-context';
 
 describe('managed ACP session', () => {
@@ -250,5 +254,84 @@ describe('managed ACP session', () => {
             },
         };
         expect((await restoreAgentPermission(reset, 'guarded')).current).toBe('build');
+    });
+});
+
+describe('a native turn retried', () => {
+    const user = (id: string) => ({ id, message: { role: 'user', parts: [{ type: 'text', text: id }] } });
+    const assistant = (id: string) => ({ id, message: { role: 'assistant', parts: [{ type: 'text', text: id }] } });
+
+    it('answers the last user message again on a regenerate from the end', () => {
+        const rows = [user('u1'), assistant('a1'), user('u2')];
+        expect(nativeRetryTarget(rows)?.id).toBe('u2');
+        // The answer being regenerated is not the input; the question before it is.
+        expect(nativeRetryTarget([user('u1'), assistant('a1')])?.id).toBe('u1');
+    });
+
+    it('answers the user message before the assistant row a retry names', () => {
+        const rows = [user('u1'), assistant('a1'), user('u2'), assistant('a2')];
+        expect(nativeRetryTarget(rows, 'a2')?.id).toBe('u2');
+        expect(nativeRetryTarget(rows, 'a1')?.id).toBe('u1');
+    });
+
+    it('names a user row itself, and finds nothing in a thread with no user message', () => {
+        const rows = [user('u1'), assistant('a1')];
+        expect(nativeRetryTarget(rows, 'u1')?.id).toBe('u1');
+        expect(nativeRetryTarget([assistant('a1')])).toBeNull();
+        expect(nativeRetryTarget(rows, 'missing')).toBeNull();
+        expect(nativeRetryTarget([])).toBeNull();
+    });
+
+    it("reports whether the turn's input has left", async () => {
+        expect(nativeInputDispatched('t')).toBe(false);
+        await runNativeTurn('t', { role: 'user', parts: [{ type: 'text', text: 'hi' }] }, async () => {
+            // Not sent: a preparation that fails here may start over.
+            expect(nativeInputDispatched('t')).toBe(false);
+            expect(nativeInputDispatched('other')).toBe(false);
+            const model = { doStream: vi.fn(async () => 'streamed'), doGenerate: vi.fn() };
+            protectNativeInput(model, 't');
+            await model.doStream({ prompt: [] });
+            // Sent once: never again.
+            expect(nativeInputDispatched('t')).toBe(true);
+        });
+        expect(nativeInputDispatched('t')).toBe(false);
+    });
+});
+
+describe('a session the bridge recreated blank', () => {
+    const options = ['build', 'guarded', 'plan'];
+    const draft = (current: string) => ({
+        sessionId: 's',
+        sessionResponse: {
+            sessionId: 's',
+            _meta: { almaRecreatedSessionId: 's' },
+            modes: { currentModeId: current, availableModes: options.map(id => ({ id })) },
+        },
+    });
+    const meta = { agentOptions: options };
+
+    it('is known by its mark', () => {
+        expect(recreatedDraftId(draft('build').sessionResponse)).toBe('s');
+        expect(recreatedDraftId({ sessionId: 's' })).toBeUndefined();
+        expect(recreatedDraftId({ _meta: { almaRecreatedSessionId: '' } })).toBeUndefined();
+        expect(recreatedDraftId(undefined)).toBeUndefined();
+    });
+
+    it('stands in as a draft when it is the same id, in a real mode, with the modes the thread knew', () => {
+        expect(assertRecreatedDraft(draft('guarded'), meta)).toEqual({ initialMode: 'guarded', options });
+    });
+
+    it('is refused in plan mode: an unpersisted draft never starts under a review', () => {
+        expect(() => assertRecreatedDraft(draft('plan'), meta)).toThrow('Unverified ZCode draft');
+    });
+
+    it("is refused when it is not the thread's session, or its modes are not the thread's", () => {
+        const other = draft('build');
+        other.sessionResponse._meta.almaRecreatedSessionId = 'other';
+        expect(() => assertRecreatedDraft(other, meta)).toThrow('Unverified ZCode draft');
+        const stranger = draft('build');
+        stranger.sessionResponse.modes.availableModes.push({ id: 'yolo' });
+        expect(() => assertRecreatedDraft(stranger, meta)).toThrow('Unverified ZCode draft');
+        expect(() => assertRecreatedDraft(draft('build'), { agentOptions: ['yolo'] })).toThrow('Unverified ZCode draft');
     });
 });

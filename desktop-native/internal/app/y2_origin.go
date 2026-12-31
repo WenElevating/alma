@@ -77,6 +77,9 @@ type y2State struct {
 	skillStage, skillMsg string
 	memStage, memMsg     string
 
+	agentStage string // the agent preparation's stage (agent_prepare_progress), "" once ready or failed
+	agentAttempt, agentMax int
+
 	retrying string // retryingMessageId (y2_retry.go)
 
 	waitAsked time.Time // the turn (its start) y2WaitNote asked the context size for
@@ -99,6 +102,40 @@ func (a *App) y2ClearStages() {
 	a.y2.toolStage, a.y2.toolMsg = "", ""
 	a.y2.skillStage, a.y2.skillMsg = "", ""
 	a.y2.memStage, a.y2.memMsg = "", ""
+	a.y2.agentStage = ""
+}
+
+// y2SetAgentStage is the agent preparation's stage for the typing row
+// (agent_prepare_progress). The last two stages end it: ready, when the turn
+// goes on, and failed, when the error card follows.
+func (a *App) y2SetAgentStage(stage string, attempt, maxAttempts int) {
+	if stage == "ready" || stage == "failed" || stage == "" {
+		a.y2.agentStage = ""
+		return
+	}
+	a.y2.agentStage, a.y2.agentAttempt, a.y2.agentMax = stage, attempt, maxAttempts
+}
+
+// y2AgentStageLabel words a preparation stage; from the second try on it
+// says which one, so a restart after a quit reads as work, not as a hang.
+func y2AgentStageLabel(stage string, attempt, maxAttempts int) string {
+	var label string
+	switch stage {
+	case "session":
+		label = i18n.T("chat.agent.stage.session", "Preparing the agent's session…")
+	case "model":
+		label = i18n.T("chat.agent.stage.model", "Setting the agent's model…")
+	case "permission":
+		label = i18n.T("chat.agent.stage.permission", "Restoring the agent's permissions…")
+	case "verify":
+		label = i18n.T("chat.agent.stage.verify", "Checking the agent…")
+	default: // spawn, initialize
+		label = i18n.T("chat.agent.stage.spawn", "Starting the agent…")
+	}
+	if attempt > 1 {
+		label += " " + i18n.T("chat.agent.stageAttempt", "(try {{attempt}}/{{max}})", "attempt", strconv.Itoa(attempt), "max", strconv.Itoa(maxAttempts))
+	}
+	return label
 }
 
 // y2SetInfo sets compactionInfo; a non-nil one hides itself after 5s.
@@ -125,6 +162,7 @@ func (a *App) y2OnEvent(ev api.Event) {
 	switch ev.Type {
 	case "generating_snapshot", "context_compaction_started", "context_compacted",
 		"tool_analysis_progress", "skill_analysis_progress", "memory_retrieval_progress",
+		"agent_prepare_progress",
 		"thread_generating", "generation_error", "error":
 	default:
 		return
@@ -133,6 +171,21 @@ func (a *App) y2OnEvent(ev api.Event) {
 	a.cvGaugeSync()
 	id := a.current
 	switch ev.Type {
+	case "agent_prepare_progress":
+		var d struct {
+			Stage       string `json:"stage"`
+			Attempt     int    `json:"attempt"`
+			MaxAttempts int    `json:"maxAttempts"`
+		}
+		if ev.ThreadID() != id || id == "" || json.Unmarshal(ev.Data, &d) != nil {
+			return
+		}
+		// A stage of a further try means the wait is over: the stage's words
+		// replace the retry countdown.
+		if d.Stage != "ready" && d.Stage != "failed" && d.Stage != "" {
+			a.y2ClearUpstreamRetry(id)
+		}
+		a.y2SetAgentStage(d.Stage, d.Attempt, d.MaxAttempts)
 	case "generating_snapshot":
 		// context_compacted is one-shot; a client that was disconnected when
 		// it fired would show "Compacting…" forever. Servers that predate
@@ -234,6 +287,8 @@ func (a *App) y2Typing() (label string, kind y2OrbKind, info *y2CompactionInfo) 
 		return s.skillMsg, y2OrbChoosingSkills, nil
 	case s.toolStage != "" && s.toolMsg != "" && s.toolStage != "ready":
 		return s.toolMsg, y2OrbChoosingTools, nil
+	case s.agentStage != "":
+		return y2AgentStageLabel(s.agentStage, s.agentAttempt, s.agentMax), y2OrbThinking, nil
 	}
 	return i18n.T("chat.aiThinking", "Thinking..."), y2OrbThinking, nil
 }

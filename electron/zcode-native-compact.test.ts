@@ -1,5 +1,8 @@
+import { mkdtempSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { runZcodeNativeCompact } from './zcode-native-compact';
+import { isZcodeAcpThread, resolveZcodeCliEntry, runZcodeNativeCompact, ZCODE_NATIVE_COMPACT_TIMEOUT_MS } from './zcode-native-compact';
 
 describe('runZcodeNativeCompact', () => {
     it('uses the Go live bridge when available and unwraps ok result with tokens', async () => {
@@ -127,6 +130,62 @@ describe('runZcodeNativeCompact', () => {
     });
 });
 
+describe('a live bridge that never answers', () => {
+    it('is given up on after the one compaction timeout, as a failure, without a second bridge on the same session', async () => {
+        let tempCalled = false;
+        const out = await runZcodeNativeCompact(
+            { threadId: 't1', zcodeSessionId: 'sess_z', cwd: '/tmp/ws' },
+            {
+                nodeExt: () => new Promise(() => {}),
+                goExt: () => new Promise(() => {}),
+                tempCompact: async () => {
+                    tempCalled = true;
+                    return { attempted: true, ok: true };
+                },
+            },
+            20
+        );
+        expect(out).toMatchObject({ attempted: true, ok: false, state: 'failed', code: 'timeout' });
+        expect(tempCalled).toBe(false);
+    });
+
+    it('hands the temporary bridge the same timeout', async () => {
+        let seen: number | undefined;
+        await runZcodeNativeCompact(
+            { threadId: 't1', zcodeSessionId: 'sess_z', cwd: '/tmp/ws' },
+            {
+                goExt: async () => ({ found: false }),
+                resolveZcodeEntry: () => __filename,
+                tempCompact: async opts => {
+                    seen = opts.timeoutMs;
+                    return { attempted: true, ok: true };
+                },
+            },
+            1234
+        );
+        expect(seen).toBe(1234);
+        expect(ZCODE_NATIVE_COMPACT_TIMEOUT_MS).toBe(10 * 60_000);
+    });
+});
+
+describe('which threads compact in ZCode', () => {
+    it('is decided by the model or by the binding the thread saved', () => {
+        expect(isZcodeAcpThread({ model: 'zcode-acp:official-bigmodel-coding-plan:GLM-5.4' })).toBe(true);
+        expect(isZcodeAcpThread({ model: 'openai:gpt-5', metadata: { agentBinding: { providerId: 'zcode-acp' } } })).toBe(true);
+        expect(isZcodeAcpThread({ model: 'openai:gpt-5', metadata: { agentBinding: { providerId: 'claude-code-acp' } } })).toBe(false);
+        expect(isZcodeAcpThread({ model: null })).toBe(false);
+        expect(isZcodeAcpThread(undefined)).toBe(false);
+    });
+});
+
+describe('the ZCode CLI entry', () => {
+    it("is the provider's ZCODE_BIN, else the standard install, never a developer's own path", () => {
+        const empty = mkdtempSync(path.join(os.tmpdir(), 'alma-zcode-entry-'));
+        expect(resolveZcodeCliEntry({ ZCODE_BIN: __filename })).toBe(__filename);
+        expect(resolveZcodeCliEntry({ LOCALAPPDATA: empty })).toBeUndefined();
+        expect(resolveZcodeCliEntry({ ZCODE_BIN: path.join(empty, 'missing.cjs'), LOCALAPPDATA: empty })).toBeUndefined();
+    });
+});
 function assert(cond: boolean): void {
     if (!cond) throw new Error('assertion failed');
 }

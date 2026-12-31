@@ -162,3 +162,29 @@ func TestAlmaCompactionStartsAfresh(t *testing.T) {
 		t.Fatal("resumed across a compaction")
 	}
 }
+
+// ZCode advertises no compact command, so past the window set on its model
+// its session was dropped and started over, losing the agent's own context.
+// Its bridge answers /compact natively: past the window the next prompt is
+// preceded by it, and the session is kept.
+func TestCompactGuardCompactsZcodeInPlace(t *testing.T) {
+	s := &Session{Config: SessionConfig{Command: "node", Args: []string{"bridge.js"}, AgentCommand: "zcode-acp", CompactWindow: 200000}}
+	s.noteContextUsed(map[string]any{"sessionUpdate": "usage_update", "used": 305922.0})
+	if got := s.compactCommand(); got != "/compact" {
+		t.Fatalf("ZCode compact command = %q, want /compact", got)
+	}
+	if s.needsFresh(s.Config) {
+		t.Fatal("a ZCode session past the window is compacted, not dropped")
+	}
+	// Not due: nothing is sent.
+	s.noteContextUsed(map[string]any{"sessionUpdate": "usage_update", "used": 1000.0})
+	if got := s.compactCommand(); got != "" {
+		t.Fatalf("compact sent when not due: %q", got)
+	}
+	// An agent that advertises no command is still started over.
+	s.Config.AgentCommand = "codex-acp"
+	s.noteContextUsed(map[string]any{"sessionUpdate": "usage_update", "used": 305922.0})
+	if got := s.compactCommand(); got != "" || !s.needsFresh(s.Config) {
+		t.Fatalf("an agent with no compact command: command %q, needsFresh %v", got, s.needsFresh(s.Config))
+	}
+}

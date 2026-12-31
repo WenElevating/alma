@@ -125,23 +125,33 @@ func (s *Session) compactDueFor(cfg SessionConfig) bool {
 	return have && CompactDue(used, window)
 }
 
+// IsZcodeAcp is isZcodeCompactCommand: the ZCode ACP bridge. It answers a
+// /compact prompt natively (it runs ZCode's own session/compact on it) and
+// advertises no command for it.
+func IsZcodeAcp(agentCommand string) bool {
+	return agentCommand == "zcode-acp"
+}
+
+// compactCmd is the agent's compact command: /compact for ZCode, named here
+// because its bridge advertises none; for every other agent as acpCompactCommand
+// reads it (/compact for Claude Code and whoever advertises it, /compress for
+// Gemini, "" for the rest).
 func (s *Session) compactCmd() string {
+	if IsZcodeAcp(s.Config.AgentCommand) {
+		return "/compact"
+	}
 	return CompactCommand(IsClaudeCodeAcp(s.Config.Command, s.Config.Args), s.AvailableCommands())
 }
 
 // compactCommand is the command to send before the next prompt ("" when
-// none is due or the agent has none).
+// none is due or the agent has none). ZCode's compacts its own session in
+// place, so it is sent there as it is for Claude Code; an agent with no
+// command gets none, and needsFresh says whether the session starts over.
 func (s *Session) compactCommand() string {
 	if !s.compactDueFor(s.Config) {
 		return ""
 	}
-	cmd := s.compactCmd()
-	if cmd == "" {
-		return ""
-	}
-	// ZCode 原生 `/compact` 在底层 ZCode 会话原地压缩，native 模式下也允许 Alma 代发；
-	// 其它 agent 在 native 模式下不代发 `/compact`。
-return cmd
+	return s.compactCmd()
 }
 
 // needsFresh: past the window set in cfg with no compact command, so only

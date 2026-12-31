@@ -132,6 +132,17 @@ export interface RecoveryTurnDeps {
 }
 
 /**
+ * An agent that keeps its own history (native mode), cut off before its turn
+ * began — the thread ends on the user's message — has nothing to "continue":
+ * a note about the restart would be all the agent ever saw. The recovery
+ * answers that message again, as a retry does, on a session the turn's own
+ * preparation verifies.
+ */
+export function recoveryAnswersAgain(args: { native: boolean; newestRole?: string }): boolean {
+    return args.native && args.newestRole === 'user';
+}
+
+/**
  * Starts the recovery turn in-process. It used to be a self-request to
  * POST /api/chat/completions with { threadId, message } — but that is the
  * OpenAI-compatible endpoint, which answers 400 "Messages array is required"

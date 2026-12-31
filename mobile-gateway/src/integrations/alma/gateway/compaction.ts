@@ -47,7 +47,9 @@ export class AlmaCompactionGateway implements CompactionGateway {
                 };
             }
             if (result.code === 'nothing_to_compact') return { kind: 'nothing' };
-            if (result.code === 'already_compacting') return { kind: 'busy' };
+            // A compaction already running, or an agent still working its turn
+            // (an agent that keeps its own history compacts in itself or not at all).
+            if (result.code === 'already_compacting' || result.code === 'busy') return { kind: 'busy' };
             return { kind: 'failed' };
         } catch (error) {
             if (signal.aborted) return { kind: 'cancelled' };

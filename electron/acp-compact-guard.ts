@@ -49,14 +49,6 @@ export function isZcodeCompactCommand(command: string | null | undefined): boole
     return command === 'zcode-acp';
 }
 
-/** Whether this agent's compact command can also run inside native agent context (it compacts the agent's own session in place). */
-export function acpNativeCompactSupported(
-    config: { agentContextMode?: string; agent?: { command?: string | null } | null; command?: string } | undefined | null
-): boolean {
-    const cmd = config?.agent?.command ?? config?.command;
-    return isZcodeCompactCommand(cmd) && (config?.agentContextMode === undefined || config?.agentContextMode === 'native');
-}
-
 export function acpCompactWindowFor(config: { compactWindow?: number; apiProviderEnv?: object } | undefined | null): number | undefined {
     const w = config?.compactWindow;
     if (typeof w === 'number' && Number.isFinite(w) && w >= 1000 && w <= IMPLAUSIBLE_WINDOW) return Math.floor(w);

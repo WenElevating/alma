@@ -1017,7 +1017,8 @@ func New(cfg Config) *Server {
 	threadlabels.Register(r, s.DB, s.settingsChannel())
 	ths := &threadshttp.Service{DB: s.DB, ThreadSync: s.Bridge.ThreadSync, Node: s.Bridge.ThreadsRT, NodeLong: s.Bridge.ThreadsRTLong, Tasks: s.agentTasks,
 		DataDir: s.cfg.DataDir, PublicPort: s.cfg.PublicPort, Production: childEnvValue(s.cfg.Child.Env, "NODE_ENV") == "production",
-		ThreadBotAuthor: s.botAuthorForThread, SideChatCreated: s.sideChats.Add}
+		ThreadBotAuthor: s.botAuthorForThread, SideChatCreated: s.sideChats.Add,
+		FromPhone: func(r *http.Request) bool { return mobilerelay.FromPhone(r, s.Secret) }}
 	s.trash = ths
 	if threadshttp.WorktreeCleanupInGo() {
 		ths.RemoveWorktree = workspaces.RemoveWorktree // G336

@@ -130,10 +130,30 @@ func (a *App) handleEvent(ev api.Event) {
 			ThreadID string `json:"threadId"`
 			Error    any    `json:"error"`
 			Message  string `json:"message"`
+			// The agent lifecycle contract's detail, when the failure was an
+			// agent's (shared/lib/agentLifecycle.ts). `code` at the top level
+			// stays a provider's own error code.
+			Agent *struct {
+				Code     string `json:"code"`
+				Attempts int    `json:"attempts"`
+			} `json:"agent"`
 		}
 		_ = json.Unmarshal(ev.Data, &d)
+		var agentCode string
+		var agentAttempts int
+		if d.Agent != nil {
+			agentCode, agentAttempts = d.Agent.Code, d.Agent.Attempts
+		}
 		if ev.Type == "generation_error" {
 			a.ux26OnError(d.ThreadID) // ux26_failbadge.go
+			// The turn is over: the error card's Retry is hidden while the thread
+			// reads as generating (a1_main.go), so a server that ended the turn
+			// with this frame alone must not leave it spinning here.
+			if a.generating[d.ThreadID] {
+				delete(a.generating, d.ThreadID)
+				delete(ux50Since, d.ThreadID)
+				a.sb.gtdRev++
+			}
 		}
 		if ts := a.states[d.ThreadID]; ts != nil {
 			msg := d.Message
@@ -150,6 +170,7 @@ func (a *App) handleEvent(ev api.Event) {
 			msg = a1GenErrorText(ev.Data, msg) // a1_main.go
 			ts.lastError = msg
 			ts.lastErrKey = a1AuthErrorProvider(ev.Data)
+			ts.lastErrCode, ts.lastErrAttempts = agentCode, agentAttempts
 			a.ux33OnError(ts, ev.Data) // ux33_usage_limit.go
 			if ev.Type == "generation_error" {
 				a.finalizeThreadAccs(ts, false)

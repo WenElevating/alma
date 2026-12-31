@@ -28,6 +28,10 @@ type y2UpstreamRetry struct {
 	statusCode  int
 	message     string
 	retryAt     time.Time
+	// layer is which retry runs: "agent" is the agent's preparation again
+	// (generation_retry, layer 'agent'), worded as its own; anything else is
+	// the upstream request's.
+	layer string
 }
 
 var y2RetryNow = time.Now
@@ -108,6 +112,7 @@ func (a *App) y2UpstreamRetryOnEvent(ev api.Event) {
 			Message     string `json:"message"`
 			RetryInMs   int64  `json:"retryInMs"`
 			RetryAtMs   int64  `json:"retryAtMs"`
+			Layer       string `json:"layer"`
 		}
 		if json.Unmarshal(ev.Data, &d) != nil || d.ThreadID == "" {
 			return
@@ -135,6 +140,7 @@ func (a *App) y2UpstreamRetryOnEvent(ev api.Event) {
 			statusCode:  d.StatusCode,
 			message:     strings.TrimSpace(d.Message),
 			retryAt:     retryAt,
+			layer:       d.Layer,
 		}
 		a.y2RetrySeq++
 		a.y2ScheduleRetryTick(a.y2RetrySeq)
@@ -277,6 +283,19 @@ func (r *y2UpstreamRetry) label(now time.Time) string {
 			return base + " · " + detail
 		}
 		return base
+	}
+	// The agent's preparation: its own words, never the stderr it quoted (that
+	// is for the error card's details, if the last try fails too).
+	if r.layer == "agent" {
+		reason := i18n.T("chat.retry.agentRestart", "Restarting the agent")
+		if sec > 0 {
+			return i18n.T("chat.retry.reasonCountdown",
+				"{{reason}} · retrying in {{seconds}}s ({{attempt}}/{{max}})…",
+				"reason", reason, "seconds", strconv.Itoa(sec), "attempt", attS, "max", maxS)
+		}
+		return i18n.T("chat.retry.reasonRetrying",
+			"{{reason}} · retrying ({{attempt}}/{{max}})…",
+			"reason", reason, "attempt", attS, "max", maxS)
 	}
 	reason := y2RetryDetail(0, r.message)
 	if reason == "" {

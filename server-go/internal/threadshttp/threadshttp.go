@@ -84,6 +84,9 @@ type Service struct {
 	// as on a busy thread, without asking Node first. nil = Node's check
 	// alone.
 	Busy func(threadID string) bool
+	// FromPhone reports whether a request came through a paired phone's tunnel
+	// (mobilerelay.FromPhone). nil = no request counts as a phone's.
+	FromPhone func(r *http.Request) bool
 	// OverlayLive splices active in-memory assistant parts and exact
 	// (streamEpoch, streamSeq) watermarks into GET /api/threads/:id replies,
 	// reporting whether any message row was updated.

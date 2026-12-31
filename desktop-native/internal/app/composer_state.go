@@ -995,6 +995,11 @@ func (a *App) cmpSubmit(key, text string) bool {
 			a.showError(i18n.T("chat.compact.error", "Failed to compact conversation"))
 			return true
 		}
+		// An agent working a turn would only answer "busy": say so now (compact_notice.go).
+		if a.cmpCompactBusy(key) {
+			a.showToast(cmpCompactBusyNotice())
+			return true
+		}
 		a.cmpCompact(key)
 		return true
 	}
@@ -1104,6 +1109,9 @@ func (a *App) cmpCompact(key string) {
 			switch {
 			case err != nil:
 				a.showError(err.Error())
+			case !res.Success && cmpCompactRefusal(res.Code) != "":
+				// The agent is working, or not running: a notice, not a failure.
+				a.showToast(cmpCompactRefusal(res.Code))
 			case !res.Success:
 				if res.Error != "" {
 					msg = res.Error

@@ -8,7 +8,11 @@ import type { LanguageModel } from 'ai';
 import { APICallError } from '@ai-sdk/provider';
 import { condenseErrorResponseBody, toPublicGenerationError } from './generation-error';
 
-export type RetryLayer = 'request' | 'turn';
+/**
+ * 'request': a retry inside the SDK's own loop. 'turn': the whole attempt
+ * again. 'agent': the agent's preparation again (the input never left).
+ */
+export type RetryLayer = 'request' | 'turn' | 'agent';
 
 export interface GenerationRetryPayload {
     threadId: string;

@@ -165,6 +165,14 @@ func (s *Service) batchDelete(w http.ResponseWriter, r *http.Request, body []byt
 }
 
 func (s *Service) goalSet(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
+	// Goals are off on the phone (the gateway already hides the entry:
+	// session-goal is an unavailable capability). A client that sends one
+	// anyway is refused here, before anything is written or started.
+	if s.FromPhone != nil && s.FromPhone(r) {
+		log.Printf("[gen-b29] goal on %s refused: goals are off for a phone", router.Param(r, "id"))
+		httpx.JSON(w, r, http.StatusForbidden, map[string]any{"error": "GOAL_DISABLED_ON_MOBILE"})
+		return nil
+	}
 	if s.Busy == nil || s.Node == nil {
 		return httpx.ErrDefer
 	}

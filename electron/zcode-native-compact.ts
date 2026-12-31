@@ -28,6 +28,22 @@ export interface ZcodeNativeCompactOutcome {
     summary?: string;
 }
 
+/**
+ * How long one native compaction may take, on every path that waits for one:
+ * the live bridges here, the temporary bridge, and the Go host's `ext` relay
+ * (acphost/node.go). A compaction summarises a full context and can run for
+ * minutes; past this the caller gives up and says so.
+ */
+export const ZCODE_NATIVE_COMPACT_TIMEOUT_MS = 10 * 60_000;
+
+/** Whether a thread runs on the ZCode ACP agent: its model, or the binding it saved. */
+export function isZcodeAcpThread(thread: { model?: string | null; metadata?: unknown } | null | undefined): boolean {
+    if (!thread) return false;
+    const providerOf = (model: string | null | undefined) => model?.split(':')[0];
+    const binding = (thread.metadata as { agentBinding?: { providerId?: unknown } } | undefined)?.agentBinding;
+    return providerOf(thread.model) === 'zcode-acp' || binding?.providerId === 'zcode-acp';
+}
+
 interface BridgeHostOptions {
     zcodeEntry: string;
     cwd: string;
@@ -42,7 +58,7 @@ export async function runZcodeCompactViaTempBridge(options: BridgeHostOptions): 
     if (!script || !fs.existsSync(script) || !fs.existsSync(options.zcodeEntry)) {
         return { attempted: false, ok: false, code: 'bridge_missing', message: 'ZCode bridge or CLI entry missing' };
     }
-    const timeoutMs = options.timeoutMs ?? 10 * 60_000;
+    const timeoutMs = options.timeoutMs ?? ZCODE_NATIVE_COMPACT_TIMEOUT_MS;
     return new Promise(resolve => {
         let settled = false;
         let child: ReturnType<typeof import('node:child_process').spawn>;
@@ -186,6 +202,24 @@ function isMethodUnsupported(err: unknown): boolean {
     return /method not found|-32601|unsupported/iu.test(msg);
 }
 
+/** A promise that gives up after ms: the work goes on unseen where it runs; the caller stops waiting. */
+function givesUpAfter<T>(ms: number, work: Promise<T>, onTimeout: () => T): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => resolve(onTimeout()), ms);
+        timer.unref?.();
+        work.then(
+            value => {
+                clearTimeout(timer);
+                resolve(value);
+            },
+            error => {
+                clearTimeout(timer);
+                reject(error);
+            }
+        );
+    });
+}
+
 /**
  * 依次尝试 Node 常驻桥、Go 常驻桥、临时只挂载桥，执行 ZCode 原生压缩。
  *
@@ -195,7 +229,8 @@ function isMethodUnsupported(err: unknown): boolean {
  */
 export async function runZcodeNativeCompact(
     input: { threadId: string; zcodeSessionId?: string; cwd?: string; instructions?: string },
-    callers: LiveExtCallers
+    callers: LiveExtCallers,
+    timeoutMs = ZCODE_NATIVE_COMPACT_TIMEOUT_MS
 ): Promise<ZcodeNativeCompactOutcome> {
     const params: Record<string, unknown> = { sessionId: input.zcodeSessionId ?? '' };
     if (input.instructions) params.instructions = input.instructions;
@@ -243,7 +278,8 @@ export async function runZcodeNativeCompact(
         fn: () => Promise<Record<string, unknown> | undefined>
     ): Promise<{ outcome?: ZcodeNativeCompactOutcome; fallThrough: boolean }> => {
         try {
-            const raw = await fn();
+            // Bounded like the temporary bridge: a bridge that never answers is a failure, not a wait.
+            const raw = await givesUpAfter(timeoutMs, fn(), () => ({ ok: false, code: 'timeout', error: 'session/compact timed out' }));
             // Go ServeNode 返回 {found: false} 表示 Go 侧没有持有该会话：可以安全尝试下一级。
             if (raw && raw.found === false) return { fallThrough: true };
             // Go ServeNode 返回 {found: true, result: ...}：拆出内部 result。
@@ -293,19 +329,18 @@ export async function runZcodeNativeCompact(
         const entry = callers.resolveZcodeEntry();
         if (entry && fs.existsSync(entry)) {
             const fn = callers.tempCompact ?? runZcodeCompactViaTempBridge;
-            return fn({ zcodeEntry: entry, cwd: input.cwd, sessionId: input.zcodeSessionId, ...(callers.env ? { env: callers.env } : {}) });
+            return fn({ zcodeEntry: entry, cwd: input.cwd, sessionId: input.zcodeSessionId, timeoutMs, ...(callers.env ? { env: callers.env } : {}) });
         }
     }
     return { attempted: false, ok: false, code: 'unavailable', message: 'No live ZCode bridge for this session' };
 }
 
-/** Resolve ZCode CLI entry (`zcode.cjs`) from provider env or standard install locations. */
+/** Resolve the ZCode CLI entry (`zcode.cjs`): the provider's `ZCODE_BIN`, else the desktop app's standard install. */
 export function resolveZcodeCliEntry(env: NodeJS.ProcessEnv = process.env): string | undefined {
     const fromEnv = env.ZCODE_BIN?.trim();
     if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
     const candidates = [
         env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Programs', 'ZCode', 'resources', 'glm', 'zcode.cjs') : '',
-        process.platform === 'win32' ? 'D:/ZCode/resources/glm/zcode.cjs' : '',
         process.platform === 'darwin' ? '/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs' : '',
     ].filter(Boolean);
     for (const c of candidates) if (fs.existsSync(c)) return c;

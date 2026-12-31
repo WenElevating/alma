@@ -505,11 +505,23 @@ func (a *App) a1GenErrorBanner(c *ui.Context, p *theme.Palette, ts *threadState)
 	if ts.lastError == "" {
 		return
 	}
+	// An agent's failure is worded by its code (agent_error_codes.go): the
+	// title and the line under it are this client's, in its own language, and
+	// the server's text waits under Details. The actions follow the code too:
+	// Retry is the action for a turn whose input never reached the agent
+	// (Continue would be all it ever saw), and a missing agent is fixed in
+	// Settings, not by a retry. A usage limit keeps its own title and line.
+	agentRow, agentCoded := agentErrorUIOf(ts.lastErrCode)
+	agentCoded = agentCoded && a.ux33Of(ts) == nil
+	title := a.ux33Title(ts)
+	if agentCoded {
+		title = agentErrorTitle(ts.lastErrCode)
+	}
 	ui.Row(c.Key("a1-gen-error")).Margin(0, 0, 13, 0).Padding(6.5, 9.75).Gap(6.5).Radius(8.125).
 		AlignItems(ui.Start).Background(p.Destructive.Alpha(0.1)).Border(1, p.Destructive.Alpha(0.4)).Children(func() {
 		ui.Icon(c, a1iTriangleAlert).Size(13, 13).Shrink(0).Margin(1.6, 0, 0, 0).TextColor(p.Destructive)
 		ui.Column(c).Grow(1).Shrink(1).Children(func() {
-			ui.Text(c, a.ux33Title(ts)).FontSize(textSm).LineHeight(lhSm).
+			ui.Text(c, title).FontSize(textSm).LineHeight(lhSm).
 				FontWeight(500).TextColor(p.Destructive)
 			if line := a.ux33Line(ts); line != "" { // ux33_usage_limit.go
 				if ss := api.ThreadScheduledSend(a.threadByID(ts.id)); ss != nil && ss.Time().After(c.Now()) {
@@ -518,6 +530,9 @@ func (a *App) a1GenErrorBanner(c *ui.Context, p *theme.Palette, ts *threadState)
 				ui.Text(c, line).FontSize(textXs).LineHeight(lhXs).FontWeight(500).FontFeatures("tnum").TextColor(p.Destructive)
 			}
 			headline, detail := uxSplitError(ts.lastError)
+			if agentCoded {
+				headline, detail = agentErrorHint(ts.lastErrCode, ts.lastErrAttempts), ts.lastError
+			}
 			ui.Text(c, headline).Selectable().FontSize(textXs).LineHeight(lhXs).TextColor(p.Destructive.Alpha(.9))
 			if detail != "" {
 				ui.Row(c.Key("err-disc")).Gap(10).Margin(4, 0, 0, 0).AlignItems(ui.Center).Children(func() {
@@ -560,8 +575,9 @@ func (a *App) a1GenErrorBanner(c *ui.Context, p *theme.Palette, ts *threadState)
 			}
 		})
 		// A turn that failed partway (a timeout, a dropped stream) leaves its
-		// work in place; Continue picks it up without typing "continue".
-		if a1CanContinue(ts, a.generating[ts.id]) {
+		// work in place; Continue picks it up without typing "continue". Not
+		// for an agent's failure before its input left: Retry is that one's.
+		if !agentCoded && a1CanContinue(ts, a.generating[ts.id]) {
 			if a.a1ErrAction(c, p, "continue", i18n.T("chat.continueTurn", "Continue")) {
 				a.sendTo(ts.id, i18n.T("chat.continueTurnMessage", "Continue"))
 			}
@@ -569,10 +585,15 @@ func (a *App) a1GenErrorBanner(c *ui.Context, p *theme.Palette, ts *threadState)
 		a.ux33Resume(c, p, ts) // ux33_usage_limit.go: resume when the limit lifts
 		// Retry runs the failed turn again; a refused key also offers the
 		// provider's settings, where the key is fixed.
-		if !a.generating[ts.id] && ts.data != nil && len(ts.data.Messages) > 0 {
+		if !agentRow.settings && !agentRow.neverRetry && !a.generating[ts.id] && ts.data != nil && len(ts.data.Messages) > 0 {
 			if a.a1ErrAction(c, p, "retry", i18n.T("chat.retryTurn", "Retry")) {
-				ts.lastError, ts.lastErrKey = "", ""
+				ts.lastError, ts.lastErrKey, ts.lastErrCode = "", "", ""
 				a.retryFailedTurn(ts)
+			}
+		}
+		if agentCoded && agentRow.settings {
+			if a.a1ErrAction(c, p, "agent-settings", i18n.T("chat.agentError.openSettings", "Open Settings")) {
+				a.showSettings("providers", "")
 			}
 		}
 		if prov := ts.lastErrKey; prov != "" {
@@ -585,11 +606,11 @@ func (a *App) a1GenErrorBanner(c *ui.Context, p *theme.Palette, ts *threadState)
 		x := ui.ButtonBase(c.Key("close")).Size(19.5, 19.5).Radius(999).Shrink(0).Justify(ui.Center).AlignItems(ui.Center).
 			Label(i18n.T("common.close", "Close"))
 		if x.Hovered() {
-			x.Background(p.Destructive.Alpha(.1))
+			x.Background(p.Destructive.Alpha(0.1))
 		}
 		x.Children(func() { ui.Icon(c, luX).Size(11.375, 11.375).TextColor(p.Destructive) })
 		if x.Clicked() {
-			ts.lastError, ts.lastErrKey, ts.errDetailOpen = "", "", false
+			ts.lastError, ts.lastErrKey, ts.lastErrCode, ts.errDetailOpen = "", "", "", false
 		}
 	})
 }

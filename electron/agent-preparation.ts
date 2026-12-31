@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { permissionMetadata, permissionState, setPermission } from './agent-context';
+import { assertRecreatedDraft, permissionMetadata, permissionState, recreatedDraftId, setPermission } from './agent-context';
 import type { ACPSessionConfig } from './acp-session-manager';
 import {
     findThoughtLevelConfigOption,
@@ -99,23 +99,13 @@ export async function prepareAgent(p: Preparation) {
     // ZCode stores a session only after its first turn. On restart, session/load
     // may have created a new blank under the same ID. Never infer this from a
     // permission mismatch, a missing DB row or a cold process alone.
-    const recreatedId = fresh && p.command === 'zcode-acp' ? raw.sessionResponse?._meta?.almaRecreatedSessionId : undefined;
-    const recreated = recreatedId != null;
+    const recreated = fresh && p.command === 'zcode-acp' ? recreatedDraftId(raw.sessionResponse) : undefined;
     let initialMode: string | null = null;
-    if (recreated) {
+    if (recreated !== undefined) {
         p.requireBlank();
-        const state = permissionState(raw);
-        initialMode = state.current;
-        if (
-            !canConfirm(p) ||
-            recreatedId !== raw.sessionId ||
-            !initialMode ||
-            initialMode === 'plan' ||
-            !state.options.includes(initialMode) ||
-            !isDeepStrictEqual(meta.agentOptions, state.options) ||
-            (p.confirm && permission !== meta.agentPermission)
-        )
-            throw new Error('Unverified ZCode draft');
+        if (!canConfirm(p) || (p.confirm && permission !== meta.agentPermission)) throw new Error('Unverified ZCode draft');
+        // The same proof a turn's own preparation makes of such a draft (acp-turn-prepare.ts).
+        initialMode = assertRecreatedDraft(raw, meta).initialMode;
     } else if (p.confirm) return confirmAgent(p);
 
     await syncAcpSessionModel(raw, model, { acceptSessionReadback: fresh && process.env.ALMA_DISABLE_AGENT_CONFIRM !== '1' });
@@ -131,12 +121,12 @@ export async function prepareAgent(p: Preparation) {
             throw new Error('Effort mismatch');
     }
     stages.mark('effort');
-    const target = permission ?? ((p.resetting || recreated) && !p.changingAgent ? meta.agentPermission : undefined);
+    const target = permission ?? ((p.resetting || recreated !== undefined) && !p.changingAgent ? meta.agentPermission : undefined);
     p.verify();
     const before = permissionState(raw);
     const previous = before.current;
-    if (recreated && (previous !== initialMode || !isDeepStrictEqual(meta.agentOptions, before.options))) throw new Error('ZCode draft changed');
-    const state = typeof target === 'string' && (!recreated || target !== previous) ? await setPermission(raw, target, p.command) : before;
+    if (recreated !== undefined && (previous !== initialMode || !isDeepStrictEqual(meta.agentOptions, before.options))) throw new Error('ZCode draft changed');
+    const state = typeof target === 'string' && (recreated === undefined || target !== previous) ? await setPermission(raw, target, p.command) : before;
     if (permission === undefined && !p.changingAgent && meta.agentPermission && meta.agentPermission !== state.current) throw new Error('Permission changed');
     stages.mark('permission');
     if (p.confirm) {

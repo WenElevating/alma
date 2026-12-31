@@ -465,6 +465,14 @@ func (s *Service) evaluateGoal(ctx context.Context, db *sql.DB, threadID string)
 	if !goalRunning(goal) {
 		return
 	}
+	// A thread on an ACP agent is judged by that agent's own model, in a session
+	// of its own: Node's (electron/goal-evaluator.ts), where the agents run. The
+	// tool model below excludes ACP providers, so a computer with only agents
+	// had no judge here at all.
+	if threadAgentMode(ctx, db, threadID) != "" {
+		s.goalInNode(ctx, threadID, "agent thread")
+		return
+	}
 
 	// runGoalEvaluation: threadBusy(threadId, 'goal check') is Node's view;
 	// while Node is idle (G27 slice 2) the turns are Go's, and so is the
@@ -688,6 +696,17 @@ func goalTurnFrame(threadID, model, text string, meta *jsonx.Object, flag string
 // startGoalTurn (threads-rt goal-written) starts a new goal's opening turn.
 func GoalStartEnabled() bool { return os.Getenv("ALMA_NODE_GOAL_START") != "1" }
 
+// threadAgentMode is chat_threads.metadata.agentContextMode: "native", "alma",
+// or "" for a thread on Alma's own pipeline (agentMode in agent-context.ts).
+func threadAgentMode(ctx context.Context, db *sql.DB, threadID string) string {
+	var mode string
+	if db == nil {
+		return ""
+	}
+	_ = db.QueryRowContext(ctx, `SELECT COALESCE(json_extract(metadata, '$.agentContextMode'), '') FROM chat_threads WHERE id = ?`, threadID).Scan(&mode)
+	return mode
+}
+
 // goalOpeningModel is startGoalTurn's model, `body?.model || thread.model`,
 // when Go can start the opening turn with it (go-bridge(goal-start)): a
 // string with a provider prefix, as goalContinueInGo takes. "" = Node
@@ -698,6 +717,12 @@ func (s *Service) goalOpeningModel(ctx context.Context, db *sql.DB, threadID str
 		return ""
 	}
 	v := in.Val("model")
+	// An agent thread opens on the agent it is bound to: the composer's pick at
+	// the time may not stand in for it (generateChatResponse refuses a stand-in).
+	agentThread := threadAgentMode(ctx, db, threadID) != ""
+	if agentThread {
+		v = nil
+	}
 	if !jsonx.Truthy(v) {
 		var m sql.NullString
 		if err := db.QueryRowContext(ctx, `SELECT model FROM chat_threads WHERE id = ?`, threadID).Scan(&m); err != nil || !m.Valid {

@@ -4270,6 +4270,16 @@ export class DatabaseService {
             .get(id, id);
     }
 
+    /** Whether the thread holds an assistant row, on any branch: a conversation
+     * the agent already answered. The proof a turn's preparation wants before it
+     * lets a blank session the bridge recreated stand in for the saved one — a
+     * thread with a reply has history that replacement would lose. */
+    hasAssistantMessage(id: string): boolean {
+        return !!this.getSqlite()
+            ?.prepare(`SELECT 1 FROM chat_messages WHERE thread_id = ? AND json_extract(CASE WHEN json_valid(message) THEN message END, '$.role') = 'assistant' LIMIT 1`)
+            .get(id);
+    }
+
     getMessageById(id: string): ChatMessage | undefined {
         if (!this.db) {
             throw new Error('Database not initialized');

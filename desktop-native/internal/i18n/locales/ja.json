@@ -446,12 +446,40 @@
         "aiAvatarLabel": "A",
         "aiThinking": "考え中...",
         "waitContext": "コンテキスト約 {{tokens}} トークン",
+        "agent": {
+            "stage": {
+                "spawn": "エージェントを起動しています…",
+                "session": "エージェントのセッションを準備しています…",
+                "model": "エージェントのモデルを設定しています…",
+                "permission": "エージェントの権限を復元しています…",
+                "verify": "エージェントを確認しています…"
+            },
+            "stageAttempt": "（{{attempt}}/{{max}} 回目）"
+        },
+        "agentError": {
+            "startFailed": "エージェントを起動できませんでした",
+            "startFailedHint": "自動で再起動しましたが、まだ起動できません。再試行するか、設定で別のエージェントを選んでください。",
+            "startTimeout": "エージェントが時間内に準備できませんでした",
+            "sessionLost": "エージェントのセッションを復元できませんでした",
+            "sessionLostHint": "再試行で再接続します。繰り返す場合はエージェント側の会話履歴が失われています。新しい会話を始めてください。",
+            "verifyFailed": "エージェントの設定がこの会話と一致しません",
+            "verifyFailedHint": "再試行で、この会話に保存された設定で再接続します。",
+            "bridgeMissing": "このコンピュータにエージェントがインストールされていません",
+            "bridgeMissingHint": "インストールするか、設定で別のエージェントを選んでください。",
+            "notConfigured": "この会話のエージェントは利用できません",
+            "notConfiguredHint": "設定でエージェントを選び直してください。",
+            "goalMobile": "スマートフォンではゴールは無効です",
+            "goalMobileHint": "デスクトップからゴールを開始してください。",
+            "attempts": "{{count}} 回試しました。",
+            "openSettings": "設定を開く"
+        },
         "retry": {
             "upstreamError": "上流エラー",
             "statusCountdown": "上流エラー ({{code}}) · {{seconds}}秒後に再試行 ({{attempt}}/{{max}})…",
             "statusRetrying": "上流エラー ({{code}}) · 再試行中 ({{attempt}}/{{max}})…",
             "reasonCountdown": "{{reason}} · {{seconds}}秒後に再試行 ({{attempt}}/{{max}})…",
-            "reasonRetrying": "{{reason}} · 再試行中 ({{attempt}}/{{max}})…"
+            "reasonRetrying": "{{reason}} · 再試行中 ({{attempt}}/{{max}})…",
+            "agentRestart": "エージェントを再起動しています"
         },
         "followBottom": "下に向かう",
         "followLiveReply": "リアルタイム返信を追う",
@@ -478,6 +506,8 @@
             "success": "{{count}}件のメッセージを圧縮、約{{tokens}}トークンを節約",
             "error": "コンテキストの圧縮に失敗しました",
             "noMessages": "圧縮するのに十分なメッセージがありません",
+            "busy": "エージェントが作業中です。完了後に再度圧縮してください。",
+            "agentNotRunning": "エージェントが起動していないためセッションを読み込めません。先にメッセージを送ってください。",
             "commandDescription": "会話履歴を圧縮してトークンを節約"
         },
         "contextUsage": {

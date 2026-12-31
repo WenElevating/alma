@@ -70,7 +70,9 @@ func (h *Host) ServeNode(w http.ResponseWriter, r *http.Request) {
 			_ = json.Unmarshal(b, &params)
 		}
 		// Native compaction runs an LLM summarization inside ZCode (often 1–3 minutes);
-		// other side-queried extensions stay on the short 15s bound.
+		// other side-queried extensions stay on the short 15s bound. The bound is
+		// ZCODE_NATIVE_COMPACT_TIMEOUT_MS (electron/zcode-native-compact.ts), the one
+		// every path that waits on a compaction keeps.
 		timeout := 15 * time.Second
 		if method == "_alma/zcode/compact" {
 			timeout = 10 * time.Minute

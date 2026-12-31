@@ -446,12 +446,40 @@
         "aiAvatarLabel": "A",
         "aiThinking": "思考中...",
         "waitContext": "上下文约 {{tokens}} tokens",
+        "agent": {
+            "stage": {
+                "spawn": "正在启动 Agent…",
+                "session": "正在准备 Agent 会话…",
+                "model": "正在设置 Agent 模型…",
+                "permission": "正在恢复 Agent 权限…",
+                "verify": "正在检查 Agent…"
+            },
+            "stageAttempt": "（第 {{attempt}}/{{max}} 次尝试）"
+        },
+        "agentError": {
+            "startFailed": "Agent 没能启动",
+            "startFailedHint": "已自动为你重新启动，仍未成功。请重试，或在设置里换一个 Agent。",
+            "startTimeout": "Agent 没能及时就绪",
+            "sessionLost": "Agent 的会话无法恢复",
+            "sessionLostHint": "重试会重新连接。如果仍然失败，说明 Agent 侧的对话历史已丢失：请新建对话。",
+            "verifyFailed": "Agent 的设置与当前对话不一致",
+            "verifyFailedHint": "重试会用当前对话保存的设置重新连接。",
+            "bridgeMissing": "这台电脑上没有安装该 Agent",
+            "bridgeMissingHint": "请安装它，或在设置里换一个 Agent。",
+            "notConfigured": "当前对话的 Agent 不可用",
+            "notConfiguredHint": "请在设置里重新选择 Agent。",
+            "goalMobile": "手机端已禁用目标",
+            "goalMobileHint": "请在桌面端启动目标。",
+            "attempts": "已尝试 {{count}} 次。",
+            "openSettings": "打开设置"
+        },
         "retry": {
             "upstreamError": "上游请求失败",
             "statusCountdown": "上游返回 {{code}}，{{seconds}} 秒后重试（第 {{attempt}}/{{max}} 次）…",
             "statusRetrying": "上游返回 {{code}}，正在第 {{attempt}}/{{max}} 次重试…",
             "reasonCountdown": "{{reason}}，{{seconds}} 秒后重试（第 {{attempt}}/{{max}} 次）…",
-            "reasonRetrying": "{{reason}}，正在第 {{attempt}}/{{max}} 次重试…"
+            "reasonRetrying": "{{reason}}，正在第 {{attempt}}/{{max}} 次重试…",
+            "agentRestart": "正在重新启动 Agent"
         },
         "followBottom": "跟随底部",
         "followLiveReply": "跟随实时回复",
@@ -478,6 +506,8 @@
             "success": "已压缩 {{count}} 条消息，节省约 {{tokens}} 个 token",
             "error": "压缩上下文失败",
             "noMessages": "消息数量不足，无法压缩",
+            "busy": "Agent 还在工作，等它完成后再压缩。",
+            "agentNotRunning": "Agent 未运行，无法加载它的会话。先给它发一条消息。",
             "commandDescription": "压缩对话历史以节省 token"
         },
         "contextUsage": {

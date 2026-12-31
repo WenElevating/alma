@@ -447,12 +447,40 @@
         "aiAvatarLabel": "A",
         "aiThinking": "Thinking...",
         "waitContext": "~{{tokens}} tokens of context",
+        "agent": {
+            "stage": {
+                "spawn": "Starting the agent…",
+                "session": "Preparing the agent's session…",
+                "model": "Setting the agent's model…",
+                "permission": "Restoring the agent's permissions…",
+                "verify": "Checking the agent…"
+            },
+            "stageAttempt": "(try {{attempt}}/{{max}})"
+        },
+        "agentError": {
+            "startFailed": "The agent didn't start",
+            "startFailedHint": "It was started again for you and still didn't come up. Retry, or pick another agent in Settings.",
+            "startTimeout": "The agent didn't become ready in time",
+            "sessionLost": "The agent's session couldn't be restored",
+            "sessionLostHint": "Retry reconnects it. If it keeps failing, the conversation's history is gone on the agent's side: start a new conversation.",
+            "verifyFailed": "The agent's settings don't match this conversation",
+            "verifyFailedHint": "Retry reconnects it with the settings this conversation saved.",
+            "bridgeMissing": "The agent isn't installed on this computer",
+            "bridgeMissingHint": "Install it, or pick another agent in Settings.",
+            "notConfigured": "This conversation's agent isn't available",
+            "notConfiguredHint": "Pick the agent again in Settings.",
+            "goalMobile": "Goals are off on the phone",
+            "goalMobileHint": "Start the goal from the desktop.",
+            "attempts": "Tried {{count}} times.",
+            "openSettings": "Open Settings"
+        },
         "retry": {
             "upstreamError": "Upstream error",
             "statusCountdown": "Upstream error ({{code}}) · retrying in {{seconds}}s ({{attempt}}/{{max}})…",
             "statusRetrying": "Upstream error ({{code}}) · retrying ({{attempt}}/{{max}})…",
             "reasonCountdown": "{{reason}} · retrying in {{seconds}}s ({{attempt}}/{{max}})…",
-            "reasonRetrying": "{{reason}} · retrying ({{attempt}}/{{max}})…"
+            "reasonRetrying": "{{reason}} · retrying ({{attempt}}/{{max}})…",
+            "agentRestart": "Restarting the agent"
         },
         "followBottom": "Follow bottom",
         "followLiveReply": "Follow live reply",
@@ -479,6 +507,8 @@
             "success": "Compacted {{count}} messages, saved ~{{tokens}} tokens",
             "error": "Failed to compact context",
             "noMessages": "Not enough messages to compact",
+            "busy": "The agent is still working. Compact again when it finishes.",
+            "agentNotRunning": "The agent isn't running and its session couldn't be loaded. Send it a message first.",
             "commandDescription": "Compress conversation history to save tokens"
         },
         "contextUsage": {
