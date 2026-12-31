@@ -295,6 +295,14 @@ describe('Agent preparation', () => {
         }
     });
 
+    it('distinguishes an invalid model selection from a transport failure without leaking the adapter error', async () => {
+        const { input, raw } = fixture();
+        raw.setModel.mockRejectedValueOnce({ code: -32602, message: 'private detail' });
+        await expect(prepareAgent({ ...input, confirm: false })).rejects.toMatchObject({ code: 'MODEL_UNAVAILABLE', message: 'Model unavailable' });
+        raw.setModel.mockRejectedValueOnce(new Error('timeout'));
+        await expect(prepareAgent({ ...input, confirm: false })).rejects.toThrow('timeout');
+    });
+
     it('pins an already confirmed initial model without a redundant setter', async () => {
         const { input, raw } = fixture();
         input.confirm = false;

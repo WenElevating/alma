@@ -68,7 +68,11 @@ export function findModelConfigOption(sessionResponse: AcpSessionResponseLike | 
     return options.find(o => isSelect(o) && o.category === 'model') ?? options.find(o => isSelect(o) && o.id === 'model');
 }
 
-function optionValues(option: AcpConfigOption): string[] {
+export function isAcpInvalidParams(error: unknown): boolean {
+    return (error as { code?: unknown } | null)?.code === -32602;
+}
+
+export function optionValues(option: AcpConfigOption): string[] {
     return (option.options ?? [])
         .flatMap(o => (Array.isArray(o?.options) ? o.options : [o]))
         .map(o => o?.value)
@@ -339,6 +343,7 @@ export async function syncAcpSessionModel(
     options?: { acceptSessionReadback: boolean }
 ): Promise<AcpModelApplyMethod> {
     const state = pinFor(model);
+    const previous = state.modelId;
     state.modelId = modelId;
     try {
         // Only a fresh response for this exact session is authoritative. The local
@@ -348,6 +353,9 @@ export async function syncAcpSessionModel(
             if (reported === modelId) return 'skipped';
         }
         return await applyAcpSessionModel(model, modelId);
+    } catch (error) {
+        if (isAcpInvalidParams(error) && state.modelId === modelId) state.modelId = previous;
+        throw error;
     } finally {
         // Also on rejection: retrying the same id on every prompt cannot succeed.
         state.appliedSessionId = model.sessionId ?? null;
@@ -395,6 +403,7 @@ export function sameAcpEffortLevels(stored: readonly string[] | null | undefined
 export interface ProbedAcpModelCaps {
     effortValues: string[];
     fast: boolean;
+    currentOnly?: true;
 }
 
 /**
@@ -453,6 +462,12 @@ export async function probeAcpModelCapabilities(
             ])) as { configOptions?: AcpConfigOption[] } | null | undefined;
             if (Array.isArray(res?.configOptions) && res.configOptions.length > 0) {
                 record(val, { configOptions: res.configOptions });
+                const next = findModelConfigOption(res);
+                const initial = result.get(current);
+                if (initial && next?.id === modelOpt.id && next.currentValue === val) {
+                    const offered = optionValues(next);
+                    if (offered.includes(val) && !offered.includes(current)) initial.currentOnly = true;
+                }
             }
         } catch (err) {
             const e = err as { probeTimeout?: boolean; code?: unknown } | null | undefined;

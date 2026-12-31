@@ -1,17 +1,23 @@
 import { isAbsolute } from 'node:path';
 import { persistedPlanMode, planMode } from '../mobile-gateway/src/zcode-acp/plan-mode.ts';
 import { agentMode, permissionIds, permissionMetadata, permissionState, validPlanTransition, type AgentBinding } from './agent-context';
-import type { AcpLanguageModelLike } from './acp-session-model';
+import { findModelConfigOption, optionValues, type AcpLanguageModelLike } from './acp-session-model';
 import type { DatabaseService } from './database-sqlite';
 import type { ChatThread, Provider } from './database-schema';
 
 /** No launch arguments, filesystem paths or credentials belong in the public settings response. */
-export function agentSettingsView(thread: ChatThread) {
+export function agentSettingsView(thread: ChatThread, live?: AcpLanguageModelLike, enabled?: readonly string[]) {
     const meta = (thread.metadata ?? {}) as Record<string, unknown>;
     const binding = meta.agentBinding as AgentBinding | undefined;
+    const selector =
+        binding && live?.sessionId === binding.sessionId && live.sessionResponse?.sessionId === binding.sessionId
+            ? findModelConfigOption(live.sessionResponse)
+            : undefined;
+    const offered = new Set(selector ? optionValues(selector) : []);
     return {
         id: thread.id,
         model: thread.model,
+        ...(enabled && offered.size ? { selectableModels: enabled.filter(id => id === 'default' || offered.has(id)) } : {}),
         agentContextMode: agentMode(meta),
         reasoningEffort: meta.agentEffort ?? null,
         permissionPreset: meta.agentPermission ?? null,

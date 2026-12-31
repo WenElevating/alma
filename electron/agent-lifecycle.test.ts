@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AcpAgentExitedError, AcpAgentSpawnError } from './acp-startup-error';
+import { toPublicGenerationError } from './generation-error';
 import {
     AgentLifecycleError,
     AgentPrepareReporter,
@@ -64,6 +65,15 @@ describe('agent failure classification', () => {
 });
 
 describe('AgentLifecycleError', () => {
+    it('guides the user to an available model without exposing rejected settings in the public error', () => {
+        const cause = { code: -32602, message: 'Invalid params', data: { message: 'private model details' } };
+        const failure = toAgentLifecycleError(cause, { stage: 'model' });
+        expect(failure.detail()).toEqual({ code: 'AGENT_VERIFY_FAILED', phase: 'prepare' });
+        const details = toPublicGenerationError(failure);
+        expect(details.message).toMatch(/choose an available model in agent settings/i);
+        expect(details.message).not.toContain('private model details');
+    });
+
     it("keeps the agent's words for the details and adds the code for the client", () => {
         const cause = new Error('"zcode-acp" failed to start: EADDRINUSE');
         const error = toAgentLifecycleError(cause, { attempts: 3 });

@@ -136,6 +136,37 @@ describe('an ACP turn preparation', () => {
         expect(stages().at(-1)).toBe('failed');
     });
 
+    it('does not restart a live agent that rejected the saved model with invalid params', async () => {
+        const { raw, deps, input, stages } = rig({ saved: 's' });
+        Object.assign(raw.sessionResponse, {
+            configOptions: [{ id: 'model', currentValue: 'previous', options: [{ value: input.modelId }] }],
+        });
+        const cause = { code: -32602, message: 'Invalid params' };
+        raw.connection.setSessionConfigOption.mockRejectedValueOnce(cause);
+
+        await expect(prepareAcpAgentForTurn(input, deps)).rejects.toMatchObject({
+            code: 'AGENT_VERIFY_FAILED',
+            retryable: false,
+            phase: 'prepare',
+            cause,
+        });
+        expect(stages()).toEqual(['spawn', 'session', 'model', 'failed']);
+        expect(db.updateThread).not.toHaveBeenCalled();
+        expect(session.cleanupSessionForProvider).not.toHaveBeenCalled();
+    });
+
+    it('keeps a transient RPC failure during model setup retryable', async () => {
+        const { raw, deps, input } = rig({ saved: 's' });
+        raw.setModel.mockRejectedValueOnce({ code: -32603, message: 'Internal error' });
+        await expect(prepareAcpAgentForTurn(input, deps)).rejects.toMatchObject({ code: 'AGENT_START_FAILED', retryable: true });
+    });
+
+    it('preserves session recovery when invalid params came from session load', async () => {
+        const { deps, input } = rig({ saved: 's' });
+        session.startSession.mockRejectedValueOnce({ code: -32602, message: 'Agent session unavailable' });
+        await expect(prepareAcpAgentForTurn(input, deps)).rejects.toMatchObject({ code: 'AGENT_SESSION_LOST', retryable: true });
+    });
+
     it('names a bridge that is not installed, and that no try would change it', async () => {
         const { deps, input } = rig();
         deps.buildAcpSessionConfig = vi.fn(async () => {

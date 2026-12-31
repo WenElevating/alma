@@ -13591,6 +13591,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                             // Codex shows its Fast switch and thinking depth for the current model
                             // only; its own catalog says what the others have (Discord: Sloan; X: @wzseng).
                             if (isCodexAcpCommand(provider.acpCommand, provider.acpArgs)) {
+                                modelsWithCapabilities = modelsWithCapabilities.filter(model => !probedModelCaps.get(model.id)?.currentOnly);
                                 modelsWithCapabilities = withCodexCatalog(modelsWithCapabilities, readCodexCatalog()) ?? modelsWithCapabilities;
                             }
 
@@ -16790,9 +16791,16 @@ Write it in the same language as the user's message (or the agent's reply if the
             return res.status(409).json({ error: 'AGENT_SETTINGS_CONFLICT' });
         const model = selection?.model ?? thread.model;
         const candidate = this.agentCatalog().find(entry => entry.providerId + ':' + entry.model === model);
-        if (!candidate) return res.status(409).json({ error: 'AGENT_UNAVAILABLE' });
-        const provider = databaseService.getProviderByIdFromDatabaseOnly(candidate.providerId);
+        const providerId = candidate?.providerId ?? (req.method === 'GET' && saved && model?.startsWith(saved.providerId + ':') ? saved.providerId : undefined);
+        if (!providerId) return res.status(409).json({ error: 'AGENT_UNAVAILABLE' });
+        const provider = databaseService.getProviderByIdFromDatabaseOnly(providerId);
         if (!provider || provider.type !== 'acp' || !provider.enabled) return res.status(409).json({ error: 'AGENT_UNAVAILABLE' });
+        const settingsView = (row: import('./database-sqlite').ChatThread) => {
+            const live = acpSessionManager.getSession(id, provider.id)?.provider.languageModel() as AcpLanguageModelLike | undefined;
+            return agentSettingsView(row, live, provider.models);
+        };
+        if (req.method === 'GET') return res.json(settingsView(thread));
+        if (!candidate) return res.status(409).json({ error: 'AGENT_UNAVAILABLE' });
         const requestedMode = selection?.agentContextMode ?? mode;
         if (requestedMode !== 'native' && requestedMode !== 'alma') return res.status(400).json({ error: 'INVALID_MODE' });
         const effort = Object.hasOwn(selection, 'reasoningEffort') ? selection.reasoningEffort : model === thread.model ? meta.agentEffort : null;
@@ -16808,9 +16816,9 @@ Write it in the same language as the user's message (or the agent's reply if the
             const row = current();
             if (reconcileStatus === 'busy') return res.status(409).json({ error: 'BUSY' });
             if (reconcileStatus === 'conflict' || !row) return res.status(409).json({ error: 'AGENT_SETTINGS_CONFLICT' });
-            return res.json({ ...agentSettingsView(row), reconcileStatus });
+            return res.json({ ...settingsView(row), reconcileStatus });
         }
-        if (req.method !== 'PUT') return res.json(agentSettingsView(thread));
+        if (req.method !== 'PUT') return res.json(settingsView(thread));
         if (thread.isGenerating || this.agentSessionBusy(id) || this.configuringAgents.has(id)) return res.status(409).json({ error: 'BUSY' });
         const confirm = selection.confirmCurrent === true && process.env.ALMA_DISABLE_AGENT_CONFIRM !== '1';
         if (
@@ -16906,7 +16914,7 @@ Write it in the same language as the user's message (or the agent's reply if the
             if (prepared.reused) {
                 assertCurrent();
                 console.log('[AgentSettings]', JSON.stringify({ traceId, ms: Date.now() - started, result: 'verified', stages: stages.ms }));
-                return res.json(agentSettingsView(thread));
+                return res.json(settingsView(thread));
             }
             const { confirmed, permissions, efforts, sessionId } = prepared;
             const binding: AgentBinding = { providerId: provider.id, sessionId, cwd: config.cwd, command: provider.acpCommand! };
@@ -16928,13 +16936,14 @@ Write it in the same language as the user's message (or the agent's reply if the
             this.broadcastThreadSync('thread_updated', updated);
             stages.mark('persist');
             console.log('[AgentSettings]', JSON.stringify({ traceId, mode: requestedMode, ms: Date.now() - started, result: 'confirmed', stages: stages.ms }));
-            return res.json(agentSettingsView(updated));
+            return res.json(settingsView(updated));
         } catch (error) {
             // A partial write must not be reused as a successfully configured session.
             if (initializing && owned && acpSessionManager.getSession(id, provider.id) === owned)
                 await acpSessionManager.cleanupSessionForProvider(id, provider.id);
             stages.mark('failure');
             console.warn('[AgentSettings]', JSON.stringify({ traceId, ms: Date.now() - started, result: 'unconfirmed', stages: stages.ms }));
+            if ((error as { code?: unknown } | null)?.code === 'MODEL_UNAVAILABLE') return res.status(409).json({ error: 'MODEL_UNAVAILABLE' });
             return res.status(409).json({ error: error === conflict ? 'AGENT_SETTINGS_CONFLICT' : 'CONFIG_NOT_CONFIRMED' });
         } finally {
             this.configuringAgents.delete(id);

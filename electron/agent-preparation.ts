@@ -6,6 +6,7 @@ import {
     findThoughtLevelConfigOption,
     getAcpCurrentModel,
     getAcpEffortValues,
+    isAcpInvalidParams,
     resolveAcpEffortValue,
     syncAcpSessionEffort,
     syncAcpSessionModel,
@@ -127,7 +128,14 @@ export async function prepareAgent(p: Preparation) {
         initialMode = assertRecreatedDraft(raw, meta).initialMode;
     } else if (p.confirm) return confirmAgent(p);
 
-    await syncAcpSessionModel(raw, model, { acceptSessionReadback: fresh && process.env.ALMA_DISABLE_AGENT_CONFIRM !== '1' });
+    try {
+        await syncAcpSessionModel(raw, model, { acceptSessionReadback: fresh && process.env.ALMA_DISABLE_AGENT_CONFIRM !== '1' });
+    } catch (error) {
+        if (isAcpInvalidParams(error)) {
+            throw Object.assign(new Error('Model unavailable'), { code: 'MODEL_UNAVAILABLE' });
+        }
+        throw error;
+    }
     stages.mark('model');
     if (!raw.sessionId || (model !== 'default' && getAcpCurrentModel(raw) !== model)) throw new Error('Model mismatch');
     if (typeof effort === 'string') {

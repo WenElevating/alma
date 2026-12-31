@@ -281,7 +281,8 @@ export async function prepareAcpAgentForTurn(input: AcpTurnPrepareInput, deps: A
         reporter.stage('ready');
         return acpModel;
     } catch (error) {
+        const stage = reporter.current;
         reporter.stage('failed');
-        throw toAgentLifecycleError(error);
+        throw toAgentLifecycleError(error, { stage });
     }
 }

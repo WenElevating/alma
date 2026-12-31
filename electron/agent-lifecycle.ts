@@ -19,6 +19,7 @@ import {
 } from '../shared/lib/agentLifecycle';
 import { AcpAgentExitedError, AcpAgentSpawnError, acpErrorMessage } from './acp-startup-error';
 import { acpInitTimeoutMs, type AcpLauncher } from './acp-launch';
+import { isAcpInvalidParams } from './acp-session-model';
 
 /** Where the turn stopped: before its input left, or after. */
 export type AgentFailurePhase = 'prepare' | 'turn';
@@ -77,8 +78,15 @@ const VERIFY_FAILED =
  * one start failure a retry cannot fix; an error nobody worded before is a
  * start failure, bounded like the rest (the turn's input has not left).
  */
-export function classifyAgentFailure(error: unknown): { code: AgentErrorCode; retryable: boolean } {
+export function classifyAgentFailure(error: unknown, stage?: AgentPrepareStage): { code: AgentErrorCode; retryable: boolean; message?: string } {
     if (error instanceof AgentLifecycleError) return { code: error.code, retryable: error.retryable };
+    if (stage === 'model' && isAcpInvalidParams(error)) {
+        return {
+            code: 'AGENT_VERIFY_FAILED',
+            retryable: false,
+            message: 'The agent rejected the selected model. Choose an available model in Agent settings, then retry.',
+        };
+    }
     const message = acpErrorMessage(error);
     if (error instanceof AcpAgentSpawnError || BRIDGE_MISSING.test(message)) return { code: 'AGENT_BRIDGE_MISSING', retryable: false };
     // What startSession reports of a process that died or never answered, whatever
@@ -91,10 +99,13 @@ export function classifyAgentFailure(error: unknown): { code: AgentErrorCode; re
 }
 
 /** The failure as the contract's error, with its own words kept for the details. */
-export function toAgentLifecycleError(error: unknown, options: { phase?: AgentFailurePhase; attempts?: number } = {}): AgentLifecycleError {
+export function toAgentLifecycleError(
+    error: unknown,
+    options: { phase?: AgentFailurePhase; attempts?: number; stage?: AgentPrepareStage } = {}
+): AgentLifecycleError {
     if (error instanceof AgentLifecycleError) return options.attempts === undefined ? error : error.withAttempts(options.attempts);
-    const { code } = classifyAgentFailure(error);
-    return new AgentLifecycleError(code, acpErrorMessage(error), { cause: error, phase: options.phase, attempts: options.attempts });
+    const { code, message } = classifyAgentFailure(error, options.stage);
+    return new AgentLifecycleError(code, message ?? acpErrorMessage(error), { cause: error, phase: options.phase, attempts: options.attempts });
 }
 
 /** What the last tries cost, for the error's text: "after 3 attempts". */

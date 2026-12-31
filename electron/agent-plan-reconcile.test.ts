@@ -91,6 +91,25 @@ function fixture() {
 }
 
 describe('agent-settings permission ownership', () => {
+    it('reports only enabled choices from the bound live selector, retaining opaque ids', () => {
+        const { row } = fixture();
+        const live = {
+            sessionId: 'session',
+            sessionResponse: {
+                sessionId: 'session',
+                configOptions: [
+                    { id: 'model', currentValue: 'model', options: [{ options: [{ value: 'model' }, { value: 'source:alt' }, { value: 'private' }] }] },
+                ],
+            },
+        };
+        const enabled = ['model', 'source:alt', 'stale'];
+        expect(agentSettingsView(row(), live, enabled)).toHaveProperty('selectableModels', ['model', 'source:alt']);
+        expect(agentSettingsView(row(), { ...live, sessionId: 'other' }, enabled)).not.toHaveProperty('selectableModels');
+        expect(agentSettingsView(row(), { ...live, sessionResponse: { sessionId: 'other' } }, enabled)).not.toHaveProperty('selectableModels');
+        expect(agentSettingsView(row(), live, ['stale'])).toHaveProperty('selectableModels', []);
+        expect(agentSettingsView(row())).not.toHaveProperty('selectableModels');
+    });
+
     it('returns a public binding and rejects stale client revisions and session identities', () => {
         const { row, update } = fixture();
         const agentBinding = { providerId: 'z', sessionId: 'session' };

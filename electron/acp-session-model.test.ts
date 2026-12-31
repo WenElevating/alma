@@ -176,6 +176,17 @@ describe('acp-session-model', () => {
         expect(setSessionConfigOption).toHaveBeenLastCalledWith({ sessionId: 's3', configId: 'model', value: 'sonnet' });
     });
 
+    it('keeps the confirmed model across reconnect after an invalid switch', async () => {
+        const { model, setSessionConfigOption } = fakeClaudeModel();
+        await model.startSession!();
+        await syncAcpSessionModel(model, 'sonnet');
+        const rejected = { code: -32602, message: 'Invalid params' };
+        setSessionConfigOption.mockRejectedValueOnce(rejected);
+        await expect(syncAcpSessionModel(model, 'unavailable')).rejects.toBe(rejected);
+        await model.startSession!('tools-added');
+        expect(setSessionConfigOption).toHaveBeenLastCalledWith({ sessionId: 's2', configId: 'model', value: 'sonnet' });
+    });
+
     it('applies the pin once the session exists when it was requested before connecting', async () => {
         const { model, setSessionConfigOption } = fakeClaudeModel();
         await expect(syncAcpSessionModel(model, 'haiku')).rejects.toThrow();
@@ -434,6 +445,24 @@ describe('acp-session-model', () => {
     });
 
     describe('probeAcpModelCapabilities', () => {
+        it('distinguishes a current-only model from choices the agent still offers after switching', async () => {
+            const choice = (currentValue: string, ids: string[]) => ({
+                id: 'model',
+                currentValue,
+                options: ids.map(value => ({ value })),
+            });
+            const model = {
+                sessionId: 's',
+                sessionResponse: { sessionId: 's', configOptions: [choice('old', ['old', 'next'])] },
+                connection: { setSessionConfigOption: vi.fn(async () => ({ configOptions: [choice('next', ['next'])] })) },
+            };
+            expect((await probeAcpModelCapabilities(model)).get('old')).toMatchObject({ currentOnly: true });
+            model.connection.setSessionConfigOption.mockResolvedValue({ configOptions: [choice('next', ['next', 'old'])] });
+            expect((await probeAcpModelCapabilities(model)).get('old')).not.toHaveProperty('currentOnly');
+            model.connection.setSessionConfigOption.mockResolvedValue({ configOptions: [choice('next', [])] });
+            expect((await probeAcpModelCapabilities(model)).get('old')).not.toHaveProperty('currentOnly');
+        });
+
         it('probes non-default models to capture per-model thought_level and fast support (agy acp)', async () => {
             const levelsByModel: Record<string, string[]> = {
                 'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
