@@ -7,7 +7,7 @@ import test from 'node:test';
 import type { AlmaMessageRow, AlmaPart } from '../src/integrations/alma/client/types.ts';
 import { deltaFrames } from '../src/integrations/alma/projection/deltas.ts';
 import { SessionLog } from '../src/integrations/alma/projection/log.ts';
-import { compactionRecord, projectMessage, todoRecord, turnEndRecord } from '../src/integrations/alma/projection/parts.ts';
+import { compactionRecord, isCompactionCheckpoint, projectMessage, todoRecord, turnEndRecord } from '../src/integrations/alma/projection/parts.ts';
 import { projectEvent } from '../src/events/event-projector.ts';
 
 /**
@@ -377,6 +377,82 @@ test('压缩 checkpoint、todo 快照与 turn/end 记录形状', () => {
     assert.deepEqual(todo.event.data, { todos: [{ content: '写测试', status: 'in_progress' }] });
     const end = turnEndRecord('interrupted', 12);
     assert.deepEqual(end.event.data, { reason: { kind: 'interrupted' } });
+});
+
+/** 桌面存的压缩指示消息行：原生压缩没有摘要，摘要压缩带 compactionSummary。 */
+function indicatorRow(id: string, time: number, metadata: Record<string, unknown> = {}): AlmaMessageRow {
+    return {
+        ...row('assistant', [part({ type: 'text', text: 'Context compacted by ZCode (221707 → 26891 tokens)' })], id, time),
+        metadata: { isCompactionIndicator: true, compactionNative: true, compactedMessageCount: 0, ...metadata },
+    };
+}
+
+test('历史里的压缩指示消息投影为 compact-checkpoint，而不是助手正文', () => {
+    const native = projectMessage(indicatorRow('compaction-1', 5_000));
+    assert.deepEqual(
+        native.records.map(record => [record.event.type, record.event.data]),
+        [['user/message', { content: [], source: { kind: 'compact-checkpoint' } }]]
+    );
+    const summarised = projectMessage(indicatorRow('compaction-2', 6_000, { compactionSummary: '  讨论了三件事。  ' }));
+    assert.deepEqual(summarised.records[0]!.event.data, {
+        content: [{ type: 'text', text: '讨论了三件事。' }],
+        source: { kind: 'compact-checkpoint' },
+    });
+    // 发到线上与实时 context_compacted 同形：手机 reducer 按 source 字符串画压缩线。
+    assert.equal(projectEvent(native.records[0]!, 't-1', 'g-1', 64 * 1024).payload.source, 'compact-checkpoint');
+    // 超长摘要限长；普通助手消息不受影响。
+    const long = projectMessage(indicatorRow('compaction-3', 7_000, { compactionSummary: '长'.repeat(2500) }));
+    const text = (long.records[0]!.event.data as { content: { text: string }[] }).content[0]!.text;
+    assert.equal(text.length, 2001);
+    assert.equal(projectMessage(row('assistant', [part({ type: 'text', text: '回答' })], 'a-1')).records[0]!.event.type, 'assistant/message');
+});
+
+test('物化日志：压缩线留在历史原位置、不包轮次，相邻两条指示都保留', () => {
+    const log = new SessionLog({ maxRecords: 100 });
+    log.materialize([
+        row('user', [part({ type: 'text', text: '你好' })], 'u-1', 1_000),
+        row('assistant', [part({ type: 'text', text: '回答' })], 'a-1', 2_000),
+        indicatorRow('compaction-1', 5_000),
+        row('user', [part({ type: 'text', text: '继续' })], 'u-2', 6_000),
+    ]);
+    assert.deepEqual(
+        log.records.map(record => record.event.type),
+        ['turn/start', 'user/message', 'assistant/message', 'user/message', 'turn/end', 'turn/start', 'user/message', 'turn/end']
+    );
+    assert.equal(isCompactionCheckpoint(log.records[3]), true);
+    const rerun = new SessionLog({ maxRecords: 100 });
+    rerun.materialize([row('user', [part({ type: 'text', text: '你好' })], 'u-1', 1_000), indicatorRow('c-1', 2_000), indicatorRow('c-2', 3_000)]);
+    assert.deepEqual(
+        rerun.records.map(record => record.event.type),
+        ['turn/start', 'user/message', 'user/message', 'user/message', 'turn/end']
+    );
+});
+
+test('实时通道：同一次压缩的指示消息与 context_compacted 只画一条线', () => {
+    const log = new SessionLog({ maxRecords: 100 });
+    log.materialize([row('user', [part({ type: 'text', text: '你好' })], 'u-1', 1_000)], true);
+    const baseline = ['turn/start', 'user/message'];
+    // Node 路径：指示消息先到，事件随后；同一指示的重复更新也不再追加。
+    log.applyMessageAdded(indicatorRow('c-1', 60_000));
+    log.appendCompaction('', 60_100);
+    log.applyMessageUpdated(indicatorRow('c-1', 60_000));
+    assert.deepEqual(
+        log.records.map(record => record.event.type),
+        [...baseline, 'user/message']
+    );
+    // 只有事件（Go 落库路径）照常画线；间隔够久的下一次压缩是另一条线。
+    log.appendCompaction('', 120_000);
+    assert.deepEqual(
+        log.records.map(record => record.event.type),
+        [...baseline, 'user/message', 'user/message']
+    );
+    // 事件先到、指示消息随后：同样只留一条。
+    log.appendCompaction('', 300_000);
+    log.applyMessageAdded(indicatorRow('c-2', 300_050));
+    assert.deepEqual(
+        log.records.map(record => record.event.type),
+        [...baseline, 'user/message', 'user/message', 'user/message']
+    );
 });
 
 test('历史页指纹大小与正文长度无关，索引不保留消息明文', async () => {

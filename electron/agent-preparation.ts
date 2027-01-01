@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { assertRecreatedDraft, permissionMetadata, permissionState, recreatedDraftId, setPermission } from './agent-context';
+import { assertRecreatedDraft, permissionMetadata, permissionState, recreatedDraftId, restoreAgentPermission, setPermission } from './agent-context';
 import type { ACPSessionConfig } from './acp-session-manager';
 import {
     ACP_ALMA_EFFORT_ORDER,
@@ -193,8 +193,16 @@ export async function prepareAgent(p: Preparation) {
     if (reuse && previous !== meta.agentPermission) throw new Error('Permission changed');
     if (recreated !== undefined && (previous !== initialMode || !isDeepStrictEqual(meta.agentOptions, before.options))) throw new Error('ZCode draft changed');
     const unchanged = (reuse || recreated !== undefined) && target === previous;
-    const state = typeof target === 'string' && !unchanged ? await setPermission(raw, target, p.command) : before;
-    if (permission === undefined && !p.changingAgent && meta.agentPermission && meta.agentPermission !== state.current) throw new Error('Permission changed');
+    let state = typeof target === 'string' && !unchanged ? await setPermission(raw, target, p.command) : before;
+    if (permission === undefined && !p.changingAgent && meta.agentPermission && meta.agentPermission !== state.current) {
+        // A session this write started (a compaction or a restart leaves none) resumes at the
+        // Agent's default: ZCode returns to `build`. Like a turn's own preparation, it takes back
+        // the permission the conversation confirmed. A session that was already running keeps
+        // the change Alma never confirmed.
+        if (!fresh) throw new Error('Permission changed');
+        state = await restoreAgentPermission(raw, meta.agentPermission, p.command, meta.agentPermissionBeforePlan);
+        if (raw.sessionId !== sessionId || state.current !== meta.agentPermission) throw new Error('Permission changed');
+    }
     // DSH returns the full config after setting a permission. Check it before committing.
     checkModel();
     if (raw.sessionId !== sessionId) throw new Error('Agent binding changed');

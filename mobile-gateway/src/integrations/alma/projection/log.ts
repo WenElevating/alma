@@ -20,10 +20,12 @@ import { fail } from '../../../../protocol/src/index.ts';
 import type { AlmaMessageRow, AlmaThreadDetail } from '../client/types.ts';
 import type { AlmaDeltaFrame } from './deltas.ts';
 import { fingerprintOf } from './ids.ts';
-import { compactionRecord, failureRecord, projectMessage, titleRecord, todoRecord, turnEndRecord, turnStartRecord } from './parts.ts';
+import { compactionRecord, failureRecord, isCompactionCheckpoint, projectMessage, titleRecord, todoRecord, turnEndRecord, turnStartRecord } from './parts.ts';
 
 /** follow 打开时随基线带出的最近记录条数。 */
 const SNAPSHOT_WINDOW = 200;
+/** 指示消息与 context_compacted 事件到达的时间差上限：超过它就是另一次压缩。 */
+const COMPACTION_DEDUPE_WINDOW_MS = 30_000;
 type PreviewFrame = AlmaDeltaFrame | { type: 'end'; attemptId: string };
 
 /** 单条消息在日志里的位置与内容指纹。 */
@@ -351,10 +353,14 @@ export class SessionLog {
     /**
      * 追加压缩 checkpoint。
      *
+     * 指示消息（`message_added`）先到时日志末尾已经是这条线，同一次压缩的
+     * `context_compacted` 事件不再重复画一条。
+     *
      * @param summary - 可选的压缩摘要。
      * @param time - 事件时间。
      */
     appendCompaction(summary: string, time: number): void {
+        if (this.#compactionJustLanded(time)) return;
         this.#appendRecords([compactionRecord(summary, time)], undefined);
     }
 
@@ -520,15 +526,20 @@ export class SessionLog {
     #appendMessage(message: AlmaMessageRow, live: boolean): void {
         const projected = projectMessage(message);
         if (projected.records.length === 0) return;
-        if (message.role === 'user') {
-            // thread_generating 可能抢先开了一个只有 turn/start 的空轮次：用户消息直接
-            // 落进这个轮次（beginTurn 已开则不重复），不要补一个空的 turn/end 再重开。
-            if (this.#openTurn && !this.#openTurnIsEmpty()) this.endTurn('completed', projected.time);
-            this.beginTurn(projected.time);
-        } else if (!this.#openTurn) {
-            this.beginTurn(projected.time);
+        // 压缩线不是对话内容：不为它开轮次；实时通道里它还可能紧随同一次压缩的
+        // context_compacted 事件到达，不重复画线。历史里的每条指示消息都保留。
+        if (!isCompactionCheckpoint(projected.records[0])) {
+            if (message.role === 'user') {
+                // thread_generating 可能抢先开了一个只有 turn/start 的空轮次：用户消息直接
+                // 落进这个轮次（beginTurn 已开则不重复），不要补一个空的 turn/end 再重开。
+                if (this.#openTurn && !this.#openTurnIsEmpty()) this.endTurn('completed', projected.time);
+                this.beginTurn(projected.time);
+            } else if (!this.#openTurn) {
+                this.beginTurn(projected.time);
+            }
+        } else if (live && this.#compactionJustLanded(projected.time)) {
+            return;
         }
-        void live;
         const appended = this.#appendRecords(projected.records, undefined);
         if (appended.length === 0) return;
         this.#ranges.set(message.messageId, {
@@ -536,6 +547,12 @@ export class SessionLog {
             end: appended.at(-1)!.event.seq,
             fingerprint: fingerprintOf(projected.records),
         });
+    }
+
+    /** 同一次压缩会先后产生指示消息与 context_compacted：末尾刚落了一条线就视为已画。 */
+    #compactionJustLanded(time: number): boolean {
+        const last = this.records.at(-1);
+        return last !== undefined && isCompactionCheckpoint(last) && Math.abs(time - last.event.time) < COMPACTION_DEDUPE_WINDOW_MS;
     }
 
     /**

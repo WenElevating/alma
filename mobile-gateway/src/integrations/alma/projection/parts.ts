@@ -170,9 +170,9 @@ function imageBlock(part: AlmaPart): Record<string, unknown> | null {
 /**
  * 把一条 Alma 消息投影为 RawRecord 列表。
  *
- * 用户消息输出一条 `user/message`；助手消息按 part 顺序输出文本/思考块与工具
- * 调用/结果，连续的文本与思考合并为一条 `assistant/message`。空消息返回空数组，
- * 由日志层跳过，不产生空行。
+ * 压缩指示消息输出一条 `compact-checkpoint`；用户消息输出一条 `user/message`；
+ * 助手消息按 part 顺序输出文本/思考块与工具调用/结果，连续的文本与思考合并为
+ * 一条 `assistant/message`。空消息返回空数组，由日志层跳过，不产生空行。
  *
  * @param message - 已解析的消息行。
  * @returns 投影结果（records 尚未编号）。
@@ -180,6 +180,11 @@ function imageBlock(part: AlmaPart): Record<string, unknown> | null {
 export function projectMessage(message: AlmaMessageRow): ProjectedMessage {
     const messageId = hostMessageId(message);
     const time = message.timestamp;
+    // 桌面存的压缩指示消息是"历史在这里被折叠过"的界线，不是助手发言：与实时
+    // context_compacted 一样投影成 checkpoint，手机才画得出居中的压缩线，而不是一段
+    // "Context compacted by …" 的正文。
+    const checkpoint = compactionIndicatorRecord(message);
+    if (checkpoint.length > 0) return { messageId, records: checkpoint, time };
     if (message.role === 'user') {
         const content: Record<string, unknown>[] = [];
         for (const part of message.parts) {
@@ -262,6 +267,36 @@ export function compactionRecord(summary: string, time: number): RawRecord {
         content: summary === '' ? [] : [{ type: 'text', text: summary }],
         source: { kind: 'compact-checkpoint' },
     });
+}
+
+/** 历史里的摘要随记录同步到手机并落盘，按失败记录的口径限长。 */
+const COMPACTION_SUMMARY_LIMIT = 2_000;
+
+/**
+ * 这条记录是否是压缩线（`user/message` + `compact-checkpoint`）。
+ *
+ * @param record - 日志记录；空值返回 false。
+ * @returns 是压缩 checkpoint 返回 true。
+ */
+export function isCompactionCheckpoint(record: Pick<RawRecord, 'event'> | undefined): boolean {
+    if (record === undefined || record.event.type !== 'user/message') return false;
+    return (record.event.data as { source?: { kind?: unknown } }).source?.kind === 'compact-checkpoint';
+}
+
+/**
+ * 压缩指示消息行 → checkpoint 记录；非指示消息返回空数组。
+ *
+ * 只带 `compactionSummary`，不带指示消息自己的分隔文案（原生压缩写的是
+ * "Context compacted by …"，摘要压缩写的是给用户看的分隔行，都不是给手机读的）。
+ *
+ * @param message - 已解析的消息行。
+ * @returns 未编号的 RawRecord；不是指示消息时为空。
+ */
+export function compactionIndicatorRecord(message: AlmaMessageRow): RawRecord[] {
+    if (message.metadata?.isCompactionIndicator !== true) return [];
+    const summary = message.metadata.compactionSummary;
+    const text = typeof summary === 'string' ? summary.trim() : '';
+    return [compactionRecord(text.length <= COMPACTION_SUMMARY_LIMIT ? text : `${text.slice(0, COMPACTION_SUMMARY_LIMIT)}…`, message.timestamp)];
 }
 
 /**

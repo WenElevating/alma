@@ -110,6 +110,60 @@ describe('Agent preparation', () => {
         expect(request.raw.connection.setSessionMode).not.toHaveBeenCalled();
     });
 
+    /** A cold ZCode thread that confirmed `yolo`: the write starts the session, which resumes at the Agent default. */
+    async function coldAfterCompaction() {
+        const { input, raw, start } = fixture();
+        const options = (effort: string): AcpConfigOption[] => [
+            { id: 'model', currentValue: 'model', options: [{ value: 'model' }, { value: 'other' }] },
+            { id: 'reasoning_effort', currentValue: effort, options: [{ value: 'low' }, { value: 'high' }] },
+        ];
+        const set = vi.fn(async ({ configId, value }: { configId: string; value: string }) => ({
+            configOptions: configId === 'model' ? options('low') : options(value),
+        }));
+        Object.assign(raw.sessionResponse, { configOptions: options('low') });
+        Object.assign(raw.connection, { setSessionConfigOption: set });
+        Object.assign(raw, { client: { __almaSessionUpdatePatched: true } });
+        const modes = ['build', 'guarded', 'plan', 'yolo'];
+        raw.sessionResponse.modes.availableModes = modes.map(id => ({ id }));
+        raw.sessionResponse.modes.currentModeId = 'build';
+        Object.assign(input.meta, { agentPermission: 'yolo', agentOptions: modes, agentPermissionRevision: 3 });
+        input.current.handlerSetUp = false;
+        start.mockImplementation(async () => {
+            input.current.handlerSetUp = true;
+        });
+        // The phone changes only the effort, as it does right after a native compaction.
+        return { request: { ...input, confirm: false, permission: undefined, effort: 'high' }, raw, set, modes };
+    }
+
+    it('takes back the confirmed permission on the session an effort-only write starts', async () => {
+        const { request, raw, set, modes } = await coldAfterCompaction();
+        const result = await prepareAgent(request);
+        expect(result).toMatchObject({
+            reused: false,
+            confirmed: 'high',
+            permissions: { agentPermission: 'yolo', agentOptions: modes, agentPermissionRevision: 3 },
+        });
+        expect(set).toHaveBeenCalledExactlyOnceWith({ sessionId: 's', configId: 'reasoning_effort', value: 'high' });
+        expect(raw.connection.setSessionMode).toHaveBeenCalledExactlyOnceWith({ sessionId: 's', modeId: 'yolo' });
+    });
+
+    it.each(['plan', 'removed', 'refused', 'live'])(
+        'still rejects an effort-only write when the resumed session cannot take back the permission: %s',
+        async change => {
+            const { request, raw, set } = await coldAfterCompaction();
+            if (change === 'plan') raw.sessionResponse.modes.currentModeId = 'plan';
+            if (change === 'removed') raw.sessionResponse.modes.availableModes.pop();
+            if (change === 'refused') raw.connection.setSessionMode.mockRejectedValueOnce(new Error('mode refused'));
+            if (change === 'live') {
+                // A session that was already running keeps a change Alma never confirmed.
+                request.current.handlerSetUp = true;
+            }
+            await expect(prepareAgent(request)).rejects.toThrow();
+            expect(set).toHaveBeenLastCalledWith({ sessionId: 's', configId: 'reasoning_effort', value: 'high' });
+            expect(raw.connection.setSessionMode.mock.calls.length).toBe(change === 'refused' ? 1 : 0);
+        }
+    );
+
     it('does not publish an unconfirmed effort when a settings response arrives on a replaced connection with the same session id', async () => {
         const { request, set, options } = await warmAgent();
         set.mockImplementationOnce(async () => {
