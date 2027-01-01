@@ -128,6 +128,34 @@ describe('agent-settings permission ownership', () => {
         expect(agentSettingsView(row())).not.toHaveProperty('selectableModels');
     });
 
+    it('exposes live permission options when persisted options are missing without changing settingsRevision', () => {
+        const { row } = fixture();
+        const binding = row().metadata.agentBinding;
+        const thread = {
+            ...row(),
+            metadata: {
+                agentBinding: binding,
+                agentContextMode: 'native',
+                agentPermission: 'build',
+                agentPermissionRevision: 2,
+            },
+        } as ChatThread;
+        const live = {
+            sessionId: 'session',
+            sessionResponse: {
+                sessionId: 'session',
+                modes: {
+                    currentModeId: 'build',
+                    availableModes: ['build', 'guarded', 'plan', 'yolo'].map(id => ({ id })),
+                },
+            },
+        };
+        const view = agentSettingsView(thread, live, ['model']);
+        expect(view.options).toEqual(['build', 'guarded', 'plan', 'yolo']);
+        expect(view.settingsRevision).toBe(agentSettingsView(thread).settingsRevision);
+        expect(matchesAgentSettings(thread, { expectedSettingsRevision: view.settingsRevision })).toBe(true);
+    });
+
     it('returns a public binding and rejects stale client revisions and session identities', () => {
         const { row, update } = fixture();
         const agentBinding = { providerId: 'z', sessionId: 'session' };

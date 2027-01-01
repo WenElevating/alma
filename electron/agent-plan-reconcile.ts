@@ -10,11 +10,14 @@ import type { ChatThread, Provider } from './database-schema';
 export function agentSettingsView(thread: ChatThread, live?: AcpLanguageModelLike, enabled?: readonly string[]) {
     const meta = (thread.metadata ?? {}) as Record<string, unknown>;
     const binding = meta.agentBinding as AgentBinding | undefined;
-    const selector =
-        binding && live?.sessionId === binding.sessionId && live.sessionResponse?.sessionId === binding.sessionId
-            ? findModelConfigOption(live.sessionResponse)
-            : undefined;
+    const liveBound =
+        !!binding && live?.sessionId === binding.sessionId && live.sessionResponse?.sessionId === binding.sessionId;
+    const selector = liveBound ? findModelConfigOption(live!.sessionResponse) : undefined;
     const offered = new Set(selector ? optionValues(selector) : []);
+    const storedOptions = Array.isArray(meta.agentOptions) ? meta.agentOptions : [];
+    // 旧线程或桌面端创建的空白会话可能尚未落盘权限目录；从绑定中的实时
+    // ACP 会话补齐选项，让手机能展示并可进入计划模式。未知时仍返回 []。
+    const options = storedOptions.length ? storedOptions : liveBound ? permissionState(live!).options : [];
     const view = {
         id: thread.id,
         model: thread.model,
@@ -24,12 +27,18 @@ export function agentSettingsView(thread: ChatThread, live?: AcpLanguageModelLik
         agentPermissionRevision: meta.agentPermissionRevision ?? 0,
         agentPermissionBeforePlan: meta.agentPermissionBeforePlan ?? null,
         agentBinding: binding ? { providerId: binding.providerId, sessionId: binding.sessionId } : null,
-        options: meta.agentOptions ?? [],
+        options,
         efforts: meta.agentEfforts ?? [],
     };
     // An opaque equality token over persisted public state, also valid after a restart
-    // or writes by older clients. Never use agentSettingsVersion (contains credentials).
-    const settingsRevision = createHash('sha256').update(JSON.stringify([thread.workspaceId, view])).digest().readUIntBE(0, 6);
+    // or writes by older clients. Live fallback options are display-only and must not
+    // change the revision compared by conditional writes (matchesAgentSettings has no live).
+    // Never use agentSettingsVersion (contains credentials).
+    const revisionView = options === storedOptions ? view : { ...view, options: storedOptions };
+    const settingsRevision = createHash('sha256')
+        .update(JSON.stringify([thread.workspaceId, revisionView]))
+        .digest()
+        .readUIntBE(0, 6);
     return {
         ...view,
         settingsRevision,
