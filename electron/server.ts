@@ -393,6 +393,9 @@ import {
     type AgentBinding,
 } from './agent-context';
 import { AgentPermissionReconciler, agentSettingsVersion, agentSettingsView, matchesAgentSettings } from './agent-plan-reconcile';
+import { compactCapability, runLiveCompact } from './agent-native-compact';
+import { CompactOperations, nativeIndicatorId, parseCompactRequest } from './compact-operations';
+import type { CompactReceipt } from '../shared/compact-operation';
 import { DshDefaults, selectDshDefault } from './dsh-defaults';
 import { AgentStages, prepareAgent, validAgentEffort } from './agent-preparation';
 import { askGoalJudge, resolveGoalEvaluator, type GoalEvaluator } from './goal-evaluator';
@@ -1547,6 +1550,8 @@ function providerStatusCode(error: unknown): number | undefined {
 
 /** AGENT_NOT_CONFIGURED by its cause: an agent thread's turn that cannot start. */
 const AGENT_NOT_CONFIGURED_TEXT = {
+    'settings-changed': 'Agent settings have changed. Review them before sending again.',
+    compacting: 'Agent context compaction is pending. Check its status before sending.',
     configuring: 'The agent is being configured. Try again in a moment.',
     'model-mismatch': 'This conversation runs on its own agent; the selected model cannot stand in for it.',
     'not-in-catalog': 'The agent this conversation is bound to is not available. Reconnect it in Settings.',
@@ -4440,7 +4445,12 @@ export class APIServer {
     }
 
     private async acquireThreadCompaction(threadId: string): Promise<{ release: () => void; waited: boolean }> {
-        const waited = await this.waitForThreadCompaction(threadId);
+        // Reserve without yielding when idle. Multiple waiters must re-check on wakeup.
+        let waited = false;
+        while (this.compactionInFlight.has(threadId)) {
+            waited = true;
+            await this.waitForThreadCompaction(threadId);
+        }
         let done!: () => void;
         const gate = new Promise<void>(resolve => {
             done = resolve;
@@ -6335,6 +6345,8 @@ export class APIServer {
         this.app.get('/api/threads/:id/agent-settings', this.agentSettings.bind(this));
         this.app.put('/api/threads/:id/agent-settings', this.agentSettings.bind(this));
         this.app.post('/api/threads/:id/agent-settings/reconcile', this.agentSettings.bind(this));
+        this.app.post('/api/threads/:id/operations', this.compactOperation.bind(this));
+        this.app.get('/api/threads/:id/operations/:operationId', this.compactOperation.bind(this));
         this.app.post('/api/threads', this.createThread.bind(this));
         this.app.post('/api/tool-group-summary', this.handleToolGroupSummary.bind(this));
         this.app.post('/api/tool-group-summary/batch', this.handleToolGroupSummaryBatch.bind(this));
@@ -16765,6 +16777,45 @@ Write it in the same language as the user's message (or the agent's reply if the
     }
 
     private readonly configuringAgents = new Set<string>();
+    private readonly preparingAgentTurns = new Map<string, number>();
+    private compactJournal?: CompactOperations;
+
+    /** The Go proxy authenticates the phone proof and strips untrusted bridge headers. */
+    private controlOwner(req: express.Request) {
+        const pairing = req.get('x-alma-pairing');
+        return pairing && /^[a-f0-9]{32}$/.test(pairing) && isGoBridgeRequest(req.headers) ? pairing : undefined;
+    }
+
+    private operations() {
+        const db = databaseService.getSqlite();
+        if (!db || !GO_BRIDGE_SECRET) return;
+        return this.compactJournal ??= new CompactOperations(db);
+    }
+
+    private compactPending(id: string) {
+        return this.compactionInFlight.has(id) || this.compactingThreads.has(id) || !!this.operations()?.blocked(id);
+    }
+
+    private visibleAgentThread(row: import('./database-sqlite').ChatThread) {
+        return !row.metadata?.teamChannel && !isBotLaneThread(row) && !isAgentSideChat(row) && !isListHidden(row) && !this.getChannelThreadIds().has(row.id);
+    }
+
+    private agentCompactCapability(row: import('./database-sqlite').ChatThread) {
+        const binding = (row.metadata as Record<string, unknown> | undefined)?.agentBinding as AgentBinding | undefined;
+        if (agentMode(row.metadata) === 'alma') return compactCapability('alma', binding);
+        const provider = binding && databaseService.getProviderByIdFromDatabaseOnly(binding.providerId);
+        if (!binding || !provider?.enabled || provider.type !== 'acp' || provider.acpCommand !== binding.command ||
+            !row.model?.startsWith(binding.providerId + ':') || !row.workspaceId ||
+            databaseService.getWorkspaceById(row.workspaceId)?.path !== binding.cwd) return compactCapability('native');
+        const owner = acpSessionManager.getSession(row.id, binding.providerId);
+        if (owner && (owner.config.cwd !== binding.cwd || (owner.config.agent?.command ?? owner.config.command) !== binding.command ||
+            (owner.provider.languageModel() as unknown as AcpLanguageModelLike).sessionId !== binding.sessionId)) return compactCapability('native');
+        return compactCapability('native', binding, owner);
+    }
+
+    private manualCompactBusy(id: string) {
+        return this.configuringAgents.has(id) || this.preparingAgentTurns.has(id) || this.activeGenerations.has(id);
+    }
     private readonly agentPermissions = new AgentPermissionReconciler({
         db: databaseService,
         sessions: acpSessionManager,
@@ -16773,7 +16824,7 @@ Write it in the same language as the user's message (or the agent's reply if the
     });
 
     private agentSessionBusy(id: string) {
-        return this.activeGenerations.has(id) || this.compactionInFlight.has(id) || this.compactingThreads.has(id);
+        return this.activeGenerations.has(id) || this.preparingAgentTurns.has(id) || this.compactPending(id);
     }
 
     /** Bind the selected thread to its actual live Agent. No arbitrary commands or paths are accepted. */
@@ -16797,7 +16848,14 @@ Write it in the same language as the user's message (or the agent's reply if the
         if (!provider || provider.type !== 'acp' || !provider.enabled) return res.status(409).json({ error: 'AGENT_UNAVAILABLE' });
         const settingsView = (row: import('./database-sqlite').ChatThread) => {
             const live = acpSessionManager.getSession(id, provider.id)?.provider.languageModel() as AcpLanguageModelLike | undefined;
-            return agentSettingsView(row, live, provider.models);
+            return {
+                ...agentSettingsView(row, live, provider.models),
+                controlCapabilities: {
+                    compact: this.agentCompactCapability(row),
+                    compactOperations: mode === 'native' && process.env.ALMA_DISABLE_COMPACT_OPERATIONS !== '1' &&
+                        !!this.controlOwner(req) && this.visibleAgentThread(row) && !!this.operations(),
+                },
+            };
         };
         if (req.method === 'GET') return res.json(settingsView(thread));
         if (!candidate) return res.status(409).json({ error: 'AGENT_UNAVAILABLE' });
@@ -16809,6 +16867,8 @@ Write it in the same language as the user's message (or the agent's reply if the
         if (permission !== undefined && typeof permission !== 'string') return res.status(400).json({ error: 'INVALID_PERMISSION' });
         const changingAgent = !!saved && candidate.providerId !== saved.providerId;
         const resetting = requestedMode !== mode || changingAgent;
+        if (!resetting && model === thread.model && selection.reasoningEffort === null && meta.agentEffort != null)
+            return res.status(400).json({ error: 'INVALID_EFFORT' });
         const hasMessages = () => (databaseService.getThreadWithMessages(id, { tail: 1 })?.messagesTotal ?? 1) > 0;
         if (resetting && hasMessages()) return res.status(409).json({ error: 'NEW_THREAD_REQUIRED' });
         if (req.method === 'POST') {
@@ -16832,7 +16892,9 @@ Write it in the same language as the user's message (or the agent's reply if the
                 (meta.agentPermission ?? null) !== (permission ?? null))
         )
             return res.status(409).json({ error: 'AGENT_SETTINGS_CONFLICT' });
-        const stages = new AgentStages();
+        const stages = new AgentStages(completedStage => {
+            this.broadcastThreadSync('agent_settings_progress', { threadId: id, completedStage, traceId });
+        });
         const version = agentSettingsVersion(thread, provider);
         const conflict = new Error('Stale configuration');
         let owned: ReturnType<typeof acpSessionManager.getSession>;
@@ -16944,7 +17006,7 @@ Write it in the same language as the user's message (or the agent's reply if the
             stages.mark('failure');
             console.warn('[AgentSettings]', JSON.stringify({ traceId, ms: Date.now() - started, result: 'unconfirmed', stages: stages.ms }));
             if ((error as { code?: unknown } | null)?.code === 'MODEL_UNAVAILABLE') return res.status(409).json({ error: 'MODEL_UNAVAILABLE' });
-            return res.status(409).json({ error: error === conflict ? 'AGENT_SETTINGS_CONFLICT' : 'CONFIG_NOT_CONFIRMED' });
+            return res.status(409).json({ error: error === conflict && !initializing ? 'AGENT_SETTINGS_CONFLICT' : 'CONFIG_NOT_CONFIRMED' });
         } finally {
             this.configuringAgents.delete(id);
         }
@@ -17160,6 +17222,9 @@ Write it in the same language as the user's message (or the agent's reply if the
             )
                 return res.status(400).json({ error: 'USE_AGENT_SETTINGS' });
             const before = databaseService.getThreadById(id);
+            if (before && agentMode(before.metadata) && ['model', 'reasoningEffort', 'workspaceId'].some(key => Object.hasOwn(updates, key)) &&
+                (before.isGenerating || this.configuringAgents.has(id) || this.agentSessionBusy(id)))
+                return res.status(409).json({ error: 'BUSY' });
             const prevStatus = normalizedGtdStatus((before?.metadata ?? {}) as Record<string, unknown>);
             // A title set here is the person's (rename, `alma thread rename`):
             // auto titles write the row directly. The sidebar's filter of chats
@@ -18053,10 +18118,105 @@ Write it in the same language as the user's message (or the agent's reply if the
         );
     }
 
-    /**
-     * Manually compact the context for a thread
-     * POST /api/threads/:id/compact
-     */
+    /** Authenticate and durably admit a native compact before any user-visible or external side effect. */
+    private compactOperation(req: express.Request, res: express.Response) {
+        const { id, operationId } = req.params;
+        const owner = this.controlOwner(req);
+        const thread = databaseService.getThreadById(id);
+        res.set('Cache-Control', 'no-store');
+        if (!owner || !thread || !this.visibleAgentThread(thread)) return res.status(404).json({ error: 'NOT_FOUND' });
+        const journal = this.operations();
+        if (!journal) return res.status(503).json({ error: 'NATIVE_UNAVAILABLE' });
+        if (req.method === 'GET') {
+            const receipt = journal.read(id, owner, operationId);
+            return receipt ? res.json(receipt) : res.status(404).json({ error: 'NOT_FOUND' });
+        }
+        const input = parseCompactRequest(req.body);
+        if (!input) return res.status(400).json({ error: 'INVALID_OPERATION' });
+        const key = [id, owner, input.operationId] as const;
+        const receipt = databaseService.writeTransaction(() => journal.accept(id, owner, input, () => {
+            const row = databaseService.getThreadById(id);
+            if (!row || agentMode(row.metadata) !== 'native' || agentSettingsView(row).settingsRevision !== input.expectedSettingsRevision)
+                return 'AGENT_SETTINGS_CONFLICT';
+            if (row.isGenerating || this.manualCompactBusy(id) || this.compactionInFlight.has(id) || this.compactingThreads.has(id)) return 'BUSY';
+            if (process.env.ALMA_DISABLE_COMPACT_OPERATIONS === '1' || !this.agentCompactCapability(row).available) return 'NATIVE_UNAVAILABLE';
+        }));
+        if (typeof receipt === 'string') return res.status(409).json({ error: receipt });
+        res.status(receipt.state === 'accepted' || receipt.state === 'running' ? 202 : 200).json(receipt);
+        if (receipt.state !== 'accepted') return;
+        const publish = (current: CompactReceipt) => {
+            const { kind, state, seq } = current;
+            this.broadcastThreadSync('thread_operation_updated', { threadId: id, kind, state, seq });
+        };
+        const execute = async () => {
+            const running = journal.start(...key);
+            if (!running) return;
+            const { release } = await this.acquireThreadCompaction(id);
+            let body: Record<string, unknown> = { success: false, code: 'outcome_unknown' };
+            try {
+                publish(running);
+                const latest = databaseService.getThreadById(id);
+                if (!latest || latest.isGenerating || this.manualCompactBusy(id) ||
+                    agentSettingsView(latest).settingsRevision !== input.expectedSettingsRevision) {
+                    body = { success: false, code: 'not_dispatched' };
+                } else {
+                    body = await this.compactManagedNative(latest, nativeIndicatorId(...key));
+                }
+            } finally {
+                release();
+                const terminal = journal.finish(...key, body);
+                if (terminal) publish(terminal);
+            }
+        };
+        setImmediate(() => void execute().catch(() => console.warn('[ManualCompact] operation requires reconciliation')));
+    }
+
+    /** Native agents receive only the user's next input. A local summary cannot compact them. */
+    private async compactManagedNative(thread: import('./database-sqlite').ChatThread, indicatorId?: string): Promise<Record<string, unknown>> {
+        const threadId = thread.id;
+        const binding = (thread.metadata as Record<string, unknown>).agentBinding as AgentBinding | undefined;
+        const capability = this.agentCompactCapability(thread);
+        const refused = (code: string) => ({ success: false, code, savedTokens: 0, compactedCount: 0 });
+        if (!binding?.sessionId) return refused('nothing_to_compact');
+        if (!capability.available) return refused('native_unavailable');
+        const owner = acpSessionManager.getSession(threadId, binding.providerId);
+        if (owner?.activePrompts) return refused('busy');
+        try {
+            if (capability.strategy === 'zcode') {
+                const conversation = parseModelString(thread.model || '');
+                const window = conversation ? effectiveContextWindow(
+                    contextLimitKey(conversation.providerId, conversation.modelId),
+                    (await resolveModelCapabilities(conversation.providerId, conversation.modelId, { forApiResponse: false, threadId })).contextWindow
+                ) : 0;
+                const current = databaseService.getThreadById(threadId);
+                if (!current || agentSettingsView(current).settingsRevision !== agentSettingsView(thread).settingsRevision ||
+                    !this.agentCompactCapability(current).available) return refused('not_dispatched');
+                return (await this.tryZcodeNativeCompact(threadId, window, 0, true, indicatorId)).body;
+            }
+            if (!owner) return refused('native_unavailable');
+            this.broadcastThreadSync('context_compaction_started', { threadId, messageCount: 0, byAgent: true });
+            const outcome = await runLiveCompact(binding, owner);
+            if (outcome.code !== 'compacted') return refused(outcome.code);
+            if (acpSessionManager.getSession(threadId, binding.providerId) !== owner) return refused('outcome_unknown');
+            const count = outcome.compactedCount ?? 0;
+            const indicator = await this.persistCompactionWrites(threadId, [], {
+                id: indicatorId ?? `compaction-${Date.now()}`,
+                role: 'assistant',
+                parts: [{ type: 'text', text: `Context compacted by ${capability.strategy === 'dsh' ? 'DeepSeek Harness' : 'Codex'}` }],
+            }, { isCompactionIndicator: true, compactionNative: true, compactedMessageCount: count });
+            this.broadcastThreadSync('message_added', this.enrichMessageForBroadcast(indicator));
+            this.broadcastThreadSync('context_compacted', { threadId, compactedMessageCount: count, success: true, byAgent: true });
+            this.compactionThrashState.delete(threadId);
+            return { success: true, native: true, compactedCount: count };
+        } catch {
+            return refused('outcome_unknown');
+        } finally {
+            if (this.compactingThreads.has(threadId)) {
+                this.broadcastThreadSync('context_compacted', { threadId, compactedMessageCount: 0, success: false, byAgent: true });
+            }
+        }
+    }
+
     /**
      * ZCode 手动压缩优先调用 ZCode 原生 `session/compact`（直接作用于底层 ZCode 会话，不更换 sessionId）。
      * 原生压缩不可用时返回 { handled: false }，由调用方回退到 Alma 的摘要压缩器；
@@ -18065,8 +18225,9 @@ Write it in the same language as the user's message (or the agent's reply if the
     private async tryZcodeNativeCompact(
         threadId: string,
         contextWindow: number,
-        dbMessages: { id: string; message: UIMessage; metadata?: Record<string, unknown> }[],
-        nativeOnly = false
+        messageCount: number,
+        nativeOnly = false,
+        indicatorId?: string
     ): Promise<{ handled: boolean; status: number; body: Record<string, unknown> }> {
         const thread = databaseService.getThreadById(threadId);
         const modelParsed = parseModelString(thread?.model || '');
@@ -18090,7 +18251,7 @@ Write it in the same language as the user's message (or the agent's reply if the
         const providerEnv = databaseService.getProviderByIdFromDatabaseOnly('zcode-acp')?.acpEnv as Record<string, string> | undefined;
         const zcodeSessionId = binding?.sessionId || '';
 
-        this.broadcastThreadSync('context_compaction_started', { threadId, messageCount: dbMessages.length });
+        this.broadcastThreadSync('context_compaction_started', { threadId, messageCount });
         const outcome = await runZcodeNativeCompact(
             { threadId, ...(zcodeSessionId ? { zcodeSessionId } : {}), cwd },
             {
@@ -18100,9 +18261,9 @@ Write it in the same language as the user's message (or the agent's reply if the
                               // Omit sessionId when unknown so Go LiveExtMethod fills in its live ACP sessionId.
                               const wireParams = { ...params };
                               if (!zcodeSessionId) delete wireParams.sessionId;
-                              return (await goPost({ op: 'ext', threadId: tid, method, params: wireParams })) as
-                                  | { found?: boolean; result?: Record<string, unknown> }
-                                  | undefined;
+                              const reply = await goPost({ op: 'ext', threadId: tid, method, params: wireParams });
+                              // Only an explicit found:false permits trying another bridge.
+                              return (reply ?? {}) as Record<string, unknown>;
                           },
                       }
                     : {}),
@@ -18110,8 +18271,9 @@ Write it in the same language as the user's message (or the agent's reply if the
                     const wireParams = { ...params };
                     if (zcodeSessionId) wireParams.sessionId = zcodeSessionId;
                     else delete wireParams.sessionId;
+                    const hadOwner = acpSessionManager.getSession(threadId, 'zcode-acp');
                     const r = (await acpSessionManager.liveNodeExtMethod(sessionKey, method, wireParams)) as Record<string, unknown> | undefined;
-                    return r && typeof r === 'object' ? r : undefined;
+                    return r && typeof r === 'object' ? r : hadOwner ? {} : undefined;
                 },
                 resolveZcodeEntry: () => resolveZcodeCliEntry({ ...process.env, ...providerEnv }),
                 ...(providerEnv ? { env: providerEnv } : {}),
@@ -18147,7 +18309,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                 success: false,
             });
             if (outcome.state === 'skipped') {
-                this.broadcastThreadSync('context_usage_update', {
+                if (outcome.postTokens !== undefined) this.broadcastThreadSync('context_usage_update', {
                     threadId,
                     usagePercent: contextWindow > 0 ? Math.round((after / contextWindow) * 1000) / 10 : 0,
                     totalTokens: after,
@@ -18174,21 +18336,23 @@ Write it in the same language as the user's message (or the agent's reply if the
                     success: false,
                     compactedCount: 0,
                     savedTokens: 0,
-                    code: outcome.code || 'native_compact_failed',
+                    code: outcome.code === 'failed' ? 'native_compact_failed' : 'outcome_unknown',
                     error: outcome.message || 'ZCode native compaction failed',
                 },
             };
         }
 
-        const beforeTokens = outcome.preTokens ?? contextWindow;
-        const afterTokens = outcome.postTokens ?? beforeTokens;
+        const beforeTokens = outcome.preTokens;
+        const afterTokens = outcome.postTokens;
+        const measurements = beforeTokens !== undefined && afterTokens !== undefined
+            ? { originalTokens: beforeTokens, compactedTokens: afterTokens, savedTokens: Math.max(0, beforeTokens - afterTokens) } : undefined;
 
         // Non-LLM indicator: no compactionSummary => summaryMessageOf() returns null, never enters any prompt.
         // compactionNative:true => excluded from getLatestCompactionIndicatorId so the live ZCode session is reused.
         const indicator: UIMessage = {
-            id: `compaction-${Date.now()}`,
+            id: indicatorId ?? `compaction-${Date.now()}`,
             role: 'assistant',
-            parts: [{ type: 'text', text: `Context compacted by ZCode (${beforeTokens} → ${afterTokens} tokens)` }],
+            parts: [{ type: 'text', text: measurements ? `Context compacted by ZCode (${beforeTokens} → ${afterTokens} tokens)` : 'Context compacted by ZCode' }],
         };
         const indicatorDbMsg = await this.persistCompactionWrites(threadId, [], indicator, {
             isCompactionIndicator: true,
@@ -18206,7 +18370,7 @@ Write it in the same language as the user's message (or the agent's reply if the
             compactedMessageCount: 0,
             success: true,
         });
-        this.broadcastThreadSync('context_usage_update', {
+        if (afterTokens !== undefined) this.broadcastThreadSync('context_usage_update', {
             threadId,
             usagePercent: contextWindow > 0 ? Math.round((afterTokens / contextWindow) * 1000) / 10 : 0,
             totalTokens: afterTokens,
@@ -18221,9 +18385,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                 success: true,
                 compactedCount: 0,
                 native: true,
-                savedTokens: Math.max(0, beforeTokens - afterTokens),
-                originalTokens: beforeTokens,
-                compactedTokens: afterTokens,
+                ...measurements,
             },
         };
     }
@@ -18231,9 +18393,7 @@ Write it in the same language as the user's message (or the agent's reply if the
     private async compactThread(req: express.Request, res: express.Response) {
         const { id: threadId } = req.params;
 
-        if (this.compactionInFlight.has(threadId)) {
-            console.log(`[ManualCompact] thread ${threadId}: compaction already in flight; waiting`);
-            await this.waitForThreadCompaction(threadId);
+        if (this.compactPending(threadId)) {
             return res.json({
                 success: false,
                 compactedCount: 0,
@@ -18242,6 +18402,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                 error: 'Compaction already in progress for this thread',
             });
         }
+        if (this.manualCompactBusy(threadId)) return res.json({ success: false, code: 'busy', compactedCount: 0, savedTokens: 0 });
         const { release: releaseCompaction } = await this.acquireThreadCompaction(threadId);
         try {
             // Get thread and messages
@@ -18250,25 +18411,13 @@ Write it in the same language as the user's message (or the agent's reply if the
                 return res.status(404).json({ error: 'Thread not found' });
             }
 
-            const dbMessages = databaseService.getActivePathMessages(threadId);
-
-            // A ZCode thread whose agent keeps its own history (native mode) compacts
-            // in ZCode or not at all: a summary Alma writes never reaches that agent,
-            // and its indicator would have the live session replaced at the next turn.
-            // Decided first, so a busy agent or a short thread answers at once rather
-            // than after a summariser was built (zcode-native-compact.ts).
-            if (isZcodeAcpThread(thread) && agentMode(thread.metadata) === 'native') {
-                const requested = typeof req.body?.model === 'string' ? parseModelString(req.body.model) : null;
-                const conversation = requested ?? parseModelString(thread.model || '');
-                const contextWindow = conversation
-                    ? effectiveContextWindow(
-                          contextLimitKey(conversation.providerId, conversation.modelId),
-                          (await resolveModelCapabilities(conversation.providerId, conversation.modelId, { forApiResponse: false, threadId: thread.id })).contextWindow
-                      )
-                    : 0;
-                const native = await this.tryZcodeNativeCompact(threadId, contextWindow, dbMessages, true);
-                return res.status(native.status).json(native.body);
+            if (agentMode(thread.metadata)) {
+                if (thread.isGenerating || this.manualCompactBusy(threadId)) return res.json({ success: false, code: 'busy', compactedCount: 0, savedTokens: 0 });
+                if (!matchesAgentSettings(thread, req.body ?? {}) || (req.body?.model && req.body.model !== thread.model))
+                    return res.status(409).json({ error: 'AGENT_SETTINGS_CONFLICT' });
+                if (agentMode(thread.metadata) === 'native') return res.json(await this.compactManagedNative(thread));
             }
+            const dbMessages = databaseService.getActivePathMessages(threadId);
 
             // Build the effective message list — the same view the LLM sees in
             // generateChatResponse (ONE shared rulebook: compaction-view.ts).
@@ -18333,7 +18482,7 @@ Write it in the same language as the user's message (or the agent's reply if the
             // and falls back to the summariser when no bridge holds it. Before the
             // summary model is built: acpSummaryModel would start an agent for nothing.
             if (isZcodeAcpThread(thread)) {
-                const native = await this.tryZcodeNativeCompact(threadId, contextWindow, dbMessages, false);
+                const native = await this.tryZcodeNativeCompact(threadId, contextWindow, dbMessages.length);
                 if (native.handled) {
                     return res.status(native.status).json(native.body);
                 }
@@ -23231,6 +23380,16 @@ Write it in the same language as the user's message (or the agent's reply if the
                     const activeCtrl = this.genController('fold', threadId);
                     const isBgResumeActive = !!activeCtrl && this.bgResumeControllers.has(activeCtrl);
                     const mayFold = payload.type === 'steer_generation' || !isBgResumeActive;
+                    if (mayFold && activeCtrl && Object.hasOwn(payload.data, 'expectedSettingsRevision')) {
+                        const current = databaseService.getThreadById(threadId);
+                        if (!current || !agentMode(current.metadata) || !matchesAgentSettings(current, payload.data)) {
+                            claimOutcome = 'busy';
+                            if (takenSend) this.forgetFailedSend(takenSend.threadId, takenSend.optimisticId);
+                            // Refusing a steer must never reset the generation already in progress.
+                            reply(JSON.stringify({ type: 'error', data: { threadId, error: 'AGENT_SETTINGS_CONFLICT' } }));
+                            return;
+                        }
+                    }
                     if (mayFold) {
                         const steered = this.steerActiveGeneration(threadId, userMessage!, userMessageMetadata);
                         if (steered) {
@@ -23288,6 +23447,7 @@ Write it in the same language as the user's message (or the agent's reply if the
                     }
                 }
                 const turnOpts: GenerateChatResponseOptions = {
+                    expectedSettingsRevision: payload.data.expectedSettingsRevision,
                     retryOfMessageId,
                     replaceMessageId,
                     regenerate: regenerate === true,
@@ -35053,6 +35213,11 @@ ${memoryList}`;
         const execute = () => runInLlmSession(threadId, () => this.generateChatResponseInSession(threadId, model, userMessage, opts, adopted));
         const thread = databaseService.getThreadById(threadId);
         const mode = agentMode(thread?.metadata);
+        const revision = opts?.expectedSettingsRevision;
+        if (revision !== undefined && (!mode || !thread || !matchesAgentSettings(thread, { expectedSettingsRevision: revision }))) {
+            this.refuseAgentTurn(threadId, new AgentLifecycleError('AGENT_NOT_CONFIGURED', AGENT_NOT_CONFIGURED_TEXT['settings-changed']));
+            return;
+        }
         if (mode) {
             // An agent thread runs on the agent it is bound to, never on a stand-in a
             // recovery or a goal picked: refused by code, and the thread settles.
@@ -35061,12 +35226,25 @@ ${memoryList}`;
                 this.refuseAgentTurn(threadId, new AgentLifecycleError('AGENT_NOT_CONFIGURED', AGENT_NOT_CONFIGURED_TEXT[refusal]));
                 return;
             }
-            if (mode === 'native') {
-                // A send brings its input; a retry (regenerate, retry of a row) brings
-                // none, and answers the thread's own user message again.
-                const nativeInput = userMessage ? await this.resolveNativeTurnInput(userMessage) : await this.resolveNativeRetryInput(threadId, opts);
-                if (!nativeInput) throw new Error('Original user input required');
-                return runNativeTurn(threadId, nativeInput, execute);
+            // prepareTurn can yield for attachments and Go lookups before it writes
+            // the user row and registers the controller. Protect that interval too.
+            this.preparingAgentTurns.set(threadId, (this.preparingAgentTurns.get(threadId) ?? 0) + 1);
+            try {
+                if (mode === 'native') {
+                    const nativeInput = userMessage ? await this.resolveNativeTurnInput(userMessage) : await this.resolveNativeRetryInput(threadId, opts);
+                    if (!nativeInput) throw new Error('Original user input required');
+                    const current = databaseService.getThreadById(threadId);
+                    if (!current || !thread || agentSettingsView(current).settingsRevision !== agentSettingsView(thread).settingsRevision) {
+                        this.refuseAgentTurn(threadId, new AgentLifecycleError('AGENT_NOT_CONFIGURED', AGENT_NOT_CONFIGURED_TEXT['settings-changed']));
+                        return;
+                    }
+                    return await runNativeTurn(threadId, nativeInput, execute);
+                }
+                return await execute();
+            } finally {
+                const remaining = (this.preparingAgentTurns.get(threadId) ?? 1) - 1;
+                if (remaining) this.preparingAgentTurns.set(threadId, remaining);
+                else this.preparingAgentTurns.delete(threadId);
             }
         }
         return execute();
@@ -35079,6 +35257,7 @@ ${memoryList}`;
         model: string
     ): keyof typeof AGENT_NOT_CONFIGURED_TEXT | undefined {
         if (this.configuringAgents.has(threadId)) return 'configuring';
+        if (this.compactPending(threadId)) return 'compacting';
         if (!model || model !== thread?.model) return 'model-mismatch';
         if (!this.agentCatalog().some(a => a.providerId + ':' + a.model === model)) return 'not-in-catalog';
         return undefined;

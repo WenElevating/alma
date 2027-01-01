@@ -1027,6 +1027,12 @@ func (s *Service) update(w http.ResponseWriter, r *http.Request, body []byte, ov
 		}
 		prevStatus := "inbox"
 		if existing != nil {
+			// Node owns the managed thread's in-flight configuration, generation and compaction guards.
+			if updates.Has("model") || updates.Has("reasoningEffort") || updates.Has("workspaceId") {
+				if meta, ok := jsonx.AsObject(existing.Val("metadata")); ok && (meta.Val("agentContextMode") == "native" || meta.Val("agentContextMode") == "alma") {
+					return httpx.ErrDefer
+				}
+			}
 			prevStatus = metaGtdStatus(existing.Val("metadata"))
 		}
 		clearManualCascadeProvenance(existing, prevStatus, updates)

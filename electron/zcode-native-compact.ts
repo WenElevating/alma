@@ -61,6 +61,7 @@ export async function runZcodeCompactViaTempBridge(options: BridgeHostOptions): 
     const timeoutMs = options.timeoutMs ?? ZCODE_NATIVE_COMPACT_TIMEOUT_MS;
     return new Promise(resolve => {
         let settled = false;
+        let dispatched = false;
         let child: ReturnType<typeof import('node:child_process').spawn>;
         try {
             child = spawn(process.execPath, [script], {
@@ -124,7 +125,7 @@ export async function runZcodeCompactViaTempBridge(options: BridgeHostOptions): 
             resolve(outcome);
         };
         const timer = setTimeout(() => {
-            finish({ attempted: true, ok: false, state: 'failed', code: 'timeout', message: 'session/compact timed out' });
+            finish({ attempted: dispatched, ok: false, state: 'failed', code: 'timeout', message: dispatched ? 'session/compact timed out' : 'Bridge startup timed out' });
         }, timeoutMs);
         timer.unref?.();
 
@@ -151,7 +152,7 @@ export async function runZcodeCompactViaTempBridge(options: BridgeHostOptions): 
         });
         child.on('error', error => finish({ attempted: false, ok: false, code: 'spawn_error', message: error.message }));
         child.on('exit', code => {
-            if (!settled) finish({ attempted: false, ok: false, code: 'bridge_exit', message: `bridge exited (${code})` });
+            if (!settled) finish({ attempted: dispatched, ok: false, code: dispatched ? 'outcome_unknown' : 'bridge_exit', message: `bridge exited (${code})` });
         });
 
         const call = (method: string, params: Record<string, unknown>) =>
@@ -165,9 +166,10 @@ export async function runZcodeCompactViaTempBridge(options: BridgeHostOptions): 
             try {
                 await call('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } } });
                 await call('session/load', { sessionId: options.sessionId, cwd: options.cwd, mcpServers: [] });
+                dispatched = true;
                 const raw = (await call('_alma/zcode/compact', { sessionId: options.sessionId })) as Record<string, unknown>;
-                if (!raw || typeof raw !== 'object') {
-                    finish({ attempted: true, ok: false, code: 'bad_response', message: 'Invalid compact response' });
+                if (!raw || typeof raw.ok !== 'boolean' || (raw.ok && raw.state !== 'compacted' && raw.state !== 'skipped')) {
+                    finish({ attempted: true, ok: false, code: 'outcome_unknown', message: 'Invalid compact response' });
                     return;
                 }
                 finish({
@@ -182,7 +184,7 @@ export async function runZcodeCompactViaTempBridge(options: BridgeHostOptions): 
                     ...(typeof raw.summary === 'string' ? { summary: raw.summary } : {}),
                 });
             } catch (error) {
-                finish({ attempted: true, ok: false, state: 'failed', message: error instanceof Error ? error.message : String(error) });
+                finish({ attempted: dispatched, ok: false, state: 'failed', code: dispatched ? 'outcome_unknown' : 'load_failed', message: error instanceof Error ? error.message : String(error) });
             }
         })();
     });
@@ -199,7 +201,15 @@ export interface LiveExtCallers {
 /** 桥不支持扩展方法（旧桥抛 -32601 / method not found）时返回 true；这类失败说明压缩根本没开始，可安全回退。 */
 function isMethodUnsupported(err: unknown): boolean {
     const msg = err instanceof Error ? err.message : String(err ?? '');
-    return /method not found|-32601|unsupported/iu.test(msg);
+    return /method not found|-32601/iu.test(msg);
+}
+
+/** Older bridges surface a waiter timeout as an ordinary failed RPC, even after acceptance. */
+function classifyCompactOutcome(outcome: ZcodeNativeCompactOutcome): ZcodeNativeCompactOutcome {
+    if (outcome.attempted && !outcome.ok && outcome.code === 'failed' && /\b(?:timed out|timeout|deadline exceeded)\b/iu.test(outcome.message ?? '')) {
+        return { ...outcome, code: 'outcome_unknown' };
+    }
+    return outcome;
 }
 
 /** A promise that gives up after ms: the work goes on unseen where it runs; the caller stops waiting. */
@@ -239,6 +249,7 @@ export async function runZcodeNativeCompact(
         if (!value || typeof value !== 'object') return undefined;
         const v = value as Record<string, unknown>;
         if (v.ok === true) {
+            if (v.state !== undefined && v.state !== 'compacted' && v.state !== 'skipped') return undefined;
             return {
                 attempted: true,
                 ok: true,
@@ -281,7 +292,7 @@ export async function runZcodeNativeCompact(
             // Bounded like the temporary bridge: a bridge that never answers is a failure, not a wait.
             const raw = await givesUpAfter(timeoutMs, fn(), () => ({ ok: false, code: 'timeout', error: 'session/compact timed out' }));
             // Go ServeNode 返回 {found: false} 表示 Go 侧没有持有该会话：可以安全尝试下一级。
-            if (raw && raw.found === false) return { fallThrough: true };
+            if (raw === undefined || raw.found === false) return { fallThrough: true };
             // Go ServeNode 返回 {found: true, result: ...}：拆出内部 result。
             const payload = raw && raw.found === true && raw.result !== undefined ? raw.result : raw;
             // 结构化 ok/failed 字段直接识别；Go LiveExtMethod 把 ACP RPC 异常包装成 {error: "..."}。
@@ -296,12 +307,12 @@ export async function runZcodeNativeCompact(
                 throw new Error(String((payload as Record<string, unknown>).error));
             }
             const mapped = unwrap(payload);
-            if (mapped && mapped.attempted) return { outcome: mapped, fallThrough: false };
+            if (mapped && mapped.attempted) return { outcome: classifyCompactOutcome(mapped), fallThrough: false };
             if (mapped) {
                 // 常驻桥已受理但执行失败：不另起临时桥抢同一 ZCode 会话。
                 return { outcome: { ...mapped, code: mapped.code ?? `${label}_failed` }, fallThrough: false };
             }
-            return { fallThrough: true };
+            return { outcome: { attempted: true, ok: false, code: 'outcome_unknown' }, fallThrough: false };
         } catch (error) {
             if (isMethodUnsupported(error)) return { fallThrough: true };
             return {
@@ -309,7 +320,7 @@ export async function runZcodeNativeCompact(
                     attempted: true,
                     ok: false,
                     state: 'failed',
-                    code: `${label}_error`,
+                    code: 'outcome_unknown',
                     message: error instanceof Error ? error.message : String(error),
                 },
                 fallThrough: false,
@@ -329,14 +340,14 @@ export async function runZcodeNativeCompact(
         const entry = callers.resolveZcodeEntry();
         if (entry && fs.existsSync(entry)) {
             const fn = callers.tempCompact ?? runZcodeCompactViaTempBridge;
-            return fn({ zcodeEntry: entry, cwd: input.cwd, sessionId: input.zcodeSessionId, timeoutMs, ...(callers.env ? { env: callers.env } : {}) });
+            return classifyCompactOutcome(await fn({ zcodeEntry: entry, cwd: input.cwd, sessionId: input.zcodeSessionId, timeoutMs, ...(callers.env ? { env: callers.env } : {}) }));
         }
     }
     return { attempted: false, ok: false, code: 'unavailable', message: 'No live ZCode bridge for this session' };
 }
 
 /** Resolve the ZCode CLI entry (`zcode.cjs`): the provider's `ZCODE_BIN`, else the desktop app's standard install. */
-export function resolveZcodeCliEntry(env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function resolveZcodeCliEntry(env: Partial<NodeJS.ProcessEnv> = process.env): string | undefined {
     const fromEnv = env.ZCODE_BIN?.trim();
     if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
     const candidates = [

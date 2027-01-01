@@ -29,6 +29,21 @@ import (
 	"github.com/yetone/alma/server-go/internal/turns"
 )
 
+func TestCompactPairingRequiresPhoneProof(t *testing.T) {
+	s := &Server{Secret: "bridge"}
+	for _, path := range []string{"/api/threads/t/agent-settings", "/api/threads/t/operations", "/api/threads/t/operations/abc"} {
+		r := httptest.NewRequest("GET", path, nil)
+		r.Header.Set("X-Alma-Pairing", strings.Repeat("a", 32))
+		if h := s.proxyLiveDeliveryHeaders(r); h != nil {
+			t.Fatal("untrusted proof")
+		}
+		r.Header.Set("X-Alma-Phone-Proof", "bridge")
+		if h := s.proxyLiveDeliveryHeaders(r); h.Get(nodebridge.SecretHeader) != "bridge" {
+			t.Fatal("verified pairing not forwarded")
+		}
+	}
+}
+
 func liveTestWav(ms int) []byte {
 	const rate = 8000
 	n := rate * ms / 1000

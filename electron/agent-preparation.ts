@@ -3,11 +3,14 @@ import { assertRecreatedDraft, permissionMetadata, permissionState, recreatedDra
 import type { ACPSessionConfig } from './acp-session-manager';
 import {
     ACP_ALMA_EFFORT_ORDER,
+    findModelConfigOption,
     findThoughtLevelConfigOption,
     getAcpCurrentModel,
     getAcpEffortValues,
+    hasAcpModelReadback,
+    hasStaleAcpReadback,
     isAcpInvalidParams,
-    resolveAcpEffortValue,
+    recordAcpModelReadback,
     syncAcpSessionEffort,
     syncAcpSessionModel,
     type AcpLanguageModelLike,
@@ -18,11 +21,18 @@ export class AgentStages {
     private previous = performance.now();
     readonly ms: Record<string, number> = {};
 
+    constructor(private readonly onStage?: (stage: string) => void) {}
+
     /** Record each sequential stage separately, including a failed operation's elapsed time. */
     mark(stage: 'cleanup' | 'config' | 'provider' | 'initialize' | 'model' | 'effort' | 'permission' | 'persist' | 'verify' | 'failure') {
         const now = performance.now();
         this.ms[stage] = Math.round(now - this.previous);
         this.previous = now;
+        try {
+            this.onStage?.(stage);
+        } catch {
+            // A disconnected progress listener cannot change the outcome of a settings RPC.
+        }
     }
 }
 
@@ -47,7 +57,9 @@ interface Preparation {
 
 /** An existing process is reusable only for its own verified launch and workspace.
  * savedAgentSession is populated after the initial write, so compare it to the live ID separately. */
-function canConfirm(p: Preparation) {
+type LiveSession = Pick<Preparation, 'current' | 'config' | 'raw' | 'resetting'>;
+
+function canConfirm(p: LiveSession) {
     const child = p.raw.agentProcess;
     // Switching models can change Alma's compaction threshold without restarting ACP.
     // Keep launch-time overrides in apiProviderEnv and verify the live model separately.
@@ -86,6 +98,18 @@ function readAgentEffort(raw: AcpLanguageModelLike): string | null {
     return value;
 }
 
+/** Reuse only the exact managed session and catalog that produced the saved settings. */
+export function canReuseAgentSettings(p: LiveSession & Pick<Preparation, 'model' | 'meta'>): boolean {
+    if (process.env.ALMA_DISABLE_AGENT_CONFIRM === '1' || p.current.activePrompts || !canConfirm(p) || !hasAcpModelReadback(p.raw, p.model)) return false;
+    const { raw, meta } = p;
+    const state = permissionState(raw);
+    return state.current === meta.agentPermission &&
+        (!state.current || state.options.includes(state.current)) &&
+        isDeepStrictEqual(state.options, meta.agentOptions) &&
+        readAgentEffort(raw) === meta.agentEffort &&
+        isDeepStrictEqual(getAcpEffortValues(raw.sessionResponse).filter(Boolean), meta.agentEfforts);
+}
+
 /** Check the live state after initialization. No setter may repair a resumed session. */
 function confirmAgent(p: Preparation) {
     const { raw, meta, stages, model, effort, permission } = p;
@@ -93,6 +117,7 @@ function confirmAgent(p: Preparation) {
     const state = permissionState(raw);
     const currentEffort = readAgentEffort(raw);
     if (
+        hasStaleAcpReadback(raw) ||
         (model !== 'default' && getAcpCurrentModel(raw) !== model) ||
         (effort ?? null) !== currentEffort ||
         (permission ?? null) !== state.current ||
@@ -126,10 +151,20 @@ export async function prepareAgent(p: Preparation) {
         if (!canConfirm(p) || (p.confirm && permission !== meta.agentPermission)) throw new Error('Unverified ZCode draft');
         // The same proof a turn's own preparation makes of such a draft (acp-turn-prepare.ts).
         initialMode = assertRecreatedDraft(raw, meta).initialMode;
-    } else if (p.confirm) return confirmAgent(p);
+    } else if (p.confirm) {
+        const result = confirmAgent(p);
+        if (fresh) recordAcpModelReadback(raw);
+        return result;
+    }
 
+    const reuse = !fresh && canReuseAgentSettings(p);
+    const selector = findModelConfigOption(raw.sessionResponse);
+    const checkModel = () => {
+        const current = selector ? findModelConfigOption(raw.sessionResponse)?.currentValue : getAcpCurrentModel(raw);
+        if (!raw.sessionId || (model !== 'default' && current !== model)) throw new Error('Model mismatch');
+    };
     try {
-        await syncAcpSessionModel(raw, model, { acceptSessionReadback: fresh && process.env.ALMA_DISABLE_AGENT_CONFIRM !== '1' });
+        await syncAcpSessionModel(raw, model, { acceptSessionReadback: reuse || (fresh && process.env.ALMA_DISABLE_AGENT_CONFIRM !== '1'), requireReadback: true });
     } catch (error) {
         if (isAcpInvalidParams(error)) {
             throw Object.assign(new Error('Model unavailable'), { code: 'MODEL_UNAVAILABLE' });
@@ -137,24 +172,34 @@ export async function prepareAgent(p: Preparation) {
         throw error;
     }
     stages.mark('model');
-    if (!raw.sessionId || (model !== 'default' && getAcpCurrentModel(raw) !== model)) throw new Error('Model mismatch');
+    checkModel();
+    const sessionId = raw.sessionId!;
     if (typeof effort === 'string') {
         p.verify();
-        const applied = await syncAcpSessionEffort(raw, effort);
-        if (
-            applied === 'unsupported' ||
-            findThoughtLevelConfigOption(raw.sessionResponse)?.currentValue !== resolveAcpEffortValue(effort, getAcpEffortValues(raw.sessionResponse))
-        )
-            throw new Error('Effort mismatch');
+        const applied = await syncAcpSessionEffort(raw, effort, { exact: true });
+        if (applied === 'unsupported' || readAgentEffort(raw) !== effort) throw new Error('Effort mismatch');
+        checkModel();
+    } else {
+        // A model switch must not replay the old model's level on the next reconnect.
+        await syncAcpSessionEffort(raw, undefined);
     }
     stages.mark('effort');
     const target = permission ?? ((p.resetting || recreated !== undefined) && !p.changingAgent ? meta.agentPermission : undefined);
     p.verify();
     const before = permissionState(raw);
     const previous = before.current;
+    // An unsolicited plan transition during a model/effort write belongs to
+    // the live agent. Do not undo it by replaying a previous access policy.
+    if (reuse && previous !== meta.agentPermission) throw new Error('Permission changed');
     if (recreated !== undefined && (previous !== initialMode || !isDeepStrictEqual(meta.agentOptions, before.options))) throw new Error('ZCode draft changed');
-    const state = typeof target === 'string' && (recreated === undefined || target !== previous) ? await setPermission(raw, target, p.command) : before;
+    const unchanged = (reuse || recreated !== undefined) && target === previous;
+    const state = typeof target === 'string' && !unchanged ? await setPermission(raw, target, p.command) : before;
     if (permission === undefined && !p.changingAgent && meta.agentPermission && meta.agentPermission !== state.current) throw new Error('Permission changed');
+    // DSH returns the full config after setting a permission. Check it before committing.
+    checkModel();
+    if (raw.sessionId !== sessionId) throw new Error('Agent binding changed');
+    if (typeof effort === 'string' && readAgentEffort(raw) !== effort) throw new Error('Effort mismatch');
+    if (state !== before && raw.sessionResponse?.configOptions?.some(option => option.id === 'permission_preset')) recordAcpModelReadback(raw);
     stages.mark('permission');
     if (p.confirm) {
         p.verify();
@@ -162,7 +207,7 @@ export async function prepareAgent(p: Preparation) {
     }
     return {
         reused: false,
-        sessionId: raw.sessionId,
+        sessionId,
         confirmed: readAgentEffort(raw),
         efforts: getAcpEffortValues(raw.sessionResponse).filter(Boolean),
         permissions: permissionMetadata(meta, state, previous === 'plan' && !p.changingAgent ? undefined : previous),

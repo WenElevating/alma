@@ -91,6 +91,24 @@ function fixture() {
 }
 
 describe('agent-settings permission ownership', () => {
+    it('rejects stale settings on model, effort, options, workspace or permission drift, independent of unrelated edits', () => {
+        const { row, update } = fixture();
+        const first = row();
+        const { settingsRevision } = agentSettingsView(first);
+        expect(Number.isSafeInteger(settingsRevision)).toBe(true);
+        const expected = { expectedSettingsRevision: settingsRevision };
+        expect(matchesAgentSettings({ ...first, title: 'renamed' }, expected)).toBe(true);
+        expect(matchesAgentSettings(first, { expectedSettingsRevision: String(settingsRevision) })).toBe(false);
+        for (const change of [{ model: 'z:other' }, { workspaceId: 'other' }]) {
+            expect(matchesAgentSettings({ ...first, ...change }, expected)).toBe(false);
+        }
+        for (const change of [{ agentEffort: 'max' }, { agentEfforts: ['high'] }, { agentPermission: 'guarded' }, { agentOptions: ['plan'] }]) {
+            update(change);
+            expect(matchesAgentSettings(row(), expected)).toBe(false);
+            update(first.metadata);
+        }
+    });
+
     it('reports only enabled choices from the bound live selector, retaining opaque ids', () => {
         const { row } = fixture();
         const live = {

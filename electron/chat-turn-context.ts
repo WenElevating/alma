@@ -77,6 +77,8 @@ export type GoEnteredRow = {
 };
 
 export interface GenerateChatResponseOptions {
+    /** Optional equality precondition on a managed agent send, including queued sends. */
+    expectedSettingsRevision?: number;
     retryOfMessageId?: string | null;
     replaceMessageId?: string | null;
     /** Regenerate from the end of the conversation (no message named); supersedes a live turn */

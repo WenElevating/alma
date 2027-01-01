@@ -8,6 +8,7 @@
  * fake whose model mimics ACPLanguageModel.
  */
 import fs from 'node:fs';
+import { once } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -95,6 +96,8 @@ function fakeProvider() {
 vi.mock('@mcpc-tech/acp-ai-provider', () => ({ createACPProvider: vi.fn(() => fakeProvider()) }));
 
 import { createACPProvider } from '@mcpc-tech/acp-ai-provider';
+import { hasAcpModelReadback, syncAcpSessionEffort, syncAcpSessionModel, type AcpLanguageModelLike } from './acp-session-model';
+import { compactCapability, runLiveCompact } from './agent-native-compact';
 import { ACP_IDLE_TTL_MS, ACP_MAX_IDLE_SESSIONS, ACP_MIN_IDLE_FOR_CAP_MS, acpIdleLimitsFromSettings, acpSessionManager, type ACPSessionConfig } from './acp-session-manager';
 
 // A project folder must be here: a missing one is an error, not a spawn that fails.
@@ -129,6 +132,65 @@ afterEach(async () => {
     vi.useRealTimers();
 });
 
+// Run with ALMA_TEST_CODEX_ACP pointing at the installed adapter's dist/index.js.
+// Only its app-server is a fixture. The provider, protocol, manager and adapter run together.
+const codexCli = process.env.ALMA_TEST_CODEX_ACP;
+it.skipIf(!codexCli)('keeps the selected model and effort through one native Codex compact', async () => {
+    vi.useRealTimers();
+    const sdk = await vi.importActual<typeof import('@mcpc-tech/acp-ai-provider')>('@mcpc-tech/acp-ai-provider');
+    vi.mocked(createACPProvider).mockImplementationOnce(sdk.createACPProvider);
+    const cwd = folder('offline-codex');
+    fs.writeFileSync(path.join(cwd, 'package.json'), '{"type":"module"}');
+    fs.copyFileSync('scripts/fixtures/codex-app-server.mjs', path.join(cwd, 'app-server'));
+    const offline = `
+        import net from 'node:net';
+        globalThis.fetch = net.Socket.prototype.connect = () => { throw Error('offline fixture') };
+        for (const k of Object.keys(process.env)) if (!['PATH','SYSTEMROOT','COMSPEC','PATHEXT'].includes(k.toUpperCase())) delete process.env[k];
+        for (const k of ['CODEX_HOME','HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP']) process.env[k] = process.cwd();
+        process.env.CODEX_PATH = process.execPath;
+    `;
+    const provider = await acpSessionManager.getOrCreateSession('offline', 'c', {
+        cwd, mcpServers: [], agentContextMode: 'native', agent: { command: 'codex-acp', args: [] },
+        command: process.execPath, args: ['--import', 'data:text/javascript,' + encodeURIComponent(offline), path.resolve(codexCli!)],
+    });
+    const raw = provider.languageModel() as unknown as AcpLanguageModelLike & {
+        agentProcess: import('node:child_process').ChildProcessWithoutNullStreams;
+        connection: { prompt(input: object): Promise<unknown> };
+    };
+    const initialized = acpSessionManager.startSession('offline', 'c');
+    const child = raw.agentProcess;
+    const closed = once(child, 'close');
+    const timer = setTimeout(() => child.kill(), 12_000);
+    try {
+        await initialized;
+        expect(acpSessionManager.setupSessionUpdateHandler('offline', 'c')).toBe(true);
+        const owner = acpSessionManager.getSession('offline', 'c')!;
+        const sessionId = raw.sessionId!;
+        const binding = { sessionId, cwd, providerId: 'c', command: 'codex-acp' };
+        await vi.waitFor(() => expect(compactCapability('native', binding, owner).available).toBe(true), { timeout: 2500 });
+        const writes = vi.spyOn(raw.connection, 'setSessionConfigOption');
+        const options = { acceptSessionReadback: true, requireReadback: true };
+        await syncAcpSessionModel(raw, 'second', options);
+        expect(hasAcpModelReadback(raw, 'second')).toBe(true);
+        expect(await syncAcpSessionModel(raw, 'second', options)).toBe('skipped');
+        await syncAcpSessionEffort(raw, 'high', { exact: true });
+        expect(await runLiveCompact(binding, owner, 4000)).toEqual({ code: 'compacted' });
+        await provider.initSession();
+        await raw.connection.prompt({ sessionId, prompt: [{ type: 'text', text: 'fixture' }] });
+        expect(writes.mock.calls.map(([p]) => p.configId)).toEqual(['model', 'reasoning_effort']);
+        const calls = fs.readFileSync(path.join(cwd, 'calls.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+        expect(calls).toEqual([
+            { method: 'thread/compact/start', threadId: sessionId },
+            { method: 'turn/start', threadId: sessionId, model: 'second', effort: 'high' },
+        ]);
+    } finally {
+        child.stdin.end();
+        await closed;
+        clearTimeout(timer);
+        fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 3 });
+    }
+}, 16000);
+
 describe('idle reaping', () => {
     it('updates the compaction window on a reused ZCode turn and clears an obsolete limit', async () => {
         const initial = { ...config(), command: 'zcode-acp', compactWindow: 500_000 };
@@ -141,6 +203,71 @@ describe('idle reaping', () => {
         expect(session?.config.compactWindow).toBe(1_000_000);
         acpSessionManager.setSessionModel('switch', 'z', 'no-limit', undefined);
         expect(session?.config.compactWindow).toBeUndefined();
+    });
+
+    it.each(['new', 'resume', 'replaced', 'foreign'])('captures Codex commands before session/%s returns only for the resulting owner', async kind => {
+        const provider = fakeProvider();
+        const live = provider.model;
+        const commands = [{ name: 'compact', description: 'Compact' }];
+        const update = { sessionUpdate: 'available_commands_update', availableCommands: commands };
+        let notify: ((value: unknown) => void) | undefined;
+        Object.assign(live.client, {
+            setSessionUpdateHandler(handler: typeof notify) { notify = handler; },
+            async sessionUpdate(value: unknown) { notify?.(value); },
+        });
+        const report = async () => {
+            if (kind !== 'foreign') await live.client.sessionUpdate({ sessionId: 'bound', update });
+            await live.client.sessionUpdate({ sessionId: 'foreign', update });
+            if (kind === 'replaced') live.client = { ...live.client };
+            return { sessionId: 'bound' };
+        };
+        live.startSession = async () => { live.sessionId = (await report()).sessionId; };
+        provider.initSession = async () => {
+            await live.connectClient();
+            live.sessionId = null;
+            Object.assign(live, { config: { session: {} } });
+            Object.assign(live.connection!, { unstable_resumeSession: report });
+            await live.startSession();
+            return {};
+        };
+        vi.mocked(createACPProvider).mockReturnValueOnce(provider as never);
+        await acpSessionManager.getOrCreateSession('early', 'c', {
+            ...config(), agentContextMode: 'native', savedAgentSession: kind === 'resume' ? 'bound' : undefined,
+        });
+        await acpSessionManager.startSession('early', 'c');
+        acpSessionManager.setupSessionUpdateHandler('early', 'c');
+        expect(acpSessionManager.getSession('early', 'c')?.availableCommands).toEqual(kind === 'new' || kind === 'resume' ? commands : []);
+        await live.client.sessionUpdate({ sessionId: 'bound', update: { ...update, availableCommands: [] } });
+        expect(acpSessionManager.getSession('early', 'c')?.availableCommands).toEqual([]);
+    });
+
+    it('accepts compact capability only from the current Codex session even outside a turn', async () => {
+        const provider = await acpSessionManager.getOrCreateSession('cmd', 'c', { ...config(), command: 'codex-acp', agentContextMode: 'native' });
+        await acpSessionManager.startSession('cmd', 'c');
+        acpSessionManager.setupSessionUpdateHandler('cmd', 'c');
+        const live = provider.languageModel() as unknown as ReturnType<typeof fakeProvider>['model'];
+        const commands = [{ name: 'compact' }];
+        const update = { sessionUpdate: 'available_commands_update', availableCommands: commands };
+        await live.client.sessionUpdate({ sessionId: 'other', update });
+        expect(acpSessionManager.getSession('cmd', 'c')?.availableCommands).toEqual([]);
+        await live.client.sessionUpdate({ sessionId: live.sessionId, update });
+        expect(acpSessionManager.getSession('cmd', 'c')?.availableCommands).toEqual(commands);
+    });
+
+    it('invalidates a managed model readback on matching configuration updates only', async () => {
+        const provider = await acpSessionManager.getOrCreateSession('changes', 'z', { ...config(), agentContextMode: 'native' });
+        await acpSessionManager.startSession('changes', 'z');
+        acpSessionManager.setupSessionUpdateHandler('changes', 'z');
+        const live = provider.languageModel() as unknown as ReturnType<typeof fakeProvider>['model'] & AcpLanguageModelLike;
+        const configOptions = [{ id: 'model', currentValue: 'one', options: [{ value: 'one' }] }];
+        Object.assign(live.sessionResponse, { sessionId: live.sessionId, configOptions });
+        await syncAcpSessionModel(live, 'one', { acceptSessionReadback: true });
+        expect(hasAcpModelReadback(live, 'one')).toBe(true);
+        const update = { sessionUpdate: 'config_option_update', configOptions: [] };
+        await live.client.sessionUpdate({ sessionId: 'other', update });
+        expect(hasAcpModelReadback(live, 'one')).toBe(true);
+        await live.client.sessionUpdate({ sessionId: live.sessionId, update });
+        expect(hasAcpModelReadback(live, 'one')).toBe(false);
     });
 
     it('accepts current-mode changes only from the live managed session, even if its replacement reuses the id', async () => {

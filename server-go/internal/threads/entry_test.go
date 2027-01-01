@@ -32,6 +32,7 @@ func TestEntryFallback(t *testing.T) {
 		want      string
 	}{
 		{"go", send + `}}`, nil, ""},
+		{"managed revision", send + `,"expectedSettingsRevision":0}}`, nil, "Agent settings revision"},
 		{"auto tools", send + `,"tools":["__auto__"]}}`, nil, ""},
 		{"stop", `{"type":"stop_generation","data":{"threadId":"t"}}`, nil, "not a generate_response"},
 		{"retry", send + `,"retryOfMessageId":"a1"}}`, nil, "retry fold"},

@@ -40,6 +40,41 @@ export function apply(ctx, config) {
     const pending = new Map();
     const live = new Map();
     const key = 'permission_preset';
+    // DSH's ACP prompt treats slash commands as user messages. Only use the
+    // compaction service for the exact agent owned by this ACP connection.
+    const compactTarget = sid => {
+        const row = live.get(sid);
+        if (!row || sessions.get(sid) !== row.session) return;
+        try {
+            const agent = ctx.agents.get(sid);
+            if (!agent || agent.session !== row.session) return;
+            const engine = ctx.get('compaction') ?? ctx.get('agentPresets')?.serviceFor(agent, 'compaction');
+            if (typeof engine?.compactNow === 'function') return { row, agent, engine };
+        } catch {
+            // A reduced profile may have no compaction service.
+        }
+    };
+    const compact = async sid => {
+        const target = compactTarget(sid);
+        if (!target) return { code: 'native_unavailable' };
+        const { row, agent, engine } = target;
+        if (row.prompt || row.compacting) return { code: 'busy' };
+        row.compacting = true;
+        try {
+            const result = await engine.compactNow(agent, AbortSignal.timeout(9 * 60_000));
+            if (result === null) return { code: 'nothing_to_compact' };
+            if (!Array.isArray(result?.shadowedSeqs) || !result.shadowedSeqs.length) return { code: 'outcome_unknown' };
+            return { code: 'compacted', compactedCount: result.shadowedSeqs.length };
+        } catch (error) {
+            if (error?.name === 'ManualCompactionError') {
+                if (error.code === 'busy') return { code: 'busy' };
+                if (['changed', 'summary', 'cancelled'].includes(error.code)) return { code: 'native_compact_failed' };
+            }
+            return { code: 'outcome_unknown' };
+        } finally {
+            row.compacting = false;
+        }
+    };
     // Standard DSH ACP updates arrive after commit. Forward only transient
     // text for an owned prompt, never tool arguments, history or child agents.
     ctx.on('agent/assistant-stream', ({ agent, frame }) => {
@@ -71,6 +106,13 @@ export function apply(ctx, config) {
             async transform(message, controller) {
                 const { id, method, params } = message;
                 const sid = params?.sessionId;
+                if (method === '_alma/dsh/compact') {
+                    if (id != null) {
+                        const result = await compact(sid);
+                        await output.write({ jsonrpc: '2.0', id, result: { sessionId: sid, ...result } });
+                    }
+                    return;
+                }
                 if (method === 'session/set_config_option' && params.configId === key) {
                     try {
                         const row = live.get(sid);
@@ -120,7 +162,8 @@ export function apply(ctx, config) {
                     const session = sessions.get(sid);
                     if (session) {
                         live.set(sid, { session, config: result.configOptions, required: live.get(sid)?.required });
-                        message = { ...message, result: { ...result, configOptions: options(sid) } };
+                        const capability = compactTarget(sid) ? { _meta: { ...result._meta, almaCompact: true } } : {};
+                        message = { ...message, result: { ...result, ...capability, configOptions: options(sid) } };
                     }
                 }
             }

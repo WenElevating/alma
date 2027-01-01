@@ -761,6 +761,8 @@
 {"method":"DELETE","path":"/api/threads/:id/loop"},
 {"method":"GET","path":"/api/threads/:id/loop"},
 {"method":"PUT","path":"/api/threads/:id/loop"},
+{"method":"POST","path":"/api/threads/:id/operations"},
+{"method":"GET","path":"/api/threads/:id/operations/:operationId"},
 {"method":"POST","path":"/api/threads/:id/regenerate-title"},
 {"method":"DELETE","path":"/api/threads/:id/scheduled-send"},
 {"method":"GET","path":"/api/threads/:id/scheduled-send"},

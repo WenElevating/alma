@@ -322,6 +322,28 @@ describe('acp-session-model', () => {
             expect(state).toEqual({ model: 'opus[1m]', effort: 'xhigh' });
         });
 
+        it('replays a managed pin exactly on reconnect and refuses a removed level instead of substituting one', async () => {
+            const { model, setSessionConfigOption } = fakeClaudeEffortModel();
+            await model.startSession!();
+            await syncAcpSessionModel(model, 'sonnet');
+            await syncAcpSessionEffort(model, 'medium', { exact: true });
+            setSessionConfigOption.mockClear();
+            const configOptions = claudeEffortOptions('sonnet', 'low');
+            configOptions.at(-1)!.options = [{ value: 'low' }, { value: 'high' }];
+            setSessionConfigOption.mockResolvedValueOnce({ configOptions });
+            await expect(model.startSession!('tools-added')).rejects.toThrow('Agent effort changed');
+            expect(setSessionConfigOption).toHaveBeenCalledExactlyOnceWith({ sessionId: 's2', configId: 'model', value: 'sonnet' });
+        });
+
+        it('does not collapse a managed off value into none or default', async () => {
+            const { model, setSessionConfigOption } = fakeClaudeEffortModel();
+            await model.startSession!();
+            await syncAcpSessionModel(model, 'sonnet');
+            setSessionConfigOption.mockClear();
+            expect(await syncAcpSessionEffort(model, 'off', { exact: true })).toBe('unsupported');
+            expect(setSessionConfigOption).not.toHaveBeenCalled();
+        });
+
         it('sends nothing to a model without an effort option, or when Alma gives no level', async () => {
             const { model, setSessionConfigOption } = fakeClaudeEffortModel();
             await model.startSession!();

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const session = vi.hoisted(() => ({
     getOrCreateSession: vi.fn(),
+    getSession: vi.fn(),
     setSessionModel: vi.fn(),
     cleanupOtherProvidersForThread: vi.fn(async () => {}),
     cleanupGoSessions: vi.fn(async () => {}),
@@ -26,6 +27,7 @@ vi.mock('./database-sqlite', () => ({ databaseService: db }));
 
 import { prepareAcpAgentForTurn, type AcpTurnPrepareDeps } from './acp-turn-prepare';
 import { AcpAgentStartError } from './acp-session-manager';
+import { AgentStages, prepareAgent } from './agent-preparation';
 
 const MODES = ['build', 'guarded', 'plan'];
 
@@ -100,9 +102,61 @@ describe('an ACP turn preparation', () => {
         Object.assign(raw.sessionResponse, {
             configOptions: [{ id: 'reasoning_effort', currentValue: '', options: ['', 'low', 'high'].map(value => ({ value })) }],
         });
+        raw.connection.setSessionConfigOption.mockResolvedValue({
+            configOptions: [{ id: 'reasoning_effort', currentValue: 'high', options: ['', 'low', 'high'].map(value => ({ value })) }],
+        });
         await prepareAcpAgentForTurn({ ...input, reasoningEffort: 'medium' }, deps);
         expect(raw.connection.setSessionConfigOption).toHaveBeenCalledTimes(writes);
         if (writes) expect(raw.connection.setSessionConfigOption).toHaveBeenCalledWith({ sessionId: 's', configId: 'reasoning_effort', value: 'high' });
+    });
+
+    it('preserves the confirmed live selection from Agent settings on the next turn without resetting the model', async () => {
+        const meta = { agentPermission: 'build', agentOptions: MODES, agentEffort: 'high', agentEfforts: ['low', 'high'] };
+        const { raw, deps, input, config } = rig({ saved: 's', meta });
+        Object.assign(raw, { client: { __almaSessionUpdatePatched: true }, agentProcess: { exitCode: null, signalCode: null, killed: false } });
+        const options = (level: string) => [
+            { id: 'model', currentValue: input.modelId, options: [{ value: input.modelId }] },
+            { id: 'reasoning_effort', currentValue: level, options: ['low', 'high'].map(value => ({ value })) },
+        ];
+        Object.assign(raw.sessionResponse, { configOptions: options('low') });
+        raw.connection.setSessionConfigOption.mockImplementation(async ({ configId, value }) => ({
+            configOptions: options(configId === 'model' ? 'low' : value),
+        }));
+        const current = { activePrompts: 0, handlerSetUp: true, config };
+        session.getSession.mockReturnValueOnce(current);
+        await prepareAgent({
+            raw, config, current, meta, confirm: false, permission: undefined, effort: 'high', model: input.modelId, command: config.command,
+            resetting: false, changingAgent: false, start: vi.fn(), verify: vi.fn(), requireBlank: vi.fn(), stages: new AgentStages(),
+        });
+        raw.connection.setSessionConfigOption.mockClear();
+        await expect(prepareAcpAgentForTurn({ ...input, reasoningEffort: 'low' }, deps)).resolves.toBe(raw);
+        expect(raw.connection.setSessionConfigOption).not.toHaveBeenCalled();
+    });
+
+    it('preserves the case and suffix of a managed model ID', async () => {
+        const { raw, deps, input } = rig({ saved: 's', meta: { agentPermission: 'build', agentOptions: MODES } });
+        const modelId = 'GLM-5.4 (preview)';
+        await prepareAcpAgentForTurn({ ...input, modelId }, deps);
+        expect(raw.currentModelId).toBe(modelId);
+    });
+
+    it('never remaps a confirmed managed level before rejecting a stale catalog', async () => {
+        const { raw, deps, input } = rig({ saved: 's', meta: { agentEffort: 'medium' } });
+        Object.assign(raw.sessionResponse, {
+            configOptions: [{ id: 'reasoning_effort', currentValue: 'low', options: ['low', 'high'].map(value => ({ value })) }],
+        });
+        await expect(prepareAcpAgentForTurn(input, deps)).rejects.toMatchObject({ code: 'AGENT_VERIFY_FAILED', retryable: false });
+        expect(raw.connection.setSessionConfigOption).not.toHaveBeenCalled();
+    });
+
+    it('refuses an ambiguous effort acknowledgement before dispatching a managed turn', async () => {
+        const { raw, deps, input } = rig({ saved: 's', meta: { agentEffort: 'high' } });
+        Object.assign(raw.sessionResponse, {
+            configOptions: [{ id: 'reasoning_effort', currentValue: 'low', options: ['low', 'high'].map(value => ({ value })) }],
+        });
+        raw.connection.setSessionConfigOption.mockResolvedValue({});
+        await expect(prepareAcpAgentForTurn(input, deps)).rejects.toMatchObject({ code: 'AGENT_VERIFY_FAILED', retryable: false });
+        expect(db.updateThread).not.toHaveBeenCalled();
     });
 
     it('writes the binding, with the permission it confirmed, on a first send', async () => {

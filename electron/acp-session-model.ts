@@ -50,6 +50,7 @@ export interface AcpLanguageModelLike {
     sessionId?: string | null;
     sessionResponse?: AcpSessionResponseLike | null;
     currentModelId?: string | null;
+    client?: { __almaSessionUpdatePatched?: boolean } | null;
     connection?: {
         setSessionConfigOption?: (params: { sessionId: string; configId: string; value: string }) => Promise<unknown>;
         setSessionMode?: (params: { sessionId: string; modeId: string }) => Promise<unknown>;
@@ -91,34 +92,80 @@ export function getAcpCurrentModel(model: AcpLanguageModelLike): string | undefi
     return model.sessionResponse?.models?.currentModelId ?? model.currentModelId ?? undefined;
 }
 
+// A setting RPC can replace the entire catalog. Remember the exact reply, its connection
+// and the model choices, never currentModelId (the SDK also writes that field locally).
+interface ModelReadback {
+    connection: AcpLanguageModelLike['connection'];
+    client: AcpLanguageModelLike['client'];
+    sessionId: string;
+    options: AcpSessionResponseLike['configOptions'];
+    modelId: string;
+    choices: string[];
+}
+
+// null means a previously observable configuration is no longer safe to confirm.
+const readbacks = new WeakMap<AcpLanguageModelLike, ModelReadback | null>();
+
+/** Only call for session/new, resume, or an ACP reply containing configOptions. */
+export function recordAcpModelReadback(model: AcpLanguageModelLike) {
+    const { connection, client, sessionId, sessionResponse } = model;
+    const option = findModelConfigOption(sessionResponse);
+    readbacks.delete(model);
+    if (!sessionId || !connection || !client?.__almaSessionUpdatePatched || sessionResponse?.sessionId !== sessionId || typeof option?.currentValue !== 'string') return;
+    const choices = optionValues(option);
+    if (!choices.includes(option.currentValue)) return;
+    readbacks.set(model, { connection, client, sessionId, options: sessionResponse.configOptions, modelId: option.currentValue, choices });
+}
+
+export function hasAcpModelReadback(model: AcpLanguageModelLike, modelId: string): boolean {
+    const prior = readbacks.get(model);
+    const selector = findModelConfigOption(model.sessionResponse);
+    if (!prior || !selector || prior.modelId !== modelId || selector.currentValue !== modelId) return false;
+    const choices = optionValues(selector);
+    return prior.sessionId === model.sessionId && prior.sessionId === model.sessionResponse?.sessionId &&
+        prior.connection === model.connection && prior.client === model.client && model.client?.__almaSessionUpdatePatched === true &&
+        prior.options === model.sessionResponse.configOptions && prior.choices.length === choices.length && prior.choices.every((id, i) => choices[i] === id);
+}
+
+/** An unsolicited change is not the result of our setting RPC. Recheck before the next write. */
+export function invalidateAcpModelReadback(model: AcpLanguageModelLike, configChanged = true) {
+    if (configChanged) readbacks.set(model, null);
+    else if (readbacks.get(model)) readbacks.delete(model);
+}
+
+export function hasStaleAcpReadback(model: AcpLanguageModelLike) {
+    const prior = readbacks.get(model);
+    return prior === null || (prior !== undefined && !hasAcpModelReadback(model, prior.modelId));
+}
+
+async function setConfigOption(model: AcpLanguageModelLike, option: AcpConfigOption, value: string, requireReadback: boolean) {
+    const { connection, sessionId } = model;
+    if (!connection?.setSessionConfigOption || !sessionId) throw new Error('ACP session/set_config_option unavailable: no live session connection');
+    invalidateAcpModelReadback(model);
+    const result = (await connection.setSessionConfigOption({ sessionId, configId: option.id as string, value })) as AcpSessionResponseLike | undefined;
+    if (model.connection !== connection || model.sessionId !== sessionId) throw new Error('Agent binding changed');
+    if (model.sessionResponse && Array.isArray(result?.configOptions)) {
+        model.sessionResponse.configOptions = result.configOptions;
+        recordAcpModelReadback(model);
+    } else if (requireReadback) {
+        throw new Error('Live Agent settings changed');
+    } else if (model.sessionResponse) {
+        // Preserve non-managed providers which only acknowledge the change.
+        option.currentValue = value;
+    }
+}
+
 /**
  * Push `modelId` to the agent's live session. Throws when the agent rejects it.
  * "default" means "let the agent choose": it is only sent when the agent lists a
  * "default" option of its own (Claude Code does), otherwise nothing is sent.
  */
-export async function applyAcpSessionModel(model: AcpLanguageModelLike, modelId: string): Promise<AcpModelApplyMethod> {
+export async function applyAcpSessionModel(model: AcpLanguageModelLike, modelId: string, requireReadback = false): Promise<AcpModelApplyMethod> {
     const option = findModelConfigOption(model.sessionResponse);
     if (option) {
         if (modelId === 'default' && !optionValues(option).includes('default')) return 'skipped';
-        const connection = model.connection;
-        const sessionId = model.sessionId;
-        if (!connection || typeof connection.setSessionConfigOption !== 'function' || !sessionId) {
-            throw new Error('ACP session/set_config_option unavailable: no live session connection');
-        }
-        const configId = option.id as string;
-        const result = (await connection.setSessionConfigOption({ sessionId, configId, value: modelId })) as
-            | { configOptions?: AcpConfigOption[] }
-            | null
-            | undefined;
-        // Keep the cached session response in step with the agent, so later lookups
-        // (current model, the option's id) see what the agent actually runs.
-        if (model.sessionResponse) {
-            if (Array.isArray(result?.configOptions)) {
-                model.sessionResponse.configOptions = result.configOptions;
-            } else {
-                option.currentValue = modelId;
-            }
-        }
+        await setConfigOption(model, option, modelId, requireReadback);
+        if (requireReadback && findModelConfigOption(model.sessionResponse)?.currentValue !== modelId) throw new Error('Model mismatch');
         model.currentModelId = getAcpCurrentModel(model) ?? modelId;
         return 'config_option';
     }
@@ -126,6 +173,7 @@ export async function applyAcpSessionModel(model: AcpLanguageModelLike, modelId:
     const legacyModels = model.sessionResponse?.models?.availableModels;
     if (modelId === 'default' && !legacyModels?.some(m => m?.modelId === 'default')) return 'skipped';
     if (typeof model.setModel !== 'function') throw new Error('ACP language model has no setModel()');
+    readbacks.delete(model);
     await model.setModel(modelId);
     return 'set_model';
 }
@@ -196,28 +244,15 @@ export type AcpEffortApplyResult = 'config_option' | 'unchanged' | 'unsupported'
  * level has no counterpart, or when the session already runs that value (a reused session).
  * Throws when the agent rejects it.
  */
-export async function applyAcpSessionEffort(model: AcpLanguageModelLike, effort: string): Promise<AcpEffortApplyResult> {
+export async function applyAcpSessionEffort(model: AcpLanguageModelLike, effort: string, exact = false): Promise<AcpEffortApplyResult> {
     const option = findThoughtLevelConfigOption(model.sessionResponse);
     if (!option) return 'unsupported';
-    const value = resolveAcpEffortValue(effort, optionValues(option));
+    const choices = optionValues(option);
+    const value = exact ? (choices.includes(effort) ? effort : undefined) : resolveAcpEffortValue(effort, choices);
     if (value === undefined) return 'unsupported';
     if (option.currentValue === value) return 'unchanged';
-    const connection = model.connection;
-    const sessionId = model.sessionId;
-    if (!connection || typeof connection.setSessionConfigOption !== 'function' || !sessionId) {
-        throw new Error('ACP session/set_config_option unavailable: no live session connection');
-    }
-    const result = (await connection.setSessionConfigOption({ sessionId, configId: option.id as string, value })) as
-        | { configOptions?: AcpConfigOption[] }
-        | null
-        | undefined;
-    if (model.sessionResponse) {
-        if (Array.isArray(result?.configOptions)) {
-            model.sessionResponse.configOptions = result.configOptions;
-        } else {
-            option.currentValue = value;
-        }
-    }
+    await setConfigOption(model, option, value, exact);
+    if (exact && findThoughtLevelConfigOption(model.sessionResponse)?.currentValue !== value) throw new Error('Effort mismatch');
     return 'config_option';
 }
 
@@ -258,30 +293,18 @@ export async function applyAcpSessionFast(model: AcpLanguageModelLike, fast: boo
     if (!option) return 'unsupported';
     const value = fast ? 'on' : 'off';
     if (option.currentValue === value) return 'unchanged';
-    const connection = model.connection;
-    const sessionId = model.sessionId;
-    if (!connection || typeof connection.setSessionConfigOption !== 'function' || !sessionId) {
-        throw new Error('ACP session/set_config_option unavailable: no live session connection');
-    }
-    const result = (await connection.setSessionConfigOption({ sessionId, configId: option.id as string, value })) as
-        | { configOptions?: AcpConfigOption[] }
-        | null
-        | undefined;
-    if (model.sessionResponse) {
-        if (Array.isArray(result?.configOptions)) {
-            model.sessionResponse.configOptions = result.configOptions;
-        } else {
-            option.currentValue = value;
-        }
-    }
+    await setConfigOption(model, option, value, false);
     return 'config_option';
 }
 
 interface PinState {
     modelId?: string;
+    requireReadback?: boolean;
     effort?: string;
+    exactEffort?: boolean;
     fast?: boolean;
     appliedSessionId?: string | null;
+    appliedConnection?: AcpLanguageModelLike['connection'];
 }
 
 const pins = new WeakMap<object, PinState>();
@@ -297,13 +320,14 @@ function pinFor(model: AcpLanguageModelLike): PinState {
         model.startSession = async (...args: unknown[]) => {
             await original.apply(model, args);
             const pin = pins.get(model);
-            if (!pin || !model.sessionId || model.sessionId === pin.appliedSessionId) return;
+            if (!pin || !model.sessionId || (model.sessionId === pin.appliedSessionId && model.connection === pin.appliedConnection)) return;
             if (pin.modelId) {
                 // The provider's own fresh-session path already applied a legacy set_model.
                 if (!(!usesModelConfigOption(model) && model.currentModelId === pin.modelId)) {
                     try {
-                        await applyAcpSessionModel(model, pin.modelId);
+                        await applyAcpSessionModel(model, pin.modelId, pin.requireReadback);
                     } catch (error) {
+                        if (pin.requireReadback) throw error;
                         // Left unmarked: the next session start tries again.
                         console.warn(`[ACP] Could not re-apply model "${pin.modelId}" to new session ${model.sessionId}:`, error);
                         return;
@@ -313,8 +337,10 @@ function pinFor(model: AcpLanguageModelLike): PinState {
             // After the model: the agent rebuilds its effort option for the model it runs.
             if (pin.effort) {
                 try {
-                    await applyAcpSessionEffort(model, pin.effort);
+                    await applyAcpSessionEffort(model, pin.effort, pin.exactEffort);
+                    if (pin.exactEffort && findThoughtLevelConfigOption(model.sessionResponse)?.currentValue !== pin.effort) throw new Error('Agent effort changed');
                 } catch (error) {
+                    if (pin.exactEffort) throw error;
                     console.warn(`[ACP] Could not re-apply effort "${pin.effort}" to new session ${model.sessionId}:`, error);
                 }
             }
@@ -326,6 +352,7 @@ function pinFor(model: AcpLanguageModelLike): PinState {
                 }
             }
             pin.appliedSessionId = model.sessionId;
+            pin.appliedConnection = model.connection;
         };
     }
     return state;
@@ -340,25 +367,30 @@ function pinFor(model: AcpLanguageModelLike): PinState {
 export async function syncAcpSessionModel(
     model: AcpLanguageModelLike,
     modelId: string,
-    options?: { acceptSessionReadback: boolean }
+    options?: { acceptSessionReadback: boolean; requireReadback?: boolean }
 ): Promise<AcpModelApplyMethod> {
     const state = pinFor(model);
     const previous = state.modelId;
     state.modelId = modelId;
+    state.requireReadback = options?.requireReadback;
     try {
-        // Only a fresh response for this exact session is authoritative. The local
+        // Only a fresh or independently verified response for this session is authoritative. The local
         // currentModelId fallback can reflect an intent the adapter never accepted.
-        if (options?.acceptSessionReadback && model.sessionId && model.sessionResponse?.sessionId === model.sessionId) {
+        if (options?.acceptSessionReadback && !hasStaleAcpReadback(model) && model.sessionId && model.sessionResponse?.sessionId === model.sessionId) {
             const reported = findModelConfigOption(model.sessionResponse)?.currentValue ?? model.sessionResponse.models?.currentModelId;
-            if (reported === modelId) return 'skipped';
+            if (reported === modelId) {
+                recordAcpModelReadback(model);
+                return 'skipped';
+            }
         }
-        return await applyAcpSessionModel(model, modelId);
+        return await applyAcpSessionModel(model, modelId, options?.requireReadback);
     } catch (error) {
         if (isAcpInvalidParams(error) && state.modelId === modelId) state.modelId = previous;
         throw error;
     } finally {
         // Also on rejection: retrying the same id on every prompt cannot succeed.
         state.appliedSessionId = model.sessionId ?? null;
+        state.appliedConnection = model.connection;
     }
 }
 
@@ -368,11 +400,16 @@ export async function syncAcpSessionModel(
  * option depends on the model. A session the provider opens later gets the model, then the
  * effort, through the same `startSession()` hook.
  */
-export async function syncAcpSessionEffort(model: AcpLanguageModelLike, effort: string | undefined): Promise<AcpEffortApplyResult> {
+export async function syncAcpSessionEffort(
+    model: AcpLanguageModelLike,
+    effort: string | undefined,
+    options?: { exact: boolean }
+): Promise<AcpEffortApplyResult> {
     const state = pinFor(model);
     state.effort = effort;
+    state.exactEffort = options?.exact;
     if (!effort || !model.sessionId) return 'unsupported';
-    return applyAcpSessionEffort(model, effort);
+    return applyAcpSessionEffort(model, effort, options?.exact);
 }
 
 /**

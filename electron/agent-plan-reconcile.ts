@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { persistedPlanMode, planMode } from '../mobile-gateway/src/zcode-acp/plan-mode.ts';
 import { agentMode, permissionIds, permissionMetadata, permissionState, validPlanTransition, type AgentBinding } from './agent-context';
@@ -14,10 +15,9 @@ export function agentSettingsView(thread: ChatThread, live?: AcpLanguageModelLik
             ? findModelConfigOption(live.sessionResponse)
             : undefined;
     const offered = new Set(selector ? optionValues(selector) : []);
-    return {
+    const view = {
         id: thread.id,
         model: thread.model,
-        ...(enabled && offered.size ? { selectableModels: enabled.filter(id => id === 'default' || offered.has(id)) } : {}),
         agentContextMode: agentMode(meta),
         reasoningEffort: meta.agentEffort ?? null,
         permissionPreset: meta.agentPermission ?? null,
@@ -27,11 +27,20 @@ export function agentSettingsView(thread: ChatThread, live?: AcpLanguageModelLik
         options: meta.agentOptions ?? [],
         efforts: meta.agentEfforts ?? [],
     };
+    // An opaque equality token over persisted public state, also valid after a restart
+    // or writes by older clients. Never use agentSettingsVersion (contains credentials).
+    const settingsRevision = createHash('sha256').update(JSON.stringify([thread.workspaceId, view])).digest().readUIntBE(0, 6);
+    return {
+        ...view,
+        settingsRevision,
+        ...(enabled && offered.size ? { selectableModels: enabled.filter(id => id === 'default' || offered.has(id)) } : {}),
+    };
 }
 
 /** Missing conditions preserve old clients. Explicit null means “I observed an unbound thread”. */
 export function matchesAgentSettings(thread: ChatThread, input: Record<string, unknown>) {
-    const { agentPermissionRevision, agentBinding } = agentSettingsView(thread);
+    const { agentPermissionRevision, agentBinding, settingsRevision } = agentSettingsView(thread);
+    if (Object.hasOwn(input, 'expectedSettingsRevision') && input.expectedSettingsRevision !== settingsRevision) return false;
     if (Object.hasOwn(input, 'expectedPermissionRevision') && input.expectedPermissionRevision !== agentPermissionRevision) return false;
     if (!Object.hasOwn(input, 'expectedAgentBinding')) return true;
     const expected = input.expectedAgentBinding as Partial<AgentBinding> | null;
@@ -49,6 +58,7 @@ export function agentSettingsVersion(thread: ChatThread, provider: Provider) {
         meta.agentPermissionBeforePlan,
         meta.agentPermissionRevision,
         meta.agentOptions,
+        meta.agentEfforts,
         meta.agentEffort,
         provider.id,
         provider.type,

@@ -36,13 +36,8 @@ func (s *Server) compactManualGo(ctx context.Context, threadID, model string) (i
 	if !s.idleFor("COMPACT") {
 		return 0, nil, "compact: Node up"
 	}
-	release, waiter, acquired := turns.TryAcquireThreadCompaction(threadID)
+	release, _, acquired := turns.TryAcquireThreadCompaction(threadID)
 	if !acquired {
-		log.Printf("[ManualCompact] thread %s: compaction already in flight; waiting", threadID)
-		select {
-		case <-waiter:
-		case <-ctx.Done():
-		}
 		o := jsonx.NewObject()
 		o.Set("success", false)
 		o.Set("compactedCount", 0)
@@ -80,6 +75,15 @@ func (s *Server) planCompactManual(ctx context.Context, threadID, model string) 
 		return nil, 0, nil, why
 	}
 	db := s.DB()
+	// The Node owner serializes managed turns, settings and compactions, even
+	// while parked. Never create a Go summary for an agent's native history.
+	if db != nil {
+		var mode string
+		err := db.QueryRowContext(ctx, `SELECT COALESCE(json_extract(metadata, '$.agentContextMode'), '') FROM chat_threads WHERE id = ?`, threadID).Scan(&mode)
+		if err != nil || mode == "native" || mode == "alma" {
+			return node("managed agent compact")
+		}
+	}
 	if isZcodeAcpThreadForCompact(db, threadID, model) {
 		// ZCode 会话的手动压缩在 Node 走原生 `session/compact`（直接压缩底层 ZCode 会话），
 		// 不用 Go 起 `#alma-summary-*` 子会话做二次摘要。

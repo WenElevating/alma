@@ -9,9 +9,12 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { createACPProvider } from '@mcpc-tech/acp-ai-provider';
 import { loadAcpSdk } from './acp-sdk';
+import { invalidateAcpModelReadback } from './acp-session-model';
 import { type AcpCompactionStatus, acpCompactionStatus, isAcpCompactionStatusOnly } from './acp-compaction-status';
+import { hasManualCompact, nativeStatus } from './agent-native-compact';
 import { isAcpProgressTick } from './acp-progress-tick';
 import { acpContextWindowKey, claudeCodeSessionMeta, isClaudeCodeAcp, reportedWindowFromSessionUpdate } from './acp-context-window';
 import { recordReportedContextWindow } from './contextLimits';
@@ -544,6 +547,38 @@ class ACPSessionManager {
         return `${threadId}:${providerId}`;
     }
 
+    /** Codex may advertise commands before session/new or session/resume replies. The
+     * normal handler replaces this one after init. Never replay tools or chat history. */
+    private captureInitialCodexCommands(key: string, session: ACPSession) {
+        const raw = session.provider.languageModel() as unknown as {
+            client?: { setSessionUpdateHandler?(fn: (params: ACPSessionUpdateNotification) => void): void };
+            connection?: unknown;
+            sessionId?: string;
+            startSession(tools?: unknown[]): Promise<void>;
+        };
+        const start = raw.startSession.bind(raw);
+        raw.startSession = async tools => {
+            const { client, connection } = raw;
+            if (raw.sessionId || !connection || !client?.setSessionUpdateHandler) return start(tools);
+            const current = () => this.sessions.get(key) === session && raw.client === client && raw.connection === connection;
+            const early = new Map<string, ACPAvailableCommand[]>();
+            let ready = false;
+            session.availableCommands = [];
+            session.handlerSetUp = false;
+            client.setSessionUpdateHandler(({ sessionId, update }) => {
+                if (!sessionId || update?.sessionUpdate !== 'available_commands_update' || !current()) return;
+                const commands = Array.isArray(update.availableCommands) ? update.availableCommands : [];
+                if (!ready) {
+                    if (early.has(sessionId) || early.size < 4) early.set(sessionId, commands);
+                } else if (raw.sessionId === sessionId) session.availableCommands = commands;
+            });
+            await start(tools);
+            ready = true;
+            if (current() && raw.sessionId) session.availableCommands = early.get(raw.sessionId) ?? [];
+            early.clear();
+        };
+    }
+
     /**
      * Set up session update handler to capture available commands
      * Must be called AFTER initSession() has been called on the provider
@@ -591,6 +626,35 @@ class ACPSessionManager {
                 const agyFolder = isAgyCommand(session.config.agent?.command ?? session.config.command) ? new AgySubagentFolder() : null;
                 session.agyFolder = agyFolder ?? undefined;
                 client.sessionUpdate = (params: ACPSessionUpdateNotification) => {
+                    if (
+                        params?.sessionId && params.sessionId === internalModel.sessionId && params.update &&
+                        this.sessions.get(sessionKey) === session && client === internalModel.client &&
+                        (session.config.agent?.command ?? session.config.command) === 'codex-acp'
+                    ) {
+                        if (params.update.sessionUpdate === 'available_commands_update') {
+                            session.availableCommands = Array.isArray(params.update.availableCommands) ? params.update.availableCommands : [];
+                        }
+                        const status = nativeStatus(session, params.update);
+                        if (status) {
+                            if (hasManualCompact(session)) return Promise.resolve();
+                            this.compactionStatusCallback?.(session.config.requestThreadId || session.threadId,
+                                status === 'failed' ? { kind: status, text: 'Compaction failed' } : { kind: status });
+                        }
+                    }
+                    if (
+                        (params?.update?.sessionUpdate === 'config_option_update' || params?.update?.sessionUpdate === 'current_mode_update') &&
+                        session.config.agentContextMode &&
+                        params.sessionId &&
+                        params.sessionId === internalModel.sessionId &&
+                        this.sessions.get(sessionKey) === session &&
+                        client === internalModel.client
+                    ) {
+                        // A duplicate notification can arrive just after a setter's authoritative reply.
+                        const configChanged = params.update.sessionUpdate === 'config_option_update';
+                        if (!configChanged || !isDeepStrictEqual(params.update.configOptions, internalModel.sessionResponse?.configOptions)) {
+                            invalidateAcpModelReadback(internalModel, configChanged);
+                        }
+                    }
                     // A replaced provider may still deliver frames for the same resumed ID.
                     // Only the live, managed ZCode instance owns this thread's plan overlay.
                     if (
@@ -787,7 +851,9 @@ class ACPSessionManager {
 
                         // Handle available_commands_update before passing to original handler
                         if (notification.update?.sessionUpdate === 'available_commands_update') {
-                            const commands = notification.update.availableCommands || [];
+                            if (session.config.agentContextMode && (!notification.sessionId || notification.sessionId !== internalModel.sessionId ||
+                                this.sessions.get(sessionKey) !== session || client !== internalModel.client)) return;
+                            const commands = Array.isArray(notification.update.availableCommands) ? notification.update.availableCommands : [];
                             console.log(
                                 `[ACP] Received available commands update for ${sessionKey}:`,
                                 commands.map(c => c.name)
@@ -1182,7 +1248,7 @@ class ACPSessionManager {
             | undefined;
         const model = provider?.languageModel?.();
         // ACPLanguageModel keeps the ClientSideConnection on the model instance (`connection`), not on the provider.
-        const conn = model?.connection ?? (session?.provider as unknown as { connection?: typeof model.connection })?.connection;
+        const conn = model?.connection ?? (session?.provider as unknown as { connection?: NonNullable<typeof model>['connection'] })?.connection;
         if (!conn || typeof conn.extMethod !== 'function') return undefined;
         return conn.extMethod(method, params);
     }
@@ -1373,6 +1439,9 @@ class ACPSessionManager {
 
         if (config.agentContextMode) {
             installAgentSession(provider.languageModel(), config.savedAgentSession, config.agentContextMode === 'native');
+            if (config.agentContextMode === 'native' && (config.agent?.command ?? config.command) === 'codex-acp') {
+                this.captureInitialCodexCommands(sessionKey, session);
+            }
             if (config.agentContextMode === 'native') protectNativeInput(provider.languageModel(), threadId);
         }
         this.sessions.set(sessionKey, session);

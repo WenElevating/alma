@@ -5,6 +5,27 @@ import { describe, expect, it } from 'vitest';
 import { isZcodeAcpThread, resolveZcodeCliEntry, runZcodeNativeCompact, ZCODE_NATIVE_COMPACT_TIMEOUT_MS } from './zcode-native-compact';
 
 describe('runZcodeNativeCompact', () => {
+    it.each(['node', 'go', 'temp'])('keeps a %s bridge timeout after dispatch uncertain', async source => {
+        const failure = { ok: false, code: 'failed', error: 'session/compact timed out' };
+        const out = await runZcodeNativeCompact({ threadId: 't1', zcodeSessionId: 's', cwd: '/tmp/ws' }, {
+            nodeExt: async () => source === 'node' ? failure : undefined,
+            goExt: async () => source === 'go' ? { found: true, result: failure } : undefined,
+            resolveZcodeEntry: () => __filename,
+            tempCompact: async () => ({ attempted: true, ok: false, code: failure.code, message: failure.error }),
+        });
+        expect(out).toMatchObject({ attempted: true, ok: false, code: 'outcome_unknown' });
+    });
+
+    it.each([{}, { found: true }, { found: true, result: {} }, { ok: true, state: 'failed' }])('does not repeat an ambiguous dispatch %j', async raw => {
+        let retries = 0;
+        const out = await runZcodeNativeCompact({ threadId: 't1' }, {
+            nodeExt: async () => raw,
+            goExt: async () => { retries++; return { ok: true }; },
+        });
+        expect(retries).toBe(0);
+        expect(out).toMatchObject({ attempted: true, ok: false, code: 'outcome_unknown' });
+    });
+
     it('uses the Go live bridge when available and unwraps ok result with tokens', async () => {
         const calls: string[] = [];
         const out = await runZcodeNativeCompact(

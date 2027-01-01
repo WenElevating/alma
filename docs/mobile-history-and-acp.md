@@ -94,3 +94,29 @@
 | `DSH_ALMA_BACKGROUND_PREPARATION` | 准备时锁定输入框并恢复 60 ms 等待 |
 
 宿主启动时设置 `ALMA_DISABLE_AGENT_CONFIRM=1` 可回退到完整设置流程，原有绑定与权限修订检查仍保留。上线前分别检查新旧端组合、真实 Agent 冷启动、移动网络切换、前后台恢复和公网 Relay。
+
+## 受管会话的模型、思考强度与手动压缩
+
+升级同一构建的 Go、Node、DSH 补丁与 ZCode 桥，再更新小鲸。直连客户端按 `GET /api/threads/:id/agent-settings` 返回的能力选择路径。旧桌面继续使用同步接口。新版设置仍走条件 PUT，压缩回执仅对通过 Go 验证的原配对、可见的 native 线程开放。
+
+| 场景 | 验收依据 |
+| --- | --- |
+| 设置与发送 | `settingsRevision` 只比较相等性。切换、首发、插话和队列投递应携带已读修订。另一端修改设置后，旧消息必须在写入前被拒绝。无指定强度显示“跟随 Agent”。同会话只改强度时检查底层调用次数和下一轮实际档位。 |
+| 受理 | `controlCapabilities.compact.available` 和 `compactOperations` 均开启时，向 `POST /api/threads/:id/operations` 提交 `kind=compact`、随机 `operationId` 和 `expectedSettingsRevision`。202 只证明已登记。同号同内容返回已有记录，不同内容冲突。 |
+| 断线与重启 | `thread_operation_updated` 只触发原配对按原号 GET。线程快照、无编号广播和历史刷新不能确认本机操作成功。切后台、杀掉手机进程再恢复，核对原号并检查仅一次原生调用。 |
+| 无法确认 | 桌面重启时，未开始的请求返回 `not_dispatched`。已开始的请求有对应原生标记才恢复成功。证据缺失时保留 `unknown` 并阻止原线程继续写入，可新开会话。不要手工删锁或重发。终态详情和去重记录分别在后续受理时清理超过 7 天和 30 天的内容。 |
+
+ZCode 优先复用持有原会话的桥。DSH 须在当前连接上声明压缩扩展，Codex 须声明 `/compact`，并返回同一项的结构化开始和完成事件及正常的轮次结束。其他 native 会话缺少能力时保持禁用。Alma 管理历史的摘要另行展示。真实长会话验收应核对压缩前后的原生会话 ID、上下文用量和下一轮上下文，单独统计受理、执行、恢复和失败耗时。
+
+在 Alma 根目录运行 `pnpm build:server` 后执行 `node scripts/test-agent-controls.mjs`。它使用隔离数据库和模拟的 Go 身份、ZCode 桥，覆盖 HTTP、WebSocket、重复提交、抢写、过期发送、配对隔离和重启恢复。
+
+可选的离线联调使用本机已安装的 CLI 和临时用户目录。未设置对应环境变量时跳过该项。
+
+| 环境变量与入口 | 检查内容 |
+| --- | --- |
+| `ALMA_TEST_DSH_CLI` 指向 DSH 的 `lib/bin.js`，运行 `pnpm exec vitest run electron/dsh-acp-control.test.ts` | 在 DSH 0.2.0-rc.2 模拟模型流式回复。检查空会话、非所属会话、切换模型和强度、实际写入摘要，以及下一轮用摘要替代原长文。 |
+| `ALMA_TEST_CODEX_ACP` 指向 `@agentclientprotocol/codex-acp` 的 `dist/index.js`，运行 `pnpm exec vitest run electron/acp-session-lifecycle.test.ts -t "keeps the selected model"` | 使用真实 ACP 客户端和 Codex ACP 2.18、模拟 app-server。检查只派发一次压缩，同会话下一轮收到选定的模型和强度。标准 v1 的开始帧是名为 `Compact conversation` 的 `think` 工具，完成帧可能只有同一工具 ID 和状态。 |
+
+这些检查覆盖协议和本地状态。正式放量前仍需用真实模型、Android 设备和外网链路分别验收。
+
+启动时设置 `ALMA_DISABLE_COMPACT_OPERATIONS=1` 停止受理新的异步压缩，原号仍可查询。`ALMA_DISABLE_DSH_COMPACT=1` 和 `ALMA_DISABLE_CODEX_COMPACT=1` 可分别关闭对应手动通道。回退前核对所有在途操作，保留原数据库。

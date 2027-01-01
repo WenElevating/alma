@@ -130,6 +130,7 @@ type clientFrame struct {
 	Data struct {
 		ThreadID               string          `json:"threadId"`
 		ExpectedCronGeneration json.RawMessage `json:"expectedCronGeneration"`
+		SettingsRevision       json.RawMessage `json:"expectedSettingsRevision"`
 		UserMessage            json.RawMessage `json:"userMessage"`
 		UserMessageMetadata    json.RawMessage `json:"userMessageMetadata"`
 		RetryOfMessageID       json.RawMessage `json:"retryOfMessageId"`
@@ -166,6 +167,9 @@ func controlOf(msg []byte, decision string) (kind string, f *clientFrame) {
 		}
 		return "stop", &cf
 	case "steer_generation", "generate_response":
+		if len(cf.Data.SettingsRevision) > 0 {
+			return "", nil // Node must check settings before folding or superseding.
+		}
 		branch := truthy(cf.Data.RetryOfMessageID) || truthy(cf.Data.ReplaceMessageID) || string(cf.Data.Regenerate) == "true"
 		if branch && decision == genreg.DecisionSupersede && !truthy(cf.Data.Source) {
 			return "supersede", &cf

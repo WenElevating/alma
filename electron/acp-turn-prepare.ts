@@ -20,9 +20,11 @@ import {
     type AgentBinding,
 } from './agent-context';
 import { AgentLifecycleError, AgentPrepareReporter, agentInitBudgetMs, toAgentLifecycleError, withAgentInitBudget } from './agent-lifecycle';
+import { canReuseAgentSettings } from './agent-preparation';
 import { isAgyCommand, isDshCommand, resolveAcpLaunch } from './acp-launch';
 import {
     acpSupportsFast,
+    findModelConfigOption,
     findThoughtLevelConfigOption,
     getAcpCurrentModel,
     getAcpEffortValues,
@@ -153,7 +155,7 @@ export async function prepareAcpAgentForTurn(input: AcpTurnPrepareInput, deps: A
         // The CLI's own `agy acp` too: its ids are what it listed, and the first word
         // of one is another model or none (Discord: 思维怪怪). Same for `dsh` whose
         // option values are opaque JSON tuples `["provider","model"]` (X: @CNSA0422).
-        const keepsModelId = isAgyCommand(provider.acpCommand) || isDshCommand(provider.acpCommand) || modelId.startsWith('[');
+        const keepsModelId = acpConfig.agentContextMode || isAgyCommand(provider.acpCommand) || isDshCommand(provider.acpCommand) || modelId.startsWith('[');
         let normalizedModelId = modelId;
         if (!keepsModelId && (modelId.includes('(') || /^[A-Z]/.test(modelId))) {
             // Extract the first word and lowercase it
@@ -163,6 +165,7 @@ export async function prepareAcpAgentForTurn(input: AcpTurnPrepareInput, deps: A
 
         const acpModel = acpProvider.languageModel();
         const rawModel = acpModel as unknown as AcpLanguageModelLike;
+        const selector = findModelConfigOption(rawModel.sessionResponse);
         reporter.stage('model');
         if (isAgyAcp && !usesModelConfigOption(rawModel)) {
             // Older agy-acp builds have no session/set_model and omit configOptions from
@@ -178,9 +181,8 @@ export async function prepareAcpAgentForTurn(input: AcpTurnPrepareInput, deps: A
                 }
             }
         } else {
-            // Push the selected model to the agent on every turn (a reused, persisted session
-            // never re-runs the provider's own session setup, so a mid-thread switch would
-            // otherwise never reach the agent). Current Claude Code adapters only accept a
+            // Reuse a managed setting only with a matching, live readback. Otherwise push
+            // the model on every turn. Current Claude Code adapters only accept a
             // model through the "model" config option (session/set_config_option) — they no
             // longer implement session/set_model, which is all acp-ai-provider's setModel()
             // speaks — so syncAcpSessionModel picks the method the agent advertised and
@@ -188,7 +190,11 @@ export async function prepareAcpAgentForTurn(input: AcpTurnPrepareInput, deps: A
             // handed to languageModel(id): the provider would replay it via session/set_model
             // when it opens a new session, which config-option agents reject (failing the turn).
             try {
-                const method = await syncAcpSessionModel(rawModel, normalizedModelId);
+                const current = acpConfig.agentContextMode && acpSessionManager.getSession(threadId, provider.id);
+                const reuse = !!current && !!agentMeta && canReuseAgentSettings({
+                    raw: rawModel, model: normalizedModelId, config: acpConfig, current, meta: agentMeta, resetting: false,
+                });
+                const method = await syncAcpSessionModel(rawModel, normalizedModelId, { acceptSessionReadback: reuse, requireReadback: !!acpConfig.agentContextMode });
                 console.log(
                     `[ACP] Session model: requested "${normalizedModelId}" via ${method}; agent reports "${getAcpCurrentModel(rawModel) ?? 'unknown'}"`
                 );
@@ -207,9 +213,10 @@ export async function prepareAcpAgentForTurn(input: AcpTurnPrepareInput, deps: A
             const confirmed = acpConfig.agentContextMode ? agentMeta?.agentEffort : undefined;
             const requestedEffort = confirmed === null ? undefined : typeof confirmed === 'string' ? confirmed : reasoningEffort;
             try {
-                const applied = await syncAcpSessionEffort(rawModel, requestedEffort);
+                const applied = await syncAcpSessionEffort(rawModel, requestedEffort, { exact: typeof confirmed === 'string' });
                 if (applied === 'config_option') console.log(`[ACP] Session effort: applied "${requestedEffort}"`);
             } catch (effortError) {
+                if (typeof confirmed === 'string') throw effortError;
                 console.warn(`[ACP] Could not set session effort "${requestedEffort}":`, effortError);
             }
             try {
@@ -224,8 +231,12 @@ export async function prepareAcpAgentForTurn(input: AcpTurnPrepareInput, deps: A
         }
 
         if (acpConfig.agentContextMode) {
-            if (!rawModel.sessionId || (modelId !== 'default' && getAcpCurrentModel(rawModel) !== normalizedModelId))
-                throw new Error('Agent model not confirmed');
+            const verifyModel = () => {
+                const current = selector ? findModelConfigOption(rawModel.sessionResponse)?.currentValue : getAcpCurrentModel(rawModel);
+                if (modelId !== 'default' && current !== normalizedModelId) throw new Error('Agent model not confirmed');
+            };
+            verifyModel();
+            if (!rawModel.sessionId) throw new Error('Agent model not confirmed');
             if (acpConfig.savedAgentSession && acpConfig.savedAgentSession !== rawModel.sessionId) throw new Error('Agent could not resume');
             reporter.stage('permission');
             let state: ReturnType<typeof permissionState>;
@@ -254,6 +265,7 @@ export async function prepareAcpAgentForTurn(input: AcpTurnPrepareInput, deps: A
                     throw new Error('Agent permissions changed');
             }
             reporter.stage('verify');
+            verifyModel();
             if (agentMeta?.agentEffort && findThoughtLevelConfigOption(rawModel.sessionResponse)?.currentValue !== agentMeta.agentEffort)
                 throw new Error('Agent effort changed');
             const storedOptions = Array.isArray(agentMeta?.agentOptions) ? agentMeta.agentOptions : [];

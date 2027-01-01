@@ -3,8 +3,10 @@ package server
 import (
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 
+	"github.com/yetone/alma/server-go/internal/mobilerelay"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
 	"github.com/yetone/alma/server-go/internal/proxy"
 )
@@ -34,11 +36,21 @@ func proxyLiveDeliveryThread(r *http.Request) string {
 	return tid
 }
 
+var agentControlRoute = regexp.MustCompile(`^/api/threads/[^/]+/(agent-settings(/reconcile)?|operations(/[a-fA-F0-9-]+)?)$`)
+
 // proxyLiveDeliveryHeaders attaches the trusted bridge secret and the live
 // Node-less Go turn's assistant message storage ID when a thread delivery
 // request (e.g. on-device TTS send-voice or a relative path) defers to Node.
 func (s *Server) proxyLiveDeliveryHeaders(r *http.Request) http.Header {
-	if s == nil || s.turns == nil || s.Secret == "" {
+	if s == nil || s.Secret == "" || r == nil {
+		return nil
+	}
+	// Only a verified tunnel may provide receipt ownership. The reverse
+	// proxy strips any client-supplied bridge secret before this point.
+	if agentControlRoute.MatchString(r.URL.Path) && mobilerelay.FromPhone(r, s.Secret) && mobilerelay.PairingOf(r) != "" {
+		return http.Header{nodebridge.SecretHeader: {s.Secret}}
+	}
+	if s.turns == nil {
 		return nil
 	}
 	threadID := proxyLiveDeliveryThread(r)

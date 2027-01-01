@@ -238,6 +238,7 @@ export class RelayE2EResponder {
     private hold: (socket: WebSocket) => void;
     private lan: (() => { port: number; hosts: string[] } | null) | undefined;
     private phoneProof: string | undefined;
+    private readonly pairing: string;
 
     constructor(opts: {
         code: string;
@@ -261,6 +262,7 @@ export class RelayE2EResponder {
     }) {
         this.localPort = opts.localPort;
         this.phoneProof = opts.phoneProof || undefined;
+        this.pairing = createHash('sha256').update(opts.code).digest('hex').slice(0, 32);
         this.drain = opts.drain ?? (() => Promise.resolve());
         this.hold = opts.hold ?? (() => {});
         this.lan = opts.lan;
@@ -491,7 +493,7 @@ export class RelayE2EResponder {
                     wantsETagHeader = value === '1';
                     continue;
                 }
-                if (k === 'host' || k === 'connection' || k === 'content-length' || k === 'accept-encoding' || k === 'x-alma-phone-proof') continue;
+                if (k === 'host' || k === 'connection' || k === 'content-length' || k === 'accept-encoding' || k === 'x-alma-phone-proof' || k === 'x-alma-pairing') continue;
                 if (typeof value === 'string') headers[k] = value;
             }
             const ifNoneMatch = headers['if-none-match'];
@@ -504,7 +506,10 @@ export class RelayE2EResponder {
             // no client's ETag ever saved a byte through the tunnel. An
             // explicit Cache-Control stops fetch from adding its own.
             if ((headers['if-none-match'] || headers['if-modified-since']) && !headers['cache-control']) headers['cache-control'] = 'max-age=0';
-            if (this.phoneProof) headers['x-alma-phone-proof'] = this.phoneProof;
+            if (this.phoneProof) {
+                headers['x-alma-phone-proof'] = this.phoneProof;
+                headers['x-alma-pairing'] = this.pairing;
+            }
 
             const owner = handoffOwner(req.path);
             const inProcess = !owner && (req.path === HANDOFF_APPROVAL_PATH || req.path === HANDOFF_QUESTION_PATH);

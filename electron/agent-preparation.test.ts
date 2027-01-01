@@ -3,6 +3,7 @@ import type { ChildProcess } from 'node:child_process';
 import { describe, expect, it, vi } from 'vitest';
 import { loadAcpSdk } from './acp-sdk';
 import { AgentStages, prepareAgent, validAgentEffort } from './agent-preparation';
+import { invalidateAcpModelReadback, type AcpConfigOption } from './acp-session-model';
 
 /** A local, idle ACP provider with a confirmed permission and a live child. */
 function fixture() {
@@ -39,6 +40,120 @@ function fixture() {
 }
 
 describe('Agent preparation', () => {
+    it('reports each completed stage without letting a failed progress subscriber break a settings write', async () => {
+        const { input } = fixture();
+        const onStage = vi.fn((stage: string) => {
+            if (stage === 'model') throw new Error('subscriber disconnected');
+        });
+        const stages = new AgentStages(onStage);
+        await prepareAgent({ ...input, confirm: false, stages });
+        expect(onStage.mock.calls.flat()).toEqual(['initialize', 'model', 'effort', 'permission']);
+        expect(Object.keys(stages.ms)).toEqual(onStage.mock.calls.flat());
+    });
+
+    async function warmAgent() {
+        const { input, raw } = fixture();
+        const options = (model: string, effort: string): AcpConfigOption[] => [
+            { id: 'model', currentValue: model, options: [{ value: 'model' }, { value: 'other' }] },
+            { id: 'reasoning_effort', currentValue: effort, options: [{ value: 'low' }, { value: 'high' }] },
+        ];
+        const set = vi.fn(async ({ configId, value }: { configId: string; value: string }) => ({
+            // ZCode reselecting the same model resets its level.
+            configOptions: configId === 'model' ? options(value, 'low') : options('model', value),
+        }));
+        const response = Object.assign(raw.sessionResponse, { configOptions: options('other', 'low') });
+        Object.assign(raw.connection, { setSessionConfigOption: set });
+        const client = { __almaSessionUpdatePatched: true };
+        Object.assign(raw, { client });
+        const initial = await prepareAgent({ ...input, confirm: false, permission: undefined });
+        if (initial.reused) throw new Error('Expected settings write');
+        const meta = { ...initial.permissions, agentEfforts: initial.efforts, agentEffort: initial.confirmed };
+        set.mockClear();
+        return { request: { ...input, confirm: false, effort: 'high', meta }, response, client, set, options };
+    }
+
+    it('changes only the exact effort on a proven warm session and leaves the same permission alone', async () => {
+        const { request, set } = await warmAgent();
+        const result = await prepareAgent(request);
+        expect(result).toMatchObject({ confirmed: 'high', efforts: ['low', 'high'], permissions: { agentPermission: 'build' } });
+        expect(set).toHaveBeenCalledExactlyOnceWith({ sessionId: 's', configId: 'reasoning_effort', value: 'high' });
+        expect(request.raw.connection.setSessionMode).not.toHaveBeenCalled();
+        await prepareAgent({ ...request, meta: { ...request.meta, agentEffort: 'high' } });
+        expect(set).toHaveBeenCalledTimes(1);
+    });
+
+    it('never confirms stale settings after an unsolicited configuration change, then rechecks by explicit write', async () => {
+        const { request, set } = await warmAgent();
+        invalidateAcpModelReadback(request.raw);
+        const confirm = { ...request, confirm: true, effort: 'low' };
+        await expect(prepareAgent(confirm)).rejects.toThrow('Live Agent settings changed');
+        expect(set).not.toHaveBeenCalled();
+        await prepareAgent({ ...confirm, confirm: false });
+        expect(set).toHaveBeenCalledExactlyOnceWith({ sessionId: 's', configId: 'model', value: 'model' });
+        await expect(prepareAgent(confirm)).resolves.toEqual({ reused: true });
+    });
+
+    it('does not treat an earlier readback as first-send confirmation on a replaced client', async () => {
+        const { request, set, client } = await warmAgent();
+        Object.assign(request.raw, { client: { ...client } });
+        await expect(prepareAgent({ ...request, confirm: true, effort: 'low' })).rejects.toThrow('Live Agent settings changed');
+        expect(set).not.toHaveBeenCalled();
+    });
+
+    it('never exits a plan that arrived during an effort-only write', async () => {
+        const { request, set, options } = await warmAgent();
+        set.mockImplementationOnce(async () => {
+            request.raw.sessionResponse.modes.currentModeId = 'plan';
+            return { configOptions: options('model', 'high') };
+        });
+        await expect(prepareAgent(request)).rejects.toThrow('Permission changed');
+        expect(request.raw.connection.setSessionMode).not.toHaveBeenCalled();
+    });
+
+    it('does not publish an unconfirmed effort when a settings response arrives on a replaced connection with the same session id', async () => {
+        const { request, set, options } = await warmAgent();
+        set.mockImplementationOnce(async () => {
+            request.raw.connection = { ...request.raw.connection };
+            return { configOptions: options('model', 'high') };
+        });
+        await expect(prepareAgent(request)).rejects.toThrow('Agent binding changed');
+        expect(request.raw.connection.setSessionMode).not.toHaveBeenCalled();
+    });
+
+    it.each(['connection', 'client', 'handler', 'catalog', 'permission', 'launch', 'local'])('revalidates the model when %s invalidates the readback', async change => {
+        const { request, response, client, set } = await warmAgent();
+        if (change === 'connection') request.raw.connection = { ...request.raw.connection };
+        if (change === 'client') Object.assign(request.raw, { client: { ...client } });
+        if (change === 'handler') client.__almaSessionUpdatePatched = false;
+        if (change === 'catalog') response.configOptions[0].options?.pop();
+        if (change === 'permission') request.meta.agentOptions = ['build'];
+        if (change === 'launch') request.config.cwd = 'other';
+        if (change === 'local') response.configOptions = structuredClone(response.configOptions);
+        await prepareAgent(request);
+        expect(set).toHaveBeenNthCalledWith(1, { sessionId: 's', configId: 'model', value: 'model' });
+    });
+
+    it('does not turn a stale selection into another effort after switching models', async () => {
+        const { request, set } = await warmAgent();
+        await expect(prepareAgent({ ...request, model: 'other', effort: 'medium' })).rejects.toThrow('Effort mismatch');
+        expect(set).toHaveBeenCalledExactlyOnceWith({ sessionId: 's', configId: 'model', value: 'other' });
+        expect(request.raw.connection.setSessionMode).not.toHaveBeenCalled();
+    });
+
+    it.each(['model', 'effort'])('does not confirm a managed %s from a local fallback when the adapter omitted configOptions', async target => {
+        const { request, set } = await warmAgent();
+        set.mockResolvedValueOnce({} as never);
+        await expect(prepareAgent({ ...request, model: target === 'model' ? 'other' : 'model' })).rejects.toThrow();
+        expect(request.raw.connection.setSessionMode).not.toHaveBeenCalled();
+    });
+
+    it('rejects an effort response that silently changes the selected model', async () => {
+        const { request, set, options } = await warmAgent();
+        set.mockResolvedValueOnce({ configOptions: options('other', 'high') });
+        await expect(prepareAgent(request)).rejects.toThrow('Model mismatch');
+        expect(request.raw.connection.setSessionMode).not.toHaveBeenCalled();
+    });
+
     it('validates a matching live binding without starting or rewriting it', async () => {
         const { input, raw, start, verify } = fixture();
         expect(await prepareAgent(input)).toEqual({ reused: true });
@@ -233,19 +348,24 @@ describe('Agent preparation', () => {
         await expect(prepareAgent(input)).rejects.toThrow('Live Agent settings changed');
     });
 
-    it('verifies unset DSH effort through the real SDK with no second session or setting RPC', async () => {
-        // The fixture accepts only initialize and session/new. No real profile, credentials or prompt.
-        const script = `require('node:readline').createInterface({input: process.stdin}).on('line', line => {
-            const {method, id} = JSON.parse(line);
+    it('verifies unset DSH effort and changes only effort through the real SDK', async () => {
+        // No real profile, credentials or prompt. Reject every model or permission setter.
+        const script = `const configOptions = currentValue => [
+            {id:'reasoning_effort', name:'Effort', type:'select', currentValue,
+                options:['','low','high','max'].map(value => ({value, name:value || 'Default'}))},
+            {id:'model', name:'Model', type:'select', currentValue:'model', options:[{value:'model', name:'Model'}]},
+        ];
+        require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+            const {method, id, params} = JSON.parse(line);
             if (id === undefined) return;
             const result = method === 'initialize'
                 ? {protocolVersion: 1, agentCapabilities: {}, authMethods: []}
                 : method === 'session/new' ? {
                     sessionId: 's', models: {currentModelId: 'model', availableModels: [{modelId: 'model', name: 'Model'}]},
-                    configOptions: [{id:'reasoning_effort', name:'Effort', type:'select', currentValue:'',
-                        options:['','low','high','max'].map(value => ({value, name:value || 'Default'}))}],
+                    configOptions: configOptions(''),
                     modes: {currentModeId: 'build', availableModes: [{id: 'build', name: 'Build'}, {id: 'plan', name: 'Plan'}]}
-                } : null;
+                } : method === 'session/set_config_option' && params.sessionId === 's' && params.configId === 'reasoning_effort' && params.value === 'max'
+                    ? {configOptions: configOptions('max')} : null;
             const reply = result ? {result} : {error:{code:-32601, message:'Unexpected setting RPC'}};
             console.log(JSON.stringify({jsonrpc:'2.0',id,...reply}));
         });`;
@@ -259,6 +379,8 @@ describe('Agent preparation', () => {
         };
         const start = vi.fn(async () => {
             await raw.initSession();
+            // This is the flag set by the session manager's separately tested update hook.
+            raw.client!.__almaSessionUpdatePatched = true;
         });
         const current = { config, handlerSetUp: false, activePrompts: 0 };
         const { input } = fixture();
@@ -274,6 +396,10 @@ describe('Agent preparation', () => {
             option.currentValue = 'high';
             await expect(prepareAgent(request)).rejects.toThrow('Live Agent settings changed');
             expect(start).toHaveBeenCalledTimes(1);
+            option.currentValue = '';
+            const write = await prepareAgent({ ...request, confirm: false, effort: 'max' });
+            expect(write).toMatchObject({ confirmed: 'max', sessionId: 's' });
+            await expect(prepareAgent({ ...request, effort: 'max', meta: { ...meta, agentEffort: 'max' } })).resolves.toEqual({ reused: true });
         } finally {
             const child = raw.agentProcess;
             const exit = child && child.exitCode === null && child.signalCode === null ? once(child, 'exit') : undefined;

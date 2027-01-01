@@ -150,6 +150,15 @@ func (s *Server) parkHold(ctx context.Context) string {
 	if n := s.park.inflight.Load(); n > 0 {
 		return fmt.Sprintf("%d request(s) to Node open", n)
 	}
+	// A 202 ends the HTTP request while the native agent still owns its work.
+	// A crashed child's journal cannot keep a replacement up indefinitely.
+	if db := s.DB(); db != nil {
+		var active int
+		if db.QueryRowContext(ctx, `SELECT 1 FROM agent_compact_operations WHERE held=1 AND state IN ('accepted','running') AND updatedAt>? LIMIT 1`,
+			time.Now().Add(-12*time.Minute).UnixMilli()).Scan(&active) == nil {
+			return "native compaction running"
+		}
+	}
 	if s.Threads != nil {
 		if g := s.Threads.Gen(); g != nil {
 			if ids := g.BusyIDs(); len(ids) > 0 {

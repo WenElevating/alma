@@ -34,12 +34,15 @@ func requestTiming(trace, path string, status int, headers, elapsed time.Duratio
 		switch suffix {
 		case "":
 			resource = "history"
-		case "agent-settings", "context-usage", "subagent-runs":
+		case "agent-settings", "context-usage", "subagent-runs", "compact", "operations":
 			resource = suffix
 		case "agent-settings/reconcile":
 			resource = "reconcile"
 		default:
-			return ""
+			if !strings.HasPrefix(suffix, "operations/") {
+				return ""
+			}
+			resource = "operation-status"
 		}
 	}
 	return fmt.Sprintf("mobile rpc trace=%s resource=%s status=%d headersMs=%d totalMs=%d", trace, resource, status, headers.Milliseconds(), elapsed.Milliseconds())
@@ -48,7 +51,8 @@ func requestTiming(trace, path string, status int, headers, elapsed time.Duratio
 // Save slow or failed requests and settings confirmations in the existing diagnostic window.
 func (m *trafficMeter) timing(trace, path string, status int, start time.Time, headers time.Duration) {
 	elapsed := time.Since(start)
-	if m == nil || m.log == nil || (elapsed < 100*time.Millisecond && status >= 200 && status < 400 && !strings.Contains(path, "/agent-settings")) {
+	if m == nil || m.log == nil || (elapsed < 100*time.Millisecond && status >= 200 && status < 400 && !strings.Contains(path, "/agent-settings") &&
+		!strings.HasSuffix(path, "/compact") && !strings.HasSuffix(path, "/operations")) {
 		return
 	}
 	if line := requestTiming(trace, path, status, headers, elapsed); line != "" {

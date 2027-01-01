@@ -222,6 +222,18 @@ func TestCreateNewChatReasoningEffort(t *testing.T) {
 	}
 }
 
+func TestManagedSettingsDeferToNode(t *testing.T) {
+	db, reg, log := setup(t)
+	thread(t, db, "t", "T", `{"agentContextMode":"native"}`)
+	for _, body := range []string{`{"model":"a:b"}`, `{"reasoningEffort":"high"}`, `{"workspaceId":null}`} {
+		isDefer(t, reg, "PUT", "/api/threads/t", body)
+	}
+	if len(*log) != 0 {
+		t.Fatal("managed update broadcast before Node validated the operation")
+	}
+	routetest.Obj(t, reg, "PUT", "/api/threads/t", `{"title":"rename"}`, 200)
+}
+
 func TestUpdate(t *testing.T) {
 	db, reg, log := setup(t)
 	thread(t, db, "t", "T", `{"keep":1,"activePath":["m1"]}`)

@@ -65,6 +65,7 @@ type entryFrame struct {
 		// zone through Intl; Go enters only what the composers send on a
 		// plain message (entryMetadataWhy).
 		UserMessageMetadata json.RawMessage `json:"userMessageMetadata"`
+		SettingsRevision    json.RawMessage `json:"expectedSettingsRevision"`
 	} `json:"data"`
 }
 
@@ -213,6 +214,10 @@ func entryFallback(msg []byte, in entryInputs) string {
 		return "not a generate_response"
 	}
 	d := f.Data
+	// A managed send is conditional. Only Node can check its revision before writing the user row.
+	if len(d.SettingsRevision) > 0 {
+		return "Agent settings revision"
+	}
 	branch := ""
 	switch {
 	case in.branches:

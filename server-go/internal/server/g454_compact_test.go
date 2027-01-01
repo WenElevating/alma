@@ -65,6 +65,8 @@ func TestG454CompactChecks(t *testing.T) {
 	thread("off", "off:m", "off-u1", "off-a1")
 	thread("plug", "plugin:x:p:m", "plug-u1", "plug-a1")
 	thread("odd", "odd:m", "odd-u1", "odd-a1")
+	thread("managed", "off:m", "managed-u1")
+	exec(`UPDATE chat_threads SET metadata=json_set(metadata,'$.agentContextMode','native') WHERE id='managed'`)
 
 	s := &Server{db: db, cfg: Config{DataDir: dir}, nodeEnv: []string{"TZ=UTC", "HOME=" + dir, "USERPROFILE=" + dir},
 		turns: &turns.Runner{}, Caps: new(modelcaps.Catalog)}
@@ -76,6 +78,7 @@ func TestG454CompactChecks(t *testing.T) {
 		{"off", "400", `{"success":false,"error":"Summary model provider not found or disabled"}`, ""},
 		{"plug", "0", "null", "compact: plugin summary provider"},
 		{"odd", "0", "null", "compact: summary provider type"},
+		{"managed", "0", "null", "managed agent compact"},
 	} {
 		plan, status, answer, why := s.planCompactManual(ctx, c.thread, "")
 		got := jsonx.MarshalString(status)

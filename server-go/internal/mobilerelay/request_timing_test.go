@@ -11,6 +11,9 @@ func TestMobileRequestTiming(t *testing.T) {
 	for _, tc := range []struct{ path, want string }{
 		{"/api/threads/private/context-usage?model=hidden", "context-usage"},
 		{"/api/threads/private/agent-settings", "agent-settings"},
+		{"/api/threads/private/compact", "compact"},
+		{"/api/threads/private/operations", "operations"},
+		{"/api/threads/private/operations/hidden", "operation-status"},
 		{"/api/threads/private?view=mobile-v1", "history"},
 		{"/api/threads?fields=list", "directory-threads"},
 		{"/api/handoff/user-questions", "questions"},
