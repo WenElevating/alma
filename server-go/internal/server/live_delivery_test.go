@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/yetone/alma/server-go/internal/genreg"
+	"github.com/yetone/alma/server-go/internal/health"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/nodebridge"
 	"github.com/yetone/alma/server-go/internal/proxy"
@@ -29,9 +30,35 @@ import (
 	"github.com/yetone/alma/server-go/internal/turns"
 )
 
+// Authenticated phones learn the submission protocol before opening settings.
+func TestPairedPhoneTurnProtocol(t *testing.T) {
+	s := &Server{Secret: "bridge", Health: &health.Service{DataDir: t.TempDir()}}
+	r := httptest.NewRequest("GET", "/api/health", nil)
+	r.Header.Set("X-Alma-Pairing", strings.Repeat("a", 32))
+	for _, proof := range []string{"", "untrusted", "bridge"} {
+		r.Header.Set("X-Alma-Phone-Proof", proof)
+		w := httptest.NewRecorder()
+		if err := s.mobileHealth(w, r, nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if got := w.Header().Get("X-Alma-Turn-Submit"); (got == "1") != (proof == "bridge") {
+			t.Fatalf("unexpected protocol header %q", got)
+		}
+	}
+}
+
 func TestCompactPairingRequiresPhoneProof(t *testing.T) {
 	s := &Server{Secret: "bridge"}
-	for _, path := range []string{"/api/threads/t/agent-settings", "/api/threads/t/operations", "/api/threads/t/operations/abc"} {
+	for _, path := range []string{
+		"/api/threads/t/agent-settings",
+		"/api/threads/t/agent-settings/operations/op.set:1",
+		"/api/threads/t/operations",
+		"/api/threads/t/operations/abc",
+		"/api/threads/t/submissions",
+		"/api/threads/t/submissions/cmd-1/resume",
+		"/api/threads/t/submissions/cmd-1/resume-credential",
+		"/api/threads/t/submissions/cmd-1",
+	} {
 		r := httptest.NewRequest("GET", path, nil)
 		r.Header.Set("X-Alma-Pairing", strings.Repeat("a", 32))
 		if h := s.proxyLiveDeliveryHeaders(r); h != nil {

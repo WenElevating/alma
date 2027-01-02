@@ -9,7 +9,7 @@
 #   - HTTP: `app.get|post|put|delete|patch|all(` and `this.app.…(` calls
 #     whose first argument is a string, template literal, array of strings
 #     or a constant (resolved from `const NAME = '…'` in electron/ and
-#     src/); path-scoped `app.use('/path', …)` mounts appear as method USE.
+#     shared/); path-scoped `app.use('/path', …)` mounts appear as method USE.
 #     electron/team/host.ts is the Team host's own server (another port):
 #     its rows are in group team-host.
 #   - WebSocket: `path === '/ws/…'`, `path.startsWith('/ws/…')`,
@@ -35,7 +35,7 @@ trap 'rm -f "$tmp"' EXIT
 
 cd "$repo"
 find electron -name '*.ts' ! -name '*.test.ts' ! -name '*.d.ts' ! -path '*/__tests__/*' | LC_ALL=C sort >"$tmp.files"
-find electron src -name '*.ts' ! -name '*.test.ts' | LC_ALL=C sort >"$tmp.consts"
+find electron shared -name '*.ts' ! -name '*.test.ts' | LC_ALL=C sort >"$tmp.consts"
 ls server-go/contract/*_test.go 2>/dev/null >"$tmp.tests" || true
 
 perl -e '

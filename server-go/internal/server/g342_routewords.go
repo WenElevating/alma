@@ -42,9 +42,9 @@ const routeWordList = "" +
 	"files-upload finish flow folders follow fonts forward frame freeze " +
 	"from-team from-turns fs gallery gate generate generate-commit-message " +
 	"generative-ui get-visible-dom get_app_state git github goal grant " +
-	"graph groups harness health heartbeat herdr herdr-remote hide history " +
-	"hooks host html-files iab iab-host iab-rtc-bridge icon ignore image " +
-	"images import inbound inbox info init inject-test-message input " +
+	"graph groups handoff harness health heartbeat herdr herdr-remote hide " +
+	"history hooks host html-files iab iab-host iab-rtc-bridge icon ignore " +
+	"image images import inbound inbox info init inject-test-message input " +
 	"install installed-apps interrupt invalidate invite invites invoke " +
 	"is-repo jobs join keyword kinds known lan-firewall landed launch " +
 	"launch-chrome launch_app lead leave lens link link-drops list " +
@@ -70,24 +70,25 @@ const routeWordList = "" +
 	"remote-launch remotes remove rename reopen reorder replies report " +
 	"reset resolve resolve-ai resolve-all-ai resolve-path resolve-proposal " +
 	"resource-templates resources respond responses restart-agent restore " +
-	"resume resume-now retry-failed review revise revoke rewind rollback " +
-	"rpc rtk run run-status runs schedule-resume scheduled-send scratch " +
-	"screen screen-live screenshot scroll search secrets seeds seen " +
-	"select_text semantic send send-audio send-document send-file " +
-	"send-photo send-text send-video send-voice servers session sessions " +
-	"set set_value settings setup share shot shutdown sidebar-pin sign-in " +
-	"simulator simulators site-icon skills skills-path sleep sleeping slot " +
-	"snap snapshot-file snippets speech split ssh-config stage stage-all " +
-	"start start-migration stash state stats status statusbar " +
-	"step-summaries sticker stickers stop storage subagent " +
-	"subagent-messages subagent-runs subagents submit subscribe suggestions " +
-	"summary support switch switch-version synthesize sysinfo system tabs " +
-	"task tasks team team-name telegram terminal test test-proxy " +
-	"test-telegram test-workspace-route themes thread-briefs thread-labels " +
-	"threads time-clues time-index today todos toggle token tokens " +
-	"tool-cookies tool-group-summary tool-model tools touch trace traces " +
-	"transcribe translate trash tts turns type type_text ui-host unlink " +
-	"unpin unread unstage unstage-all update updates upload usage v1 " +
-	"validate viewport vitals voice voice-notes wake weekly weixin whisper " +
-	"window-capture windows workspace workspace-dirs workspace-icons " +
-	"workspaces worktree worktree-settings worktrees worktrunk ws "
+	"resume resume-credential resume-now retry-failed review revise revoke " +
+	"rewind rollback rpc rtk run run-status runs schedule-resume " +
+	"scheduled-send scratch screen screen-live screenshot scroll search " +
+	"secrets seeds seen select_text semantic send send-audio send-document " +
+	"send-file send-photo send-text send-video send-voice servers session " +
+	"sessions set set_value settings setup share shot shutdown sidebar-pin " +
+	"sign-in simulator simulators site-icon skills skills-path sleep " +
+	"sleeping slot snap snapshot-file snippets speech split ssh-config " +
+	"stage stage-all start start-migration stash state stats status " +
+	"statusbar step-summaries sticker stickers stop storage subagent " +
+	"subagent-messages subagent-runs subagents submissions submit subscribe " +
+	"suggestions summary support switch switch-version synthesize sysinfo " +
+	"system tabs task tasks team team-name telegram terminal test " +
+	"test-proxy test-telegram test-workspace-route themes thread-briefs " +
+	"thread-labels threads time-clues time-index today todos toggle token " +
+	"tokens tool-approvals tool-cookies tool-group-summary tool-model tools " +
+	"touch trace traces transcribe translate trash tts turns type type_text " +
+	"ui-host unlink unpin unread unstage unstage-all update updates upload " +
+	"usage user-questions v1 validate viewport vitals voice voice-notes " +
+	"wake weekly weixin whisper window-capture windows workspace " +
+	"workspace-dirs workspace-icons workspaces worktree worktree-settings " +
+	"worktrees worktrunk ws "

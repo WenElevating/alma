@@ -9,7 +9,7 @@ import {
     withInactivityTimeout,
     type InactivityTimerResetRef,
 } from './stream-inactivity';
-import { mobileHistoryDetail, mobileHistoryPage, threadReadOptions } from './mobileThreadHistory';
+import { mobileHistoryDetail, mobileHistoryPage, mobileHistoryResume, threadReadOptions } from './mobileThreadHistory';
 import { parseWslList, ResolvePathError, resolveWorkspaceForPath, terminalCwdWithin, wslGitEnv, wslUncDirs } from './workspaceResolvePath';
 import { cronNextRunAt } from './services/cronNextRun';
 import { GENERATION_RETRY_MAX, GenerationRetryBudget } from './services/generationRetryBudget';
@@ -396,6 +396,10 @@ import { AgentPermissionReconciler, agentSettingsVersion, agentSettingsView, mat
 import { compactCapability, runLiveCompact } from './agent-native-compact';
 import { CompactOperations, nativeIndicatorId, parseCompactRequest } from './compact-operations';
 import type { CompactReceipt } from '../shared/compact-operation';
+import { AgentSettingsOperations, settingsOperationInputFromPut } from './agent-settings-operations';
+import type { AgentSettingsOperationReceipt } from '../shared/agent-settings-operation';
+import { TurnSubmissions, isSubmissionResume, parseTurnSubmissionRequest, turnSubmissionBlock, type TurnSubmitDecision } from './turn-submissions';
+import type { TurnSubmissionReply, TurnSubmissionRequest } from '../shared/turn-submission';
 import { DshDefaults, selectDshDefault } from './dsh-defaults';
 import { AgentStages, prepareAgent, validAgentEffort } from './agent-preparation';
 import { askGoalJudge, resolveGoalEvaluator, type GoalEvaluator } from './goal-evaluator';
@@ -6345,6 +6349,11 @@ export class APIServer {
         this.app.get('/api/threads/:id/agent-settings', this.agentSettings.bind(this));
         this.app.put('/api/threads/:id/agent-settings', this.agentSettings.bind(this));
         this.app.post('/api/threads/:id/agent-settings/reconcile', this.agentSettings.bind(this));
+        this.app.get('/api/threads/:id/agent-settings/operations/:operationId', this.agentSettingsOperation.bind(this));
+        this.app.post('/api/threads/:id/submissions', this.turnSubmission.bind(this));
+        this.app.get('/api/threads/:id/submissions/:commandId', this.turnSubmission.bind(this));
+        this.app.post('/api/threads/:id/submissions/:commandId/resume', this.turnSubmissionResume.bind(this));
+        this.app.post('/api/threads/:id/submissions/:commandId/resume-credential', this.turnSubmissionRecover.bind(this));
         this.app.post('/api/threads/:id/operations', this.compactOperation.bind(this));
         this.app.get('/api/threads/:id/operations/:operationId', this.compactOperation.bind(this));
         this.app.post('/api/threads', this.createThread.bind(this));
@@ -16736,7 +16745,12 @@ Write it in the same language as the user's message (or the agent's reply if the
                 if (!detail) return res.status(409).json({ error: 'Message is no longer on the thread path', code: 'window_anchor_gone' });
                 return res.json(detail);
             }
-            res.json(mobileHistoryPage(page, options.toolPreview));
+            const mobile = mobileHistoryPage(page, options.toolPreview);
+            const base = window?.tail === 100 && options.toolPreview ? req.get('x-alma-history-base') : undefined;
+            if (base) res.vary('X-Alma-History-Base');
+            const result = mobileHistoryResume(mobile, base);
+            if (result === null) return res.status(304).end();
+            res.json(result);
         } catch (error) {
             console.error('Error getting thread:', error);
             res.status(500).json({ error: `Failed to get thread: ${error instanceof Error ? error.message : String(error)}` });
@@ -16779,6 +16793,10 @@ Write it in the same language as the user's message (or the agent's reply if the
     private readonly configuringAgents = new Set<string>();
     private readonly preparingAgentTurns = new Map<string, number>();
     private compactJournal?: CompactOperations;
+    private settingsJournal?: AgentSettingsOperations;
+    private submissionsJournal?: TurnSubmissions;
+    /** Protect the gap before a controller exists. A running controller can still receive steers. */
+    private readonly turnSubmissionReservations = new Set<string>();
 
     /** The Go proxy authenticates the phone proof and strips untrusted bridge headers. */
     private controlOwner(req: express.Request) {
@@ -16790,6 +16808,335 @@ Write it in the same language as the user's message (or the agent's reply if the
         const db = databaseService.getSqlite();
         if (!db || !GO_BRIDGE_SECRET) return;
         return this.compactJournal ??= new CompactOperations(db);
+    }
+
+    private settingsOperations() {
+        const db = databaseService.getSqlite();
+        if (!db || !GO_BRIDGE_SECRET) return;
+        if (!this.settingsJournal) {
+            this.settingsJournal = new AgentSettingsOperations(db);
+            this.settingsJournal.recoverInterrupted();
+        }
+        return this.settingsJournal;
+    }
+
+    private submissions() {
+        const db = databaseService.getSqlite();
+        if (!db || !GO_BRIDGE_SECRET) return;
+        if (!this.submissionsJournal) {
+            this.submissionsJournal = new TurnSubmissions(db);
+            this.submissionsJournal.recoverInterrupted();
+        }
+        return this.submissionsJournal;
+    }
+
+    /** Read-only result lookup for a paired phone's settings write (never cached). */
+    private agentSettingsOperation(req: express.Request, res: express.Response) {
+        const { id, operationId } = req.params;
+        res.set('Cache-Control', 'no-store');
+        const owner = this.controlOwner(req);
+        const thread = databaseService.getThreadById(id);
+        if (!owner || !thread || !this.visibleAgentThread(thread) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(operationId)) {
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        }
+        const journal = this.settingsOperations();
+        if (!journal) return res.status(503).json({ error: 'SETTINGS_OPERATIONS_UNAVAILABLE' });
+        const receipt = journal.read(id, owner, operationId);
+        return receipt ? res.json(receipt) : res.status(404).json({ error: 'NOT_FOUND' });
+    }
+
+    private phoneSettingsView(req: express.Request, row: import('./database-sqlite').ChatThread, provider?: Provider) {
+        const live = provider ? (acpSessionManager.getSession(row.id, provider.id)?.provider.languageModel() as AcpLanguageModelLike | undefined) : undefined;
+        const paired = !!this.controlOwner(req) && this.visibleAgentThread(row);
+        return {
+            ...agentSettingsView(row, live, provider?.models),
+            controlCapabilities: {
+                compact: this.agentCompactCapability(row),
+                compactOperations: agentMode(row.metadata) === 'native' && process.env.ALMA_DISABLE_COMPACT_OPERATIONS !== '1' && paired && !!this.operations(),
+                turnSubmit: paired && !!this.submissions(),
+            },
+        };
+    }
+
+    /** Replay the receipt even if the applied revision has since been superseded. */
+    private respondSettingsOperation(req: express.Request, res: express.Response, receipt: AgentSettingsOperationReceipt) {
+        res.set('Cache-Control', 'no-store');
+        if (receipt.state === 'applied') {
+            const row = databaseService.getThreadById(req.params.id);
+            if (row && agentSettingsView(row).settingsRevision === receipt.settingsRevision) {
+                const providerId = (row.metadata?.agentBinding as AgentBinding | undefined)?.providerId;
+                const provider = providerId ? databaseService.getProviderByIdFromDatabaseOnly(providerId) : undefined;
+                return res.json({ ...this.phoneSettingsView(req, row, provider), operation: receipt });
+            }
+            return res.json({ operation: receipt });
+        }
+        if (receipt.state === 'rejected') return res.status(409).json({ error: receipt.code ?? 'AGENT_SETTINGS_CONFLICT', operation: receipt });
+        if (receipt.state === 'unknown') return res.status(409).json({ error: 'OUTCOME_UNKNOWN', operation: receipt });
+        return res.status(202).json({ operation: receipt });
+    }
+
+    /** Validate the frozen settings condition for one paired submission against the current thread. */
+    private decideTurnSubmission(
+        row: import('./database-sqlite').ChatThread,
+        owner: string,
+        input: TurnSubmissionRequest
+    ): { decision: TurnSubmitDecision; revision?: number } {
+        const id = row.id;
+        const mode = agentMode(row.metadata);
+        const blocked = turnSubmissionBlock(input, {
+            configuring: this.configuringAgents.has(id),
+            preparing: this.turnSubmissionReservations.has(id) || this.preparingAgentTurns.has(id),
+            busy: input.intent === 'nextTurn' && (!!row.isGenerating || this.threadBusy(id, 'submit turn') || this.activeGenerations.has(id)),
+            live: input.intent === 'steer' && this.isGenerationActuallyLive(id),
+            managed: !!mode,
+        });
+        if (blocked) return { decision: blocked };
+        if (this.compactPending(id)) return { decision: { reject: 'COMPACTING' } };
+        for (const part of input.parts) {
+            if (part.type !== 'file') continue;
+            const filename = part.url.split('/').pop() ?? '';
+            if (!filename || !fs.existsSync(path.join(this.galleryCacheDir, filename))) return { decision: { reject: 'ATTACHMENT_UNAVAILABLE' } };
+        }
+        const settings = input.settings;
+        if (!mode) return { decision: { accept: true } };
+        const view = agentSettingsView(row);
+        if (!row.model || !this.agentCatalog().some(entry => entry.providerId + ':' + entry.model === row.model)) {
+            return { decision: { reject: 'AGENT_UNAVAILABLE' } };
+        }
+        if (!settings) return { decision: { accept: true }, revision: view.settingsRevision };
+        if (settings.settingsOperationId) {
+            const journal = this.settingsOperations();
+            if (!journal) return { decision: { reject: 'SETTINGS_OPERATIONS_UNAVAILABLE' } };
+            const operation = journal.read(id, owner, settings.settingsOperationId);
+            if (!operation) return { decision: { reject: 'SETTINGS_OPERATION_MISSING' } };
+            if (operation.state === 'accepted' || operation.state === 'applying') return { decision: { defer: 'deferred_settings' } };
+            if (operation.state !== 'applied') return { decision: { reject: 'SETTINGS_OPERATION_' + operation.state.toUpperCase() } };
+            const target = operation.target;
+            if (
+                (target?.model !== undefined && target.model !== view.model) ||
+                (target?.reasoningEffort !== undefined && (target.reasoningEffort ?? null) !== (view.reasoningEffort ?? null)) ||
+                (target?.permissionPreset !== undefined && target.permissionPreset !== view.permissionPreset) ||
+                (target?.agentContextMode !== undefined && target.agentContextMode !== view.agentContextMode) ||
+                operation.settingsRevision !== view.settingsRevision
+            ) {
+                return { decision: { reject: 'AGENT_SETTINGS_CONFLICT' } };
+            }
+            return { decision: { accept: true }, revision: view.settingsRevision };
+        }
+        if (settings.expectedSettingsRevision !== undefined) {
+            if (!matchesAgentSettings(row, { expectedSettingsRevision: settings.expectedSettingsRevision })) {
+                return { decision: { reject: 'AGENT_SETTINGS_CONFLICT' } };
+            }
+            return { decision: { accept: true }, revision: view.settingsRevision };
+        }
+        return { decision: { accept: true }, revision: view.settingsRevision };
+    }
+
+    private submissionStatus(error: string): number {
+        if (error === 'INVALID_OPERATION') return 400;
+        if (error === 'NOT_FOUND') return 404;
+        if (error === 'BUSY') return 429;
+        return 409;
+    }
+
+    private submissionReplyStatus(receipt: TurnSubmissionReply): number {
+        if (receipt.state === 'rejected') return 409;
+        if (receipt.state === 'committed' || receipt.state === 'unknown') return 200;
+        return 202;
+    }
+
+    private async runTurnSubmission(threadId: string, owner: string, input: TurnSubmissionRequest, revision?: number): Promise<void> {
+        const journal = this.submissions();
+        if (!journal) return;
+        try {
+            const row = databaseService.getThreadById(threadId);
+            const model = row?.model;
+            if (!row || !model) throw new Error('Thread model missing');
+            const opts: GenerateChatResponseOptions = {
+                userMessageMetadata: { optimisticId: input.commandId },
+                ...(revision !== undefined ? { expectedSettingsRevision: revision } : {}),
+                turnSubmission: { owner, commandId: input.commandId, ...(revision !== undefined ? { settingsRevision: revision } : {}) },
+            };
+            await this.generateChatResponse(threadId, model, { role: 'user', parts: input.parts as UIMessage['parts'] }, opts);
+            if (journal.read(threadId, owner, input.commandId)?.state === 'processing') {
+                journal.reject(threadId, owner, input.commandId, 'TURN_NOT_STARTED');
+            }
+            console.log(
+                '[TurnSubmission]',
+                JSON.stringify({
+                    threadId,
+                    commandId: input.commandId,
+                    phase: 'finished',
+                    state: journal.read(threadId, owner, input.commandId)?.state ?? 'missing',
+                })
+            );
+        } catch (error) {
+            if (journal.read(threadId, owner, input.commandId)?.state === 'processing') {
+                journal.reject(threadId, owner, input.commandId, 'TURN_START_FAILED');
+            }
+            console.warn(
+                '[TurnSubmission]',
+                JSON.stringify({ threadId, commandId: input.commandId, phase: 'failed', error: error instanceof Error ? error.name : 'error' })
+            );
+        } finally {
+            this.turnSubmissionReservations.delete(threadId);
+        }
+    }
+
+    /** POST /api/threads/:id/submissions and GET .../submissions/:commandId for paired phones. */
+    private async turnSubmission(req: express.Request, res: express.Response) {
+        const { id, commandId } = req.params;
+        res.set('Cache-Control', 'no-store');
+        const owner = this.controlOwner(req);
+        const thread = databaseService.getThreadById(id);
+        const journal = this.submissions();
+        if (!owner || !thread || !this.visibleAgentThread(thread)) return res.status(404).json({ error: 'NOT_FOUND' });
+        if (!journal) return res.status(503).json({ error: 'SUBMISSIONS_UNAVAILABLE' });
+        if (req.method === 'GET') {
+            if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(commandId)) return res.status(404).json({ error: 'NOT_FOUND' });
+            const receipt = journal.read(id, owner, commandId);
+            return receipt ? res.json(receipt) : res.status(404).json({ error: 'NOT_FOUND' });
+        }
+        const input = parseTurnSubmissionRequest(req.body);
+        if (!input || input.threadId !== id) return res.status(400).json({ error: 'INVALID_OPERATION' });
+        try {
+            let revision: number | undefined;
+            const taken = databaseService.writeTransaction(() =>
+                journal.take(id, owner, input, () => {
+                    const fresh = databaseService.getThreadById(id);
+                    if (!fresh) return { reject: 'THREAD_NOT_FOUND' };
+                    const decided = this.decideTurnSubmission(fresh, owner, input);
+                    revision = decided.revision;
+                    return decided.decision;
+                })
+            );
+            if (typeof taken === 'string') return res.status(this.submissionStatus(taken)).json({ error: taken });
+            const reply = taken.receipt;
+            if (taken.acquired && input.intent === 'steer') {
+                const steered = this.steerActiveGeneration(
+                    id,
+                    { role: 'user', parts: input.parts as UIMessage['parts'] },
+                    { optimisticId: input.commandId },
+                    { owner, commandId: input.commandId, ...(revision !== undefined ? { settingsRevision: revision } : {}) }
+                );
+                if (!steered) {
+                    const rejected = journal.reject(id, owner, input.commandId, 'STEER_NOT_APPLIED');
+                    const latest = rejected ?? journal.read(id, owner, input.commandId) ?? reply;
+                    return res.status(409).json({ error: 'STEER_NOT_APPLIED', receipt: latest });
+                }
+                console.log('[TurnSubmission]', JSON.stringify({ threadId: id, commandId: input.commandId, phase: 'committed', disposition: 'steered' }));
+                return res.json({ receipt: journal.read(id, owner, input.commandId) ?? reply });
+            }
+            if (taken.acquired) {
+                this.turnSubmissionReservations.add(id);
+                console.log(
+                    '[TurnSubmission]',
+                    JSON.stringify({ threadId: id, commandId: input.commandId, phase: 'decision', result: 'accepted', seq: reply.seq })
+                );
+                res.status(202).json({ receipt: reply });
+                void this.runTurnSubmission(id, owner, input, revision);
+                return;
+            }
+            if (reply.state === 'rejected') {
+                console.log(
+                    '[TurnSubmission]',
+                    JSON.stringify({ threadId: id, commandId: input.commandId, phase: 'decision', result: 'rejected', code: reply.code, seq: reply.seq })
+                );
+                return res.status(409).json({ error: reply.code ?? 'REJECTED', receipt: reply });
+            }
+            console.log(
+                '[TurnSubmission]',
+                JSON.stringify({ threadId: id, commandId: input.commandId, phase: 'decision', result: reply.state, code: reply.code, seq: reply.seq })
+            );
+            return res.status(this.submissionReplyStatus(reply)).json({ receipt: reply });
+        } catch (error) {
+            console.error('[TurnSubmission] handler failed:', error instanceof Error ? error.name : error);
+            return res.status(500).json({ error: 'SUBMISSION_FAILED' });
+        }
+    }
+
+    /** POST .../resume with original content or {action: 'cancel'}, both guarded by the same credential. */
+    private async turnSubmissionResume(req: express.Request, res: express.Response) {
+        const { id, commandId } = req.params;
+        res.set('Cache-Control', 'no-store');
+        const owner = this.controlOwner(req);
+        const thread = databaseService.getThreadById(id);
+        const journal = this.submissions();
+        if (!owner || !thread || !this.visibleAgentThread(thread)) return res.status(404).json({ error: 'NOT_FOUND' });
+        if (!journal) return res.status(503).json({ error: 'SUBMISSIONS_UNAVAILABLE' });
+        const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+        const { resume, ...rest } = body;
+        if (!isSubmissionResume(resume)) return res.status(400).json({ error: 'INVALID_OPERATION' });
+        try {
+            if (rest.action === 'cancel' && Object.keys(rest).length === 1) {
+                const receipt = databaseService.writeTransaction(() => journal.cancel(id, owner, commandId, resume));
+                if (typeof receipt === 'string') return res.status(this.submissionStatus(receipt)).json({ error: receipt });
+                return res.json({ receipt });
+            }
+            const input = parseTurnSubmissionRequest({ ...rest, commandId, threadId: id });
+            if (!input) return res.status(400).json({ error: 'INVALID_OPERATION' });
+            let revision: number | undefined;
+            const result = databaseService.writeTransaction(() =>
+                journal.resume(id, owner, input, resume, () => {
+                    const fresh = databaseService.getThreadById(id);
+                    if (!fresh) return { reject: 'THREAD_NOT_FOUND' };
+                    const decided = this.decideTurnSubmission(fresh, owner, input);
+                    revision = decided.revision;
+                    return decided.decision;
+                })
+            );
+            if (typeof result === 'string') return res.status(this.submissionStatus(result)).json({ error: result });
+            const reply = result.receipt;
+            if (result.acquired && input.intent === 'steer') {
+                const steered = this.steerActiveGeneration(
+                    id,
+                    { role: 'user', parts: input.parts as UIMessage['parts'] },
+                    { optimisticId: input.commandId },
+                    { owner, commandId: input.commandId, ...(revision !== undefined ? { settingsRevision: revision } : {}) }
+                );
+                if (!steered) {
+                    const rejected = journal.reject(id, owner, input.commandId, 'STEER_NOT_APPLIED');
+                    return res.status(409).json({ error: 'STEER_NOT_APPLIED', receipt: rejected ?? journal.read(id, owner, input.commandId) ?? reply });
+                }
+                return res.json({ receipt: journal.read(id, owner, input.commandId) ?? reply });
+            }
+            if (result.acquired) {
+                this.turnSubmissionReservations.add(id);
+                console.log(
+                    '[TurnSubmission]',
+                    JSON.stringify({ threadId: id, commandId: input.commandId, phase: 'decision', result: 'resumed', seq: reply.seq })
+                );
+                res.status(202).json({ receipt: reply });
+                void this.runTurnSubmission(id, owner, input, revision);
+                return;
+            }
+            return res
+                .status(this.submissionReplyStatus(reply))
+                .json({ receipt: reply, ...(reply.state === 'rejected' ? { error: reply.code ?? 'REJECTED' } : {}) });
+        } catch (error) {
+            console.error('[TurnSubmission] resume failed:', error instanceof Error ? error.name : error);
+            return res.status(500).json({ error: 'SUBMISSION_FAILED' });
+        }
+    }
+
+    /** POST .../submissions/:commandId/resume-credential with the original content plus receiptSeq. */
+    private turnSubmissionRecover(req: express.Request, res: express.Response) {
+        const { id, commandId } = req.params;
+        res.set('Cache-Control', 'no-store');
+        const owner = this.controlOwner(req);
+        const thread = databaseService.getThreadById(id);
+        const journal = this.submissions();
+        if (!owner || !thread || !this.visibleAgentThread(thread)) return res.status(404).json({ error: 'NOT_FOUND' });
+        if (!journal) return res.status(503).json({ error: 'SUBMISSIONS_UNAVAILABLE' });
+        const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+        const { receiptSeq, ...rest } = body;
+        const input = parseTurnSubmissionRequest({ ...rest, commandId, threadId: id });
+        if (!input || typeof receiptSeq !== 'number' || !Number.isSafeInteger(receiptSeq) || receiptSeq < 0) {
+            return res.status(400).json({ error: 'INVALID_OPERATION' });
+        }
+        const result = databaseService.writeTransaction(() => journal.recoverCredential(id, owner, input, receiptSeq));
+        if (typeof result === 'string') return res.status(this.submissionStatus(result)).json({ error: result });
+        return res.json({ receipt: result.receipt });
     }
 
     private compactPending(id: string) {
@@ -16829,6 +17176,7 @@ Write it in the same language as the user's message (or the agent's reply if the
 
     /** Bind the selected thread to its actual live Agent. No arbitrary commands or paths are accepted. */
     private async agentSettings(req: express.Request, res: express.Response) {
+        res.set('Cache-Control', 'no-store');
         const id = req.params.id;
         const thread = databaseService.getThreadById(id);
         if (!thread) return res.status(404).json({ error: 'THREAD_NOT_FOUND' });
@@ -16836,41 +17184,76 @@ Write it in the same language as the user's message (or the agent's reply if the
         const mode = agentMode(meta);
         if (!mode) return res.status(404).json({ error: 'LEGACY_THREAD' });
         const current = () => databaseService.getThreadById(id);
+        // Paired-phone settings writes may carry an operationId: journal the target
+        // and result so a turn submission can bind to the exact chosen settings.
+        const owner = req.method === 'PUT' ? this.controlOwner(req) : undefined;
+        const operationBody = req.method === 'PUT' && req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : undefined;
+        const operationRequested = operationBody !== undefined && Object.hasOwn(operationBody, 'operationId');
+        const operationId = typeof operationBody?.operationId === 'string' ? operationBody.operationId : undefined;
+        if (operationRequested && (!owner || !operationId)) return res.status(400).json({ error: 'INVALID_OPERATION' });
+        const settingsJournal = owner && operationId ? this.settingsOperations() : undefined;
+        if (operationRequested && !settingsJournal) return res.status(503).json({ error: 'SETTINGS_OPERATIONS_UNAVAILABLE' });
+        const opInput = owner && operationId ? settingsOperationInputFromPut(req.body ?? {}, operationId) : undefined;
+        if (operationRequested && !opInput) return res.status(400).json({ error: 'INVALID_OPERATION' });
+        if (opInput && !this.visibleAgentThread(thread)) return res.status(404).json({ error: 'THREAD_NOT_FOUND' });
+        const deny = (status: number, code: string) => {
+            if (opInput && settingsJournal && owner) {
+                const receipt = databaseService.writeTransaction(() => settingsJournal.accept(id, owner, opInput, () => code));
+                if (typeof receipt === 'object') {
+                    if (receipt.state === 'rejected') {
+                        console.log(
+                            '[AgentSettingsOperation]',
+                            JSON.stringify({
+                                threadId: id,
+                                operationId: receipt.operationId,
+                                phase: 'decision',
+                                state: 'rejected',
+                                code: receipt.code ?? code,
+                                seq: receipt.seq,
+                            })
+                        );
+                        return res.status(status).json({ error: receipt.code ?? code, operation: receipt });
+                    }
+                    return this.respondSettingsOperation(req, res, receipt);
+                }
+                if (receipt === 'OPERATION_CONFLICT') return res.status(409).json({ error: 'OPERATION_CONFLICT' });
+            }
+            return res.status(status).json({ error: code });
+        };
+        if (opInput && settingsJournal && owner) {
+            const prior = settingsJournal.read(id, owner, opInput.operationId);
+            if (prior) {
+                const checked = settingsJournal.accept(id, owner, opInput);
+                if (checked === 'OPERATION_CONFLICT') return res.status(409).json({ error: 'OPERATION_CONFLICT' });
+                if (typeof checked === 'object') return this.respondSettingsOperation(req, res, checked);
+                return res.status(409).json({ error: 'BUSY' });
+            }
+        }
         const saved = meta.agentBinding as AgentBinding | undefined;
         const selection = req.method === 'PUT' ? (req.body ?? {}) : {};
         if ((req.method === 'PUT' || req.method === 'POST') && !matchesAgentSettings(thread, req.body ?? {}))
-            return res.status(409).json({ error: 'AGENT_SETTINGS_CONFLICT' });
+            return deny(409, 'AGENT_SETTINGS_CONFLICT');
         const model = selection?.model ?? thread.model;
         const candidate = this.agentCatalog().find(entry => entry.providerId + ':' + entry.model === model);
         const providerId = candidate?.providerId ?? (req.method === 'GET' && saved && model?.startsWith(saved.providerId + ':') ? saved.providerId : undefined);
-        if (!providerId) return res.status(409).json({ error: 'AGENT_UNAVAILABLE' });
+        if (!providerId) return deny(409, 'AGENT_UNAVAILABLE');
         const provider = databaseService.getProviderByIdFromDatabaseOnly(providerId);
-        if (!provider || provider.type !== 'acp' || !provider.enabled) return res.status(409).json({ error: 'AGENT_UNAVAILABLE' });
-        const settingsView = (row: import('./database-sqlite').ChatThread) => {
-            const live = acpSessionManager.getSession(id, provider.id)?.provider.languageModel() as AcpLanguageModelLike | undefined;
-            return {
-                ...agentSettingsView(row, live, provider.models),
-                controlCapabilities: {
-                    compact: this.agentCompactCapability(row),
-                    compactOperations: mode === 'native' && process.env.ALMA_DISABLE_COMPACT_OPERATIONS !== '1' &&
-                        !!this.controlOwner(req) && this.visibleAgentThread(row) && !!this.operations(),
-                },
-            };
-        };
+        if (!provider || provider.type !== 'acp' || !provider.enabled) return deny(409, 'AGENT_UNAVAILABLE');
+        const settingsView = (row: import('./database-sqlite').ChatThread) => this.phoneSettingsView(req, row, provider);
         if (req.method === 'GET') return res.json(settingsView(thread));
-        if (!candidate) return res.status(409).json({ error: 'AGENT_UNAVAILABLE' });
+        if (!candidate) return deny(409, 'AGENT_UNAVAILABLE');
         const requestedMode = selection?.agentContextMode ?? mode;
-        if (requestedMode !== 'native' && requestedMode !== 'alma') return res.status(400).json({ error: 'INVALID_MODE' });
+        if (requestedMode !== 'native' && requestedMode !== 'alma') return deny(400, 'INVALID_MODE');
         const effort = Object.hasOwn(selection, 'reasoningEffort') ? selection.reasoningEffort : model === thread.model ? meta.agentEffort : null;
-        if (!validAgentEffort(effort, model === thread.model ? meta.agentEfforts : undefined)) return res.status(400).json({ error: 'INVALID_EFFORT' });
+        if (!validAgentEffort(effort, model === thread.model ? meta.agentEfforts : undefined)) return deny(400, 'INVALID_EFFORT');
         const permission = selection?.permissionPreset;
-        if (permission !== undefined && typeof permission !== 'string') return res.status(400).json({ error: 'INVALID_PERMISSION' });
+        if (permission !== undefined && typeof permission !== 'string') return deny(400, 'INVALID_PERMISSION');
         const changingAgent = !!saved && candidate.providerId !== saved.providerId;
         const resetting = requestedMode !== mode || changingAgent;
         if (!resetting && model === thread.model && selection.reasoningEffort === null && meta.agentEffort != null)
-            return res.status(400).json({ error: 'INVALID_EFFORT' });
+            return deny(400, 'INVALID_EFFORT');
         const hasMessages = () => (databaseService.getThreadWithMessages(id, { tail: 1 })?.messagesTotal ?? 1) > 0;
-        if (resetting && hasMessages()) return res.status(409).json({ error: 'NEW_THREAD_REQUIRED' });
+        if (resetting && hasMessages()) return deny(409, 'NEW_THREAD_REQUIRED');
         if (req.method === 'POST') {
             const reconcileStatus = await this.agentPermissions.reconcile(id);
             const row = current();
@@ -16879,7 +17262,7 @@ Write it in the same language as the user's message (or the agent's reply if the
             return res.json({ ...settingsView(row), reconcileStatus });
         }
         if (req.method !== 'PUT') return res.json(settingsView(thread));
-        if (thread.isGenerating || this.agentSessionBusy(id) || this.configuringAgents.has(id)) return res.status(409).json({ error: 'BUSY' });
+        if (thread.isGenerating || this.agentSessionBusy(id) || this.configuringAgents.has(id)) return deny(409, 'BUSY');
         const confirm = selection.confirmCurrent === true && process.env.ALMA_DISABLE_AGENT_CONFIRM !== '1';
         if (
             confirm &&
@@ -16891,7 +17274,32 @@ Write it in the same language as the user's message (or the agent's reply if the
                 (meta.agentEffort ?? null) !== (effort ?? null) ||
                 (meta.agentPermission ?? null) !== (permission ?? null))
         )
-            return res.status(409).json({ error: 'AGENT_SETTINGS_CONFLICT' });
+            return deny(409, 'AGENT_SETTINGS_CONFLICT');
+        let acceptedOperation = false;
+        if (opInput && settingsJournal && owner) {
+            const taken = databaseService.writeTransaction(() =>
+                settingsJournal.accept(id, owner, opInput, () => {
+                    const row = current();
+                    if (!row) return 'THREAD_NOT_FOUND';
+                    if (row.isGenerating || this.agentSessionBusy(id) || this.configuringAgents.has(id)) return 'BUSY';
+                    if (!matchesAgentSettings(row, req.body ?? {})) return 'AGENT_SETTINGS_CONFLICT';
+                    return undefined;
+                })
+            );
+            if (taken === 'OPERATION_CONFLICT') return res.status(409).json({ error: 'OPERATION_CONFLICT' });
+            if (taken === 'BUSY') return res.status(409).json({ error: 'BUSY' });
+            if (taken === 'INVALID_OPERATION') return res.status(400).json({ error: 'INVALID_OPERATION' });
+            if (typeof taken === 'object' && taken.state !== 'accepted') return this.respondSettingsOperation(req, res, taken);
+            acceptedOperation = true;
+            console.log('[AgentSettingsOperation]', JSON.stringify({ threadId: id, operationId, phase: 'decision', state: taken.state, seq: taken.seq }));
+        }
+        const failStarted = (status: number, code: string) => {
+            if (acceptedOperation && settingsJournal && owner && operationId) {
+                const receipt = settingsJournal.reject(id, owner, operationId, code) ?? settingsJournal.read(id, owner, operationId);
+                if (receipt) return this.respondSettingsOperation(req, res, receipt);
+            }
+            return res.status(status).json({ error: code });
+        };
         const stages = new AgentStages(completedStage => {
             this.broadcastThreadSync('agent_settings_progress', { threadId: id, completedStage, traceId });
         });
@@ -16901,13 +17309,22 @@ Write it in the same language as the user's message (or the agent's reply if the
         let initializing = false;
         let restoringDraft = false;
         this.configuringAgents.add(id);
+        if (acceptedOperation && settingsJournal && owner && operationId) {
+            const started = settingsJournal.start(id, owner, operationId);
+            if (!started) {
+                // Another writer already settled or took this record: do not touch the thread.
+                acceptedOperation = false;
+                this.configuringAgents.delete(id);
+                return res.status(409).json({ error: 'OPERATION_CONFLICT' });
+            }
+        }
         const started = Date.now();
         const trace = req.get('x-alma-trace-id');
         const traceId = trace && /^[a-zA-Z0-9_-]{1,72}$/.test(trace) ? trace : undefined;
         try {
             let workspace = thread.workspaceId ? databaseService.getWorkspaceById(thread.workspaceId) : undefined;
             if (!workspace) {
-                if (thread.workspaceId || saved) return res.status(409).json({ error: 'WORKSPACE_MISSING' });
+                if (thread.workspaceId || saved) return failStarted(409, 'WORKSPACE_MISSING');
                 workspace = databaseService.createSessionWorkspace('Agent');
                 databaseService.updateThread(id, { workspaceId: workspace.id });
                 this.broadcastThreadSync('workspace_created', workspace);
@@ -16917,7 +17334,7 @@ Write it in the same language as the user's message (or the agent's reply if the
             if (resetting) {
                 await acpSessionManager.cleanupLocalSessions(id);
                 // Only a still-empty conversation can acquire a fresh execution context.
-                if (hasMessages()) return res.status(409).json({ error: 'NEW_THREAD_REQUIRED' });
+                if (hasMessages()) return failStarted(409, 'NEW_THREAD_REQUIRED');
             }
             stages.mark('cleanup');
             const config = await this.buildAcpSessionConfig(provider, candidate.model, workspace.path, id, requestedMode);
@@ -16974,15 +17391,23 @@ Write it in the same language as the user's message (or the agent's reply if the
                 },
             });
             if (prepared.reused) {
-                assertCurrent();
+                const { verified, operation } = databaseService.writeTransaction(() => {
+                    assertCurrent();
+                    const verified = current()!;
+                    if (!acceptedOperation || !settingsJournal || !owner || !operationId) return { verified };
+                    const operation = settingsJournal.applied(id, owner, operationId, agentSettingsView(verified).settingsRevision);
+                    if (!operation) throw new Error('Settings operation receipt not recorded');
+                    return { verified, operation };
+                });
                 console.log('[AgentSettings]', JSON.stringify({ traceId, ms: Date.now() - started, result: 'verified', stages: stages.ms }));
-                return res.json(settingsView(thread));
+                return res.json({ ...settingsView(verified), ...(operation ? { operation } : {}) });
             }
             const { confirmed, permissions, efforts, sessionId } = prepared;
             const binding: AgentBinding = { providerId: provider.id, sessionId, cwd: config.cwd, command: provider.acpCommand! };
+            let appliedOperation: AgentSettingsOperationReceipt | undefined;
             const updated = databaseService.writeTransaction(() => {
                 assertCurrent();
-                return databaseService.updateThread(id, {
+                const row = databaseService.updateThread(id, {
                     model,
                     ...(confirmed ? { reasoningEffort: confirmed as ReasoningEffort } : {}),
                     metadata: {
@@ -16993,20 +17418,42 @@ Write it in the same language as the user's message (or the agent's reply if the
                         agentEffort: confirmed,
                     } as never,
                 });
+                // The receipt and the persisted settings become durable in this same transaction.
+                if (row && acceptedOperation && settingsJournal && owner && operationId) {
+                    const applied = settingsJournal.applied(id, owner, operationId, agentSettingsView(row).settingsRevision);
+                    if (!applied) throw new Error('Settings operation receipt not recorded');
+                    appliedOperation = applied;
+                    console.log(
+                        '[AgentSettingsOperation]',
+                        JSON.stringify({
+                            threadId: id,
+                            operationId,
+                            phase: 'applied',
+                            settingsRevision: applied.settingsRevision,
+                            seq: applied.seq,
+                        })
+                    );
+                }
+                return row;
             });
             if (!updated) throw new Error('Thread unavailable');
             this.broadcastThreadSync('thread_updated', updated);
             stages.mark('persist');
             console.log('[AgentSettings]', JSON.stringify({ traceId, mode: requestedMode, ms: Date.now() - started, result: 'confirmed', stages: stages.ms }));
-            return res.json(settingsView(updated));
+            return res.json({ ...settingsView(updated), ...(appliedOperation ? { operation: appliedOperation } : {}) });
         } catch (error) {
             // A partial write must not be reused as a successfully configured session.
             if (initializing && owned && acpSessionManager.getSession(id, provider.id) === owned)
                 await acpSessionManager.cleanupSessionForProvider(id, provider.id);
             stages.mark('failure');
             console.warn('[AgentSettings]', JSON.stringify({ traceId, ms: Date.now() - started, result: 'unconfirmed', stages: stages.ms }));
-            if ((error as { code?: unknown } | null)?.code === 'MODEL_UNAVAILABLE') return res.status(409).json({ error: 'MODEL_UNAVAILABLE' });
-            return res.status(409).json({ error: error === conflict && !initializing ? 'AGENT_SETTINGS_CONFLICT' : 'CONFIG_NOT_CONFIRMED' });
+            const failureCode =
+                (error as { code?: unknown } | null)?.code === 'MODEL_UNAVAILABLE'
+                    ? 'MODEL_UNAVAILABLE'
+                    : error === conflict && !initializing
+                      ? 'AGENT_SETTINGS_CONFLICT'
+                      : 'CONFIG_NOT_CONFIRMED';
+            return failStarted(409, failureCode);
         } finally {
             this.configuringAgents.delete(id);
         }
@@ -23280,6 +23727,13 @@ Write it in the same language as the user's message (or the agent's reply if the
             const payload = JSON.parse(raw);
             if (payload.type === 'generate_response' || payload.type === 'steer_generation') {
                 claimThreadId = typeof payload.data?.threadId === 'string' ? payload.data.threadId : '';
+                // An accepted HTTP submission holds the thread during its preparation window;
+                // once its generation is registered, WS folding/steer behaves as before.
+                if (this.turnSubmissionReservations.has(claimThreadId) && !this.genHas('submission reservation', claimThreadId)) {
+                    claimOutcome = 'busy';
+                    reply(JSON.stringify({ type: 'error', data: { threadId: claimThreadId, error: 'BUSY' } }));
+                    return;
+                }
                 const {
                     threadId,
                     userMessage,
@@ -25965,7 +26419,8 @@ Write it in the same language as the user's message (or the agent's reply if the
     steerActiveGeneration(
         threadId: string,
         userMessage: { role: UIMessage['role']; parts: UIMessage['parts'] },
-        userMessageMetadata?: Record<string, unknown>
+        userMessageMetadata?: Record<string, unknown>,
+        submission?: { owner: string; commandId: string; settingsRevision?: number }
     ): boolean {
         if (!this.isGenerationActuallyLive(threadId)) return false;
 
@@ -25979,7 +26434,7 @@ Write it in the same language as the user's message (or the agent's reply if the
         const thread = databaseService.getThreadById(threadId);
         const meta = (thread?.metadata || {}) as Record<string, unknown>;
         const activePath: string[] = Array.isArray(meta.activePath) ? (meta.activePath as string[]) : [];
-        const [savedMessage] = databaseService.addMessage(threadId, persistedMessage, {
+        const insertOptions: Parameters<typeof databaseService.addMessage>[2] = {
             parentId: activePath.length > 0 ? activePath[activePath.length - 1] : null,
             slotId: null,
             depth: activePath.length,
@@ -25987,7 +26442,28 @@ Write it in the same language as the user's message (or the agent's reply if the
             // `steering` tells the renderer the reply above is still streaming,
             // so this row must not become the list's live tail (liveTail.ts).
             metadata: { ...messageOriginMetadata(userMessageMetadata), steering: true, steeringState: 'queued' },
-        });
+        };
+        let savedMessage: ChatMessage;
+        if (submission) {
+            const journal = this.submissions();
+            if (!journal) return false;
+            try {
+                savedMessage = databaseService.writeTransaction(() => {
+                    const [saved] = databaseService.addMessage(threadId, persistedMessage, insertOptions);
+                    const receipt = journal.commit(threadId, submission.owner, submission.commandId, {
+                        messageId: saved.id,
+                        disposition: 'steered',
+                        ...(submission.settingsRevision !== undefined ? { settingsRevision: submission.settingsRevision } : {}),
+                    });
+                    if (!receipt) throw new Error('Turn submission receipt was not committed');
+                    return saved;
+                });
+            } catch {
+                return false;
+            }
+        } else {
+            [savedMessage] = databaseService.addMessage(threadId, persistedMessage, insertOptions);
+        }
         this.broadcastThreadSync('message_added', this.enrichMessageForBroadcast(savedMessage));
 
         // Model copy keeps the original parts so attachments stay inline.
@@ -28928,7 +29404,9 @@ ${memoryList}`;
             const userOrigin = messageOriginMetadata(opts?.userMessageMetadata, opts?.source || 'app');
             // go-bridge(turns) S4a: a Go turn's user row is saved by Go (images,
             // insert position, insert, indexing, message_added).
-            const goSaved = await this.goUserSave(opts, threadId, rawUserMessage, userOrigin);
+            // A paired submission always writes its user row on this connection so the
+            // receipt and the trusted row binding commit in the same SQLite transaction.
+            const goSaved = opts?.turnSubmission ? null : await this.goUserSave(opts, threadId, rawUserMessage, userOrigin);
             const goRow = goSaved ? databaseService.getMessageById(goSaved.id) : undefined;
             const uiMessage: UIMessage = goRow ? (goRow.message as UIMessage) : this.persistUIMessageImages(rawUserMessage);
 
@@ -28978,6 +29456,23 @@ ${memoryList}`;
                     withGoClues(() => databaseService.indexInsertedMessage(goRow.id));
                     this.broadcastThreadSync('message_added', this.enrichMessageForBroadcast(savedUserMessage));
                 }
+            } else if (opts?.turnSubmission) {
+                const submission = opts.turnSubmission;
+                const journal = this.submissions();
+                if (!journal) throw new Error('Turn submissions unavailable');
+                const insertOptions = { ...userInsertOptions, metadata: userOrigin };
+                const [saved] = databaseService.writeTransaction(() => {
+                    const inserted = databaseService.addMessage(threadId, uiMessage, insertOptions);
+                    const receipt = journal.commit(threadId, submission.owner, submission.commandId, {
+                        messageId: inserted[0].id,
+                        disposition: 'executed',
+                        ...(submission.settingsRevision !== undefined ? { settingsRevision: submission.settingsRevision } : {}),
+                    });
+                    if (!receipt) throw new Error('Turn submission receipt was not committed');
+                    return inserted;
+                });
+                savedUserMessage = saved;
+                this.broadcastThreadSync('message_added', this.enrichMessageForBroadcast(savedUserMessage));
             } else {
                 [savedUserMessage] = await this.addMessageForTurn(opts, threadId, uiMessage, {
                     ...userInsertOptions,

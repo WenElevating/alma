@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from './database-schema';
-import { mobileHistoryDetail, mobileHistoryPage, threadReadOptions } from './mobileThreadHistory';
+import { mobileHistoryDetail, mobileHistoryPage, mobileHistoryResume, threadReadOptions } from './mobileThreadHistory';
 import { windowActivePath } from './threadWindow';
 
 const huge = '完成🚀'.repeat(30_000);
@@ -27,6 +27,37 @@ function page(messages: ChatMessage[], offset = 0) {
 }
 
 describe('mobile-v1 history', () => {
+    it('reuses only an identical prefix and keeps a revised final row and its watermark', () => {
+        const user = row('u', 'user', [text('hello')]);
+        const answer = row('a', 'assistant', [text('old')]);
+        const initial = mobileHistoryPage(page([user, answer], 3), true);
+        const first = mobileHistoryResume(initial, 'v1')!;
+        expect(first.messages).toEqual(initial.messages);
+        const version = first.mobileResume!.version;
+        expect(mobileHistoryResume(initial, version)).toBeNull();
+        const next = row('n', 'user', [text('next')]);
+        const appended = mobileHistoryResume(mobileHistoryPage(page([user, answer, next], 3), true), version)!;
+        expect(appended.messages).toEqual([next]);
+        expect(appended.mobileResume).toMatchObject({ base: version, keep: 2 });
+        const changed = row('a', 'assistant', [text('new')], { streamEpoch: 'epoch', streamSeq: 8 });
+        const revised = mobileHistoryResume(mobileHistoryPage(page([user, changed, next], 3), true), version)!;
+        expect(revised.messages).toEqual([changed, next]);
+        expect(revised.mobileResume).toMatchObject({ base: version, keep: 1 });
+        for (const different of [
+            page([user], 3),
+            page([user, next], 3),
+            page([user, answer], 4),
+            page([{ ...user, updatedAt: 'changed' }, answer], 3),
+            { ...page([user, answer], 3), id: 'other' },
+        ]) {
+            const full = mobileHistoryResume(mobileHistoryPage(different, true), version)!;
+            expect(full.mobileResume).not.toHaveProperty('keep');
+            expect(full.messages).toEqual(different.messages);
+        }
+        expect(mobileHistoryResume(initial, 'v1.9999.invalid')!.messages).toEqual(initial.messages);
+        expect(mobileHistoryResume(initial, undefined)).toBe(initial);
+    });
+
     it('requires the exact opt-in on an enabled mobile page, never on a detail read', () => {
         const query = { view: 'mobile-v1', toolPreview: '1' };
         expect(threadReadOptions(query, true)).toMatchObject({ mobile: true, toolPreview: true });

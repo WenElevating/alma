@@ -4,6 +4,8 @@ import { windowActivePath, type ThreadWindowRequest } from './threadWindow';
 import { threadTurns, type ThreadTurn } from './threadTurns';
 import { dedupeDuplicateRepliesInDb, findRecentDuplicateNoticeInDb, type DedupeRepliesResult } from './dedupeReplies';
 import { normalizeEnabledModelIds } from './enabledModelIds';
+import { TURN_SUBMISSION_SCHEMA_SQL } from './turn-submissions';
+import { AGENT_SETTINGS_OPERATION_SCHEMA_SQL } from './agent-settings-operations';
 import Database from 'better-sqlite3';
 import completionQueries from '../server-go/internal/completionqueue/queries.json';
 import path from 'path';
@@ -1328,6 +1330,8 @@ export class DatabaseService {
         this.sqlite.exec(createActivitySummariesTable);
         this.sqlite.exec(createAgentOpTracesTable);
         this.sqlite.exec(createAgentOpTraceStepsTable);
+        this.sqlite.exec(TURN_SUBMISSION_SCHEMA_SQL);
+        this.sqlite.exec(AGENT_SETTINGS_OPERATION_SCHEMA_SQL);
 
         // References (双链): who mentions what. Plain text columns, no foreign
         // keys on purpose (see postmortem/091) — rows are reaped explicitly in

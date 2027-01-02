@@ -649,7 +649,7 @@ func New(cfg Config) *Server {
 	s.SettingsW.OnUpstreamReconnect = s.Settings.Resync
 
 	r := s.Registry
-	r.Handle(http.MethodGet, "/api/health", health.Group, false, s.Health.Get)
+	r.Handle(http.MethodGet, "/api/health", health.Group, false, s.mobileHealth)
 	debugsrv.Register(r, func(r *http.Request) bool { return mobilerelay.FromPhone(r, s.Secret) }) // PM-510
 	// A paired phone's diagnostic reports (begin/chunk/commit/abort), stored under the data dir.
 	diagReports := diagreport.Register(r, diagreport.Config{

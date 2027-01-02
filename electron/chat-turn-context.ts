@@ -126,6 +126,8 @@ export interface GenerateChatResponseOptions {
     readOnly?: boolean;
     ephemeralModel?: boolean;
     userMessageMetadata?: Record<string, unknown>;
+    /** Durable paired-phone turn submission bound in the user-row transaction. */
+    turnSubmission?: { owner: string; commandId: string; settingsRevision?: number };
     // Ephemeral context from channel bridges (platformHint, groupChatContext, etc.)
     // Injected only into the current AI request, NOT stored in DB, to prevent
     // context snowballing that causes Request Entity Too Large errors.

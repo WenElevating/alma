@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { clipSubagentText, subagentContentText, subagentToolCategory, subagentToolDetail } from '../mobile-gateway/src/zcode-acp/subagents.ts';
 import type { ChatMessage, ChatThreadWithMessages } from './database-schema';
 import { parseThreadWindow, type ThreadWindowRequest } from './threadWindow';
@@ -153,4 +154,28 @@ export function mobileHistoryPage(page: Page, toolPreview = false) {
         if (bytes >= pageBytes) break;
     }
     return { ...header, messages, messagesOffset: base + end };
+}
+
+type MobilePage = ReturnType<typeof mobileHistoryPage>;
+type ResumePage = MobilePage & { mobileResume?: { version: string; base?: string; keep?: number } };
+
+/** Stateless validation over the authorized projection. The last row may still be streaming.
+ * Require the same row ID before replacing it. Any other prefix or window shift gets a full page. */
+export function mobileHistoryResume(page: MobilePage, base?: string): ResumePage | null {
+    if (!base || base.length > 100 || (base !== 'v1' && !base.startsWith('v1.'))) return page;
+    const { messages, id, messagesOffset, toolPreview } = page;
+    const count = messages.length;
+    if (count > 100 || messagesOffset + count !== page.messagesTotal) return page;
+    const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('base64url').slice(0, 22);
+    const prefix = (n: number, replaceLast = false) =>
+        digest([id, messagesOffset, toolPreview, messages.slice(0, replaceLast ? n - 1 : n), replaceLast ? messages[n - 1]?.id : null]);
+    const version = ['v1', count, digest(page), prefix(count), count ? prefix(count, true) : '-'].join('.');
+    if (base === version) return null;
+    const [, size, , rows, tail] = base.split('.');
+    const n = Number(size);
+    if (Number.isInteger(n) && n > 0 && n <= count) {
+        const keep = rows === prefix(n) ? n : tail === prefix(n, true) ? n - 1 : 0;
+        if (keep > 0) return { ...page, messages: messages.slice(keep), mobileResume: { version, base, keep } };
+    }
+    return { ...page, mobileResume: { version } };
 }
